@@ -6,6 +6,8 @@ import zipfile
 import os
 import re
 from tqdm import tqdm
+import pandas as pd
+import argparse
 
 BASE_DIR = "arxiv_papers"
 
@@ -81,6 +83,14 @@ def download_paper(arxiv_id):
     """Complete download pipeline for one paper."""
 
     paper_dir = os.path.join(BASE_DIR, arxiv_id)
+    archive = os.path.join(paper_dir, "source.tar")
+
+    # Skip if already downloaded and extracted
+    if os.path.exists(archive) and any(
+        f != "source.tar" for f in os.listdir(paper_dir)
+    ):
+        print(f"Skipping {arxiv_id}: already downloaded")
+        return None
 
     os.makedirs(paper_dir, exist_ok=True)
 
@@ -90,9 +100,7 @@ def download_paper(arxiv_id):
     metadata = get_paper_metadata(arxiv_id)
 
     # 2. Source download
-    archive = download_source(
-        arxiv_id, paper_dir
-    )
+    archive = download_source(arxiv_id, paper_dir)
 
     # 3. Extract source
     extract_archive(archive, paper_dir)
@@ -102,11 +110,12 @@ def download_paper(arxiv_id):
     return metadata
 
 
-# Example: Download multiple papers
-paper_ids = [
-    "2606.09250",
-    "2510.12586"
-]
+# Main 
+ap = argparse.ArgumentParser(description="Extract TeX from arXiv")
+ap.add_argument("--input", default="final_arxiv_ids.csv")
+args = ap.parse_args()
+data_arxiv =  pd.read_csv(args.input, sep=None, engine="python", dtype=str)
+paper_ids = data_arxiv["arxiv_id"]
 
 for paper_id in tqdm(paper_ids):
     try:
