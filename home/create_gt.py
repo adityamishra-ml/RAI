@@ -1,26 +1,41 @@
 """
-make_gt.py -- convert out.csv (+ the redacted .tex files) into gt.json for perturb.py.
+make_gt.py -- convert <dataset>/output.csv (+ each paper's input.tex) into <dataset>/<arxiv_id>/compute.json.
 
-    python make_gt.py --csv out.csv --dataset dataset --out gt.json
-    python make_gt.py --csv out.csv --dataset dataset --out gt.json --merge gt.json   # keep reviewed entries
+Expected layout:
+    dataset/
+      output.csv                 (tab- or comma-separated: title, arxiv_id, gpu, num_gpus, training_time)
+      2510.15678/input.tex
+      2510.16727/input.tex
+      ...
+Result:
+      dataset/2510.15678/compute.json
+      dataset/2510.16727/compute.json
+
+    python make_gt.py dataset                          # CSV = dataset/output.csv
+    python make_gt.py dataset --csv other.csv
+    python make_gt.py dataset --force                  # also overwrite entries already marked "reviewed"
+    python make_gt.py dataset --gt gt.json             # additionally write one combined json (old format)
+    python make_gt.py dataset --use-ref                # trust the CSV: entries that would need review are accepted as auto
 
 What it does per paper
-  from out.csv  : parses the free-text training time into runs (GPU, count, wall-clock h or GPU-h,
-                  exact/approximate vs upper bound), keeping every other time mention as a candidate.
-  from the .tex : picks a unique sentence from the training details as `insert_after`
-                  (this enables perturb.py's generic perturbations) and lists alternatives;
-                  suggests gpu_bound=false for RL / rendering / simulation-heavy papers.
+  from output.csv : parses the free-text training time into runs (GPU, count, wall-clock h or GPU-h,
+                    exact/approximate vs upper bound), keeping every other time mention as a candidate.
+  from input.tex  : picks a unique sentence from the training details as `insert_after`
+                    (this enables perturb.py's generic perturbations) and lists alternatives;
+                    suggests gpu_bound=false for RL / rendering / simulation-heavy papers.
 
-Every entry gets a status:
+Every compute.json gets a status:
   auto      one clean time mention, GPU known, nothing suspicious -> used by perturb.py as is
   review    usable defaults are filled in, but `review_reasons` explains what a human must check
             (several stages/configs, totals over many runs, per-epoch times, implausible numbers, ...)
-            -> skipped by perturb.py until you edit the entry and set "status": "reviewed"
+            -> skipped by perturb.py until you edit the file and set "status": "reviewed"
+            (with --use-ref the CSV is trusted as the reviewer: these entries become `auto`, ref_used=true,
+             and the reasons that would have required review are kept in `ref_overrode`)
   no_time   no usable time in the CSV -> skipped
 
 Reviewing = edit runs / lower_runs / target / insert_after, optionally add replicated,
-mem_floor_gb and paper-specific "specs", then set "status": "reviewed". With --merge,
-reviewed entries are never overwritten by a re-run.
+mem_floor_gb and paper-specific "specs", then set "status": "reviewed". Re-running this script never
+overwrites a compute.json that is marked "reviewed" (unless --force is given).
 """
 import argparse
 import csv
@@ -30,7 +45,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from perturb import GPU, GPU_RE, canon_gpu, find_papers
+from perturb import GPU, GPU_RE, canon_gpu
 
 # ---------------------------------------------------------------------------
 # 1. Reading the CSV (tab or comma separated, quoted multi-line cells allowed)
@@ -42,6 +57,11 @@ def read_csv(path):
     rows = list(csv.DictReader(text.splitlines(keepends=True), delimiter=delim))
     norm = lambda k: re.sub(r"\s+", "_", (k or "").strip().lower())
     return [{norm(k): (v or "").strip() for k, v in r.items()} for r in rows]
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +285,7 @@ def describe(d):
 NOTE_ONLY = ("GPU count unknown", "only an upper bound")
 
 
-def convert_row(row):
+def convert_row(row, use_ref=False):
     pid = row.get("arxiv_id", "").strip()
     time_txt = row.get("training_time", "")
     gpu_cell, n_cell = row.get("gpu", ""), row.get("num_gpus", "")
@@ -285,6 +305,12 @@ def convert_row(row):
         run, lower = to_run(d, gpu_pairs, n_pairs, context)
         candidates.append({"text": time_txt[a:b] or "within a day", "describes": describe(d),
                            "run": run, "lower_run": lower, "gpu_how": d["gpu_how"]})
+    if use_ref:   # the CSV is the reference: if a run's GPU / count was not matched, take the first one listed in the CSV
+        for c in candidates:
+            if not c["run"]["gpu"] and gpu_pairs:
+                c["run"]["gpu"], c["gpu_how"] = gpu_pairs[0][0], "ref-first"
+            if c["run"]["n"] is None and n_pairs:
+                c["run"]["n"], c["n_ref"] = n_pairs[0][0], True
     usable = [c for c in candidates if c["run"]["gpu"]]
     if not usable:
         entry.update(status="review", runs=[], candidates=candidates,
@@ -304,6 +330,11 @@ def convert_row(row):
         reasons.append(f"{len(candidates)} time mentions (stages / configurations / alternatives): keep the one the "
                        f"target refers to; the SAME pipeline on other hardware can stay in runs, cheaper partial "
                        f"runs go to lower_runs")
+    if first["gpu_how"] == "ref-first":
+        reasons.append(f"GPU type ambiguous in the CSV ({', '.join(dict.fromkeys(g for g, _ in gpu_pairs))}): "
+                       f"first listed GPU used")
+    if first.get("n_ref"):
+        reasons.append(f"GPU count not matched to this run ({n_cell}): first listed count used")
     if first["gpu_how"] == "untagged-default":
         notes.append(f"GPU {first['run']['gpu']} assumed (other GPUs in the CSV are tagged as exceptions)")
     if False:
@@ -329,9 +360,15 @@ def convert_row(row):
         notes.append("only an upper bound: 'Not feasible' labels must come from memory/stage perturbations")
     for c in candidates:
         c.pop("gpu_how", None)
+        c.pop("n_ref", None)
     if reasons:
-        entry["status"] = "review"
-        entry["review_reasons"] = list(dict.fromkeys(reasons))
+        reasons = list(dict.fromkeys(reasons))
+        if use_ref:       # the reference CSV is trusted: no human review needed, reasons are kept for the audit trail
+            entry["ref_used"] = True
+            entry["ref_overrode"] = reasons
+        else:
+            entry["status"] = "review"
+            entry["review_reasons"] = reasons
     if notes:
         entry["notes"] = notes
     return pid, entry
@@ -412,39 +449,83 @@ def from_tex(tex):
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--csv", default="out.csv")
-    ap.add_argument("--dataset", default="dataset")
-    ap.add_argument("--out", default="gt.json")
-    ap.add_argument("--merge", default=None, help="existing gt.json whose 'reviewed' entries are kept")
+    ap.add_argument("dataset", nargs="?", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex",
+                    help="dataset directory: <arxiv_id>/input.tex per paper, output.csv in its root")
+    ap.add_argument("--csv", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex/output.csv", help="training-time CSV (default: <dataset>/output.csv)")
+    ap.add_argument("--force", action="store_true", help="also overwrite compute.json files marked 'reviewed'")
+    ap.add_argument("--use-ref", action="store_true",
+                    help="trust the CSV (time, GPU, count) where a review would normally be required: such entries become "
+                         "'auto' instead of 'review' (default: off)")
+    ap.add_argument("--gt", default=None, help="optionally also write one combined json of all entries (old gt.json)")
     args = ap.parse_args()
 
-    papers = find_papers(args.dataset) if os.path.isdir(args.dataset) else {}
-    old = json.load(open(args.merge, encoding="utf-8")) if args.merge and os.path.exists(args.merge) else {}
-    gt, stats = {}, {}
-    for row in read_csv(args.csv):
-        pid, entry = convert_row(row)
+    root = args.dataset
+    csv_path = args.csv or os.path.join(root, "output.csv")
+    if not os.path.isdir(root):
+        sys.exit(f"dataset directory not found: {root}")
+    if not os.path.isfile(csv_path):
+        sys.exit(f"CSV not found: {csv_path}")
+
+    gt, stats, no_folder, seen, n_ref = {}, {}, [], set(), 0
+    for row in read_csv(csv_path):
+        pid, entry = convert_row(row, args.use_ref)
         if not pid:
             continue
-        if old.get(pid, {}).get("status") == "reviewed":
-            gt[pid] = old[pid]
+        seen.add(pid)
+        pdir = os.path.join(root, pid)
+        if not os.path.isdir(pdir):
+            no_folder.append(pid)
+            continue
+        cj = os.path.join(pdir, "compute.json")
+
+        old = {}
+        if os.path.isfile(cj):
+            try:
+                with open(cj, encoding="utf-8") as f:
+                    old = json.load(f)
+            except ValueError:
+                old = {}
+        if old.get("status") == "reviewed" and not args.force:        # never overwrite human review
+            gt[pid] = old
             stats["reviewed (kept)"] = stats.get("reviewed (kept)", 0) + 1
             continue
-        if pid in papers:
-            add, notes = from_tex(papers[pid])
+        if old and "status" not in old:                                # e.g. a compute.json from prepare_data.py
+            bak = os.path.join(pdir, "compute_prepare_data.json")
+            if not os.path.exists(bak):
+                os.replace(cj, bak)
+
+        tex_path = os.path.join(pdir, "input.tex")
+        if os.path.isfile(tex_path):
+            add, notes = from_tex(read_text(tex_path))
             entry.update(add)
             if notes:
                 entry.setdefault("tex_notes", []).extend(notes)
         else:
-            entry.setdefault("tex_notes", []).append("no .tex found in the dataset folder")
+            entry.setdefault("tex_notes", []).append("no input.tex found in the paper folder")
+
+        entry = {"paper_id": pid, "title": row.get("title", ""), **entry}
+        with open(cj, "w", encoding="utf-8") as f:
+            json.dump(entry, f, indent=1, ensure_ascii=False)
         gt[pid] = entry
         stats[entry["status"]] = stats.get(entry["status"], 0) + 1
+        n_ref += bool(entry.get("ref_used"))
 
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(gt, f, indent=1, ensure_ascii=False)
-    print(f"wrote {args.out}: {len(gt)} papers -> " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
+    if args.gt:
+        with open(args.gt, "w", encoding="utf-8") as f:
+            json.dump(gt, f, indent=1, ensure_ascii=False)
+
+    print(f"wrote compute.json for {len(gt)} papers in {root}/ -> " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
+    if n_ref:
+        print(f"  --use-ref: {n_ref} entries that would have needed review were accepted from the CSV "
+              f"(see 'ref_overrode' in their compute.json)")
     for pid, e in gt.items():
         if e.get("status") in ("review", "no_time"):
             print(f"  [{e['status']}] {pid}: " + " | ".join(e.get("review_reasons", [])))
+    if no_folder:
+        print(f"WARNING: {len(no_folder)} CSV rows have no folder in {root}/: " + ", ".join(no_folder))
+    extra = sorted(d for d in os.listdir(root) if os.path.isfile(os.path.join(root, d, "input.tex")) and d not in seen)
+    if extra:
+        print(f"WARNING: {len(extra)} folders with input.tex have no row in the CSV: " + ", ".join(extra))
 
 
 if __name__ == "__main__":

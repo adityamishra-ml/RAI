@@ -11,10 +11,37 @@ Output per instance
   * the prompt for the LLM (perturbed .tex + perturbed compute budget), built in memory
   * a record: hard label (Feasible / Not feasible / Cannot be decided), a written
     reason ("why") derived from the numbers, the perturbations applied, per-reading
-    time/memory intervals, and hashes/versions so the instance can be rebuilt.
+    time/memory intervals, the GPU change applied, and hashes/versions so the instance can be rebuilt.
 
 Use as a module (model.py does this) or from the command line to dump labels only:
     python perturb.py --gt gt.json --dataset dataset --n-per-paper 10 --out labels.jsonl
+
+NOTHING HERE USES AN LLM OR A LEARNED MODEL. Perturbations are deterministic and rule-based:
+  * text edits: exact-string anchors from gt.json (str.count / str.replace)
+  * regex: only to parse GPU names and the '% paper_id:' header
+  * labels: interval arithmetic over the GT numbers + a GPU spec table
+  * randomness: seeded `random.Random`, so (paper, GT, seed, k_range, want, gpu_model, gpu_direction)
+    always rebuilds the same instance
+
+GPU-CHANGE ASSUMPTION (GPU_MODEL = "compute", default)
+------------------------------------------------------
+Implementation details stay as described and the GPUs are assumed fully utilised, so wall-clock
+time scales with the ratio of dense BF16 TFLOPS between the reported GPU and the budget GPU
+(going from a higher-end to a lower-end GPU makes it proportionally slower; the reverse makes it
+faster). Memory bandwidth is NOT used as a second bracket. "conservative" restores the old
+behaviour (interval between the compute ratio and the bandwidth ratio).
+Only an *unknown variant* ("A100" = 40 or 80 GB) still produces an interval.
+
+GPU DIRECTION (default "mixed": each instance is 'down' or 'up' with probability 1-p_up / p_up, p_up = 0.5)
+  down : budget GPU is strictly lower-end than the paper's primary GPU; text perturbations and all labels
+         (Feasible / Not feasible / Cannot be decided) as before.
+  up   : budget GPU is strictly higher-end (compute AND per-GPU memory >= the reported GPU), same GPU count and
+         the SAME wall-clock time as the reported run, nothing else changed (no text perturbations). The label is
+         always Feasible, and it is still verified by the interval rules (needs a GPU-bound pipeline and a compute
+         ratio <= 1/1.1 so the +-10% rounding slack of the reported time is covered).
+  any  : old behaviour, no restriction.
+Note: 'up' instances are all Feasible, so p_up = 0.5 skews the label mix toward Feasible.
+Caveat: the ratio uses BF16/FP16 tensor throughput; for pure-FP32 training it is only approximate.
 
 GT FORMAT (gt.json: {paper_id: entry})
 --------------------------------------
@@ -75,10 +102,23 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "3.0"
+ENGINE_VERSION = "3.3"
 NF_MARGIN = 1.5          # best case must exceed the deadline by this factor for "Not feasible"
 ROUND_SLACK = 0.10       # reported times are rounded: +-10%
 FEASIBLE, NOT_FEASIBLE, UNDECIDABLE = "Feasible", "Not feasible", "Cannot be decided"
+
+# "compute": time ratio = BF16 TFLOPS ratio (GPUs fully utilised).  "conservative": interval [min, max] of
+# compute ratio and memory-bandwidth ratio (old behaviour).  Set via set_gpu_model() / --gpu-model.
+GPU_MODEL = "compute"
+GPU_DIRECTIONS = ("mixed", "down", "up", "any")
+
+
+def set_gpu_model(m: str) -> None:
+    global GPU_MODEL
+    if m not in ("compute", "conservative"):
+        raise ValueError(f"gpu model must be 'compute' or 'conservative', got {m!r}")
+    GPU_MODEL = m
+
 
 # ---------------------------------------------------------------------------
 # GPUs: dense BF16 TFLOPS, best dense TFLOPS at any precision (FP8 where supported;
@@ -96,6 +136,7 @@ GPU = {
     "A10":         (125,  125,  24,  0.60, "NVIDIA A10"),
     "A40":         (150,  150,  48,  0.70, "NVIDIA A40"),
     "RTXA6000":    (155,  155,  48,  0.77, "NVIDIA RTX A6000"),
+    "L40":         (181,  362,  48,  0.86, "NVIDIA L40"),
     "L40S":        (362,  733,  48,  0.86, "NVIDIA L40S"),
     "A100-40GB":   (312,  312,  40,  1.56, "NVIDIA A100 40GB"),
     "A100-80GB":   (312,  312,  80,  2.04, "NVIDIA A100 80GB"),
@@ -113,28 +154,33 @@ ALIASES = {                      # unknown variant -> all candidates
     "A100": ["A100-40GB", "A100-80GB"], "V100": ["V100-16GB", "V100-32GB"],
     "H100": ["H100-PCIe", "H100-80GB"], "A800": ["A800-80GB"], "H800": ["H800-80GB"],
 }
-BUDGET_GPUS = [g for g in GPU if g not in ("A800-80GB", "H800-80GB", "H100-PCIe", "RTX2080Ti", "A10")]
+BUDGET_GPUS = [g for g in GPU if g not in ("A800-80GB", "H800-80GB", "H100-PCIe", "RTX2080Ti", "A10", "L40")]
+
+
+GPU_RE = re.compile(
+    r"(?<![A-Z0-9])(B200|H200|H100|H800|A100|A800|RTX\s?A6000|A6000|A40|A10(?!0)|L40S|L40(?!S)|L4(?!0)|T4(?!0)|V100|"
+    r"(?:RTX\s?)?(?:4090|3090|2080\s?TI)|MI250X|MI300X)", re.I)
 
 
 def canon_gpu(s: str) -> str:
-    """'NVIDIA A100 80GB' -> 'A100-80GB'; 'A100' -> 'A100' (alias, variant unknown)."""
-    t = re.sub(r"(NVIDIA|AMD|GEFORCE|TESLA|INSTINCT|GPU|SXM\d?)", "", s.upper()).replace(" ", "").replace("-", "")
-    mem = re.search(r"(\d+)G", t)
-    t = re.sub(r"\d+G(B)?", "", t)
-    table = {"RTXA6000": "RTXA6000", "A6000": "RTXA6000", "RTX4090": "RTX4090", "4090": "RTX4090",
-             "RTX3090": "RTX3090", "3090": "RTX3090", "2080TI": "RTX2080Ti", "RTX2080TI": "RTX2080Ti",
-             "L40S": "L40S", "L40": "L40S", "MI250X": "MI250X", "MI300X": "MI300X", "B200": "B200",
-             "H200": "H200", "T4": "T4", "L4": "L4", "A40": "A40", "A10": "A10", "H100PCIE": "H100-PCIe"}
-    if t in table:
-        return table[t]
-    for fam in ("A100", "V100", "H100", "A800", "H800"):
-        if t.startswith(fam):
-            if mem:
-                cand = f"{fam}-{mem.group(1)}GB"
-                if cand in GPU:
-                    return cand
-            return fam
-    raise ValueError(f"unknown GPU name: {s!r}")
+    """'NVIDIA A100 80GB' -> 'A100-80GB'; 'A100' -> 'A100' (variant unknown, handled conservatively)."""
+    u = s.upper()
+    m = GPU_RE.search(u)
+    if not m:
+        raise ValueError(f"unknown GPU name: {s!r}")
+    fam = re.sub(r"\s|RTX", "", m.group(1).upper())
+    rest = u[m.end():m.end() + 16]
+    mem = re.match(r"[\s-]*(?:SXM\d?|PCIE)?[\s-]*(\d{2,3})\s*G", rest)
+    mem = mem.group(1) if mem else None
+    if fam == "H100":
+        if "PCIE" in rest:
+            return "H100-PCIe"
+        return "H100-80GB" if "SXM" in rest else "H100"
+    if fam in ("A100", "V100"):
+        cand = f"{fam}-{mem}GB"
+        return cand if cand in GPU else fam
+    return {"A800": "A800-80GB", "H800": "H800-80GB", "A6000": "RTXA6000", "4090": "RTX4090", "3090": "RTX3090",
+            "2080TI": "RTX2080Ti"}.get(fam, fam)
 
 
 def variants(g: str) -> list:
@@ -142,12 +188,19 @@ def variants(g: str) -> list:
 
 
 def slowdown(ref: str, dst: str, gpu_bound: bool) -> tuple[float, float]:
-    """Interval for time_on_dst / time_on_ref; ref may be an alias (all variants considered)."""
+    """Interval for time_on_dst / time_on_ref; ref may be an alias (all variants considered).
+
+    GPU_MODEL == "compute": GPUs fully utilised, same implementation -> time ratio is the dense BF16
+    TFLOPS ratio (>1 going to a lower-end GPU, <1 going to a higher-end one). Only an unknown variant
+    widens it into an interval.
+    GPU_MODEL == "conservative": additionally brackets with the memory-bandwidth ratio.
+    gpu_bound == False (RL envs, data-loading-bound, ...): the GPU cannot make it faster than reported.
+    """
     lo, hi = math.inf, 0.0
     for v in variants(ref):
         c = GPU[v][BF16] / GPU[dst][BF16]
-        b = GPU[v][BW] / GPU[dst][BW]
-        lo, hi = min(lo, c, b), max(hi, c, b)
+        cand = (c,) if GPU_MODEL == "compute" else (c, GPU[v][BW] / GPU[dst][BW])
+        lo, hi = min(lo, *cand), max(hi, *cand)
     if not gpu_bound:
         lo, hi = min(lo, 1.0), max(hi, 1.0)
     return lo, hi
@@ -162,17 +215,19 @@ def display(g: str) -> str:
 # ---------------------------------------------------------------------------
 @dataclass
 class Run:
+    """A reported run. n may be unknown (None); then either wall hours or GPU-hours is known."""
     gpu: str
-    n: int
-    hours: float                 # wall-clock
+    n: Optional[int]
+    hours: Optional[float]       # wall-clock
+    gpu_h: Optional[float]       # total GPU-hours
     bound: str = "approx"        # approx | upper
 
-    @property
-    def gpu_hours(self):
-        return self.n * self.hours
-
     def __str__(self):
-        return f"{self.hours:g} h on {self.n}x {self.gpu}"
+        if self.n and self.hours:
+            return f"{self.hours:g} h on {self.n}x {self.gpu}"
+        if self.gpu_h:
+            return f"{self.gpu_h:g} GPU-h on {self.gpu} (GPU count unknown)"
+        return f"{self.hours:g} h on {self.gpu} (GPU count unknown)"
 
 
 @dataclass
@@ -249,9 +304,16 @@ class Budget:
 def _runs(lst):
     out = []
     for r in lst or []:
-        n = int(r["n"])
-        hours = float(r["hours"]) if "hours" in r else float(r["gpu_hours"]) / n
-        out.append(Run(canon_gpu(r["gpu"]), n, hours, r.get("bound", "approx")))
+        n = int(r["n"]) if r.get("n") not in (None, "") else None
+        hours = float(r["hours"]) if r.get("hours") is not None else None
+        gpu_h = float(r["gpu_hours"]) if r.get("gpu_hours") is not None else None
+        if n and hours is None and gpu_h is not None:
+            hours = gpu_h / n
+        if n and gpu_h is None and hours is not None:
+            gpu_h = n * hours
+        if hours is None and gpu_h is None:
+            raise ValueError(f"run without hours or gpu_hours: {r}")
+        out.append(Run(canon_gpu(r["gpu"]), n, hours, gpu_h, r.get("bound", "approx")))
     return out
 
 
@@ -314,8 +376,25 @@ def make_paper(paper_id: str, tex: str, entry: dict) -> Paper:
         mem_floor_gb=entry.get("mem_floor_gb", 0.0), mem_ok_gb=entry.get("mem_ok_gb"))
     if not a.runs:
         raise ValueError(f"{paper_id}: no runs in GT")
-    specs = generic_specs(entry) + [_spec(d) for d in entry.get("specs", [])]
+    specs = []
+    for sp in generic_specs(entry) + [_spec(d) for d in entry.get("specs", [])]:
+        ok = [c for c in sp.choices if _anchors_ok(tex, c.edits)]
+        if len(ok) < len(sp.choices):
+            print(f"  {paper_id}: spec '{sp.id}' has text anchors not found exactly once in the .tex "
+                  f"({len(sp.choices) - len(ok)} of {len(sp.choices)} choices dropped)")
+        if ok:
+            sp.choices = ok
+            specs.append(sp)
     return Paper(paper_id, tex, a, specs)
+
+
+def _anchors_ok(tex, edits) -> bool:
+    for e in edits:
+        if e.kind in ("replace", "insert_after", "delete_between") and tex.count(e.a) != 1:
+            return False
+        if e.kind == "delete_between" and (tex.count(e.b) != 1 or tex.find(e.a) > tex.find(e.b)):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +439,7 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
         else:
             for r in a.runs:
                 need = max(GPU[v][MEM] for v in variants(r.gpu)) * eff.ok
-                if mem >= need and (b.n >= r.n or a.replicated):
+                if mem >= need and (a.replicated or (r.n is not None and b.n >= r.n)):
                     scale = "" if eff.ok == 1 else f", scaled x{eff.ok:.3g} for the perturbations"
                     out["mem"], out["mem_why"] = True, (f"{mem} GB >= {need:.3g} GB (GPU memory of the reported run "
                                                         f"{r}{scale})")
@@ -373,8 +452,9 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
         if r.bound == "upper":
             continue
         s = slowdown(r.gpu, b.gpu, a.gpu_bound)[0]
-        t = r.gpu_hours * (1 - ROUND_SLACK) * eff.work[0] * s / b.n
-        cands.append((t, f"cheapest documented run {r} = {r.gpu_hours:g} GPU-h (-10%) x workload >= "
+        gh = r.gpu_h if r.gpu_h is not None else r.hours        # unknown n: at least 1 GPU
+        t = gh * (1 - ROUND_SLACK) * eff.work[0] * s / b.n
+        cands.append((t, f"cheapest documented run {r} = {gh:g} GPU-h (-10%) x workload >= "
                          f"{eff.work[0]:.3g} x GPU-time ratio >= {s:.2f} ({r.gpu} -> {b.gpu}) / {b.n} GPUs"))
     if cands:
         best = min(cands)
@@ -391,10 +471,16 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
     if eff.flops_lb == 0:
         for r in a.runs:
             s = slowdown(r.gpu, b.gpu, a.gpu_bound)[1]
-            t = r.hours * (1 + ROUND_SLACK) * eff.work[1] * s * r.n / min(b.n, r.n)
+            if r.n is not None:
+                base, use = r.hours * r.n / min(b.n, r.n), f"using {min(b.n, r.n)} of {b.n} GPUs"
+            elif r.gpu_h is not None:          # unknown n: worst case it ran on a single GPU
+                base, use = r.gpu_h, "assuming no speed-up from extra GPUs"
+            else:
+                continue                        # wall time with unknown GPU count: no upper bound
+            t = base * (1 + ROUND_SLACK) * eff.work[1] * s
             if t < t_hi:
                 t_hi, hi_why = t, (f"reported run {r} (+10%) x workload <= {eff.work[1]:.3g} x GPU-time ratio <= "
-                                   f"{s:.2f} ({r.gpu} -> {b.gpu}), using {min(b.n, r.n)} of {b.n} GPUs")
+                                   f"{s:.2f} ({r.gpu} -> {b.gpu}), {use}")
     else:
         hi_why = "the extra stage was never run, so no upper bound"
     out.update(t_lo=t_lo, t_hi=t_hi, lo_why=lo_why, hi_why=hi_why)
@@ -424,6 +510,27 @@ def label(a: Anchor, b: Budget, readings: list) -> tuple[Optional[str], str]:
     why = "The text supports several readings that give different verdicts: " + "; ".join(
         f"[{r.note or 'reading ' + str(i + 1)}] -> {l}: {w}" for i, (r, (l, w, _)) in enumerate(zip(readings, res)))
     return UNDECIDABLE, why
+
+
+# ---------------------------------------------------------------------------
+# GPU-change bookkeeping
+# ---------------------------------------------------------------------------
+def gpu_change(a: Anchor, b: Budget) -> dict:
+    """Describe the hardware change relative to the paper's primary reported run."""
+    ref = a.runs[0]
+    lo, hi = slowdown(ref.gpu, b.gpu, True)
+    cmp_ = ("lower-end" if lo > 1 else "higher-end" if hi < 1 else "mixed/unknown variant")
+    return {"from": ref.gpu, "from_n": ref.n, "to": b.gpu, "to_n": b.n, "relative_to_reference": cmp_,
+            "time_ratio_per_gpu": [round(lo, 3), round(hi, 3)], "model": GPU_MODEL}
+
+
+def _gpu_allowed(a: Anchor, g: str, direction: str) -> bool:
+    """direction 'down': budget GPU strictly slower than the primary reported GPU (all variants);
+    'up': strictly faster; 'any': no restriction."""
+    if direction == "any":
+        return True
+    ref = [GPU[v][BF16] for v in variants(a.runs[0].gpu)]
+    return GPU[g][BF16] < min(ref) if direction == "down" else GPU[g][BF16] > max(ref)
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +576,8 @@ class Instance:
     tex: str
     intervals: list
     fingerprint: str
+    gpu_change: dict = field(default_factory=dict)
+    gpu_direction: str = "down"
 
     @property
     def prompt(self) -> str:
@@ -476,12 +585,13 @@ class Instance:
 
     @property
     def instance_id(self) -> str:
-        return f"{self.paper_id}:{self.seed}:{self.want}"
+        return f"{self.paper_id}:{self.seed}:{self.want}" + (":up" if self.gpu_direction == "up" else "")
 
     def record(self, with_prompt=False) -> dict:
         r = {"instance_id": self.instance_id, "paper_id": self.paper_id, "seed": self.seed, "want": self.want,
              "k_range": list(self.k_range), "label": self.label, "why": self.why,
              "budget": vars(self.budget), "budget_text": self.budget.render(), "target": self.target,
+             "gpu_change": self.gpu_change, "gpu_direction": self.gpu_direction, "gpu_model": GPU_MODEL,
              "perturbations": [{"id": i, "note": n} for i, n in zip(self.spec_ids, self.notes)],
              "intervals": self.intervals,
              "prompt_sha256": hashlib.sha256(self.prompt.encode()).hexdigest(),
@@ -500,7 +610,7 @@ def nice(h: float) -> float:
 
 def fingerprint(p: Paper) -> str:
     key = json.dumps([repr(p.anchor), [(s.id, len(s.choices)) for s in p.specs],
-                      hashlib.sha256(p.tex.encode()).hexdigest()], sort_keys=True)
+                      hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL], sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
@@ -528,14 +638,49 @@ def pick_specs(rng, specs, k, need_critical):
     return None
 
 
-def find_budget(rng, p: Paper, readings, want: str) -> Optional[Budget]:
+def pick_direction(paper_id: str, seed: int, p_up: float = 0.5) -> str:
+    """Deterministic coin flip: 'up' with probability p_up, else 'down'."""
+    coin = random.Random(int(hashlib.sha256(f"{paper_id}:{seed}:dir".encode()).hexdigest()[:12], 16)).random()
+    return "up" if coin < p_up else "down"
+
+
+def find_budget_up(rng, p: Paper) -> Optional[Budget]:
+    """Same GPU count and same wall-clock time as a reported run, on a strictly faster GPU with at least as much
+    memory per GPU. Only kept if the interval rules prove Feasible. Closest upgrades (hardest) are preferred."""
+    a = p.anchor
+    cands = []
+    for r in a.runs:
+        if not (r.n and r.hours):
+            continue
+        ref_c = max(GPU[v][BF16] for v in variants(r.gpu))
+        ref_m = max(GPU[v][MEM] for v in variants(r.gpu))
+        h = nice(r.hours)
+        if not 0.25 <= h <= 24 * 120:
+            continue
+        for g in BUDGET_GPUS:
+            if GPU[g][BF16] <= ref_c or GPU[g][MEM] < ref_m:
+                continue
+            b = Budget(g, r.n, h)
+            if label(a, b, [Effect()])[0] == FEASIBLE:
+                cands.append((GPU[g][BF16] / ref_c, b))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: c[0])
+    return rng.choice(cands[: max(3, len(cands) // 3)])[1]
+
+
+def find_budget(rng, p: Paper, readings, want: str, gpu_direction: str = "down") -> Optional[Budget]:
     """Budget with the wanted label, as hard as possible:
        Feasible: deadline just above the worst case;  Not feasible: just past the margin,
-       or a memory trap (memory fails, deadline generous);  Undecidable: between readings."""
+       or a memory trap (memory fails, deadline generous);  Undecidable: between readings.
+       gpu_direction restricts the budget GPU relative to the paper's primary reported GPU."""
     a = p.anchor
     pools = {"tight": [], "mem_trap": []}
+    counts = sorted({1, 2, 4, 8} | {m for r in a.runs if r.n for m in (r.n, 2 * r.n)})
     for g in BUDGET_GPUS:
-        for n in (1, 2, 4, 8):
+        if not _gpu_allowed(a, g, gpu_direction):
+            continue
+        for n in counts:
             xs = [bounds(a, Budget(g, n, 1.0), r) for r in readings]
             hours = set()
             for x in xs:
@@ -546,7 +691,8 @@ def find_budget(rng, p: Paper, readings, want: str) -> Optional[Budget]:
             for h in hours:
                 if not (0.25 <= h <= 24 * 120):
                     continue
-                if any(n == r.n and g in variants(r.gpu) and abs(h - r.hours) / r.hours < 0.15 for r in a.runs):
+                if any(n == r.n and r.hours and g in variants(r.gpu) and abs(h - r.hours) / r.hours < 0.15
+                       for r in a.runs):
                     continue            # never hand back the paper's own budget
                 b = Budget(g, n, h)
                 if label(a, b, readings)[0] != want:
@@ -570,9 +716,35 @@ def find_budget(rng, p: Paper, readings, want: str) -> Optional[Budget]:
     return rng.choice(cands[: max(3, len(cands) // 5)])[1]
 
 
-def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None,
-           label_weights=((FEASIBLE, 0.4), (NOT_FEASIBLE, 0.4), (UNDECIDABLE, 0.2))) -> Instance:
-    """One instance; deterministic in (paper, GT entry, seed, k_range, want)."""
+def _sample_up(p: Paper, seed: int, want: Optional[str]) -> Instance:
+    """Upgrade instance: faster GPU, same count, same time, nothing else changed -> Feasible."""
+    if want not in (None, FEASIBLE):
+        raise ValueError("'up' instances are always Feasible")
+    rng = random.Random(int(hashlib.sha256(f"{p.paper_id}:{seed}:up".encode()).hexdigest()[:12], 16))
+    b = find_budget_up(rng, p)
+    if b is None:
+        raise NoInstance(f"{p.paper_id}: no 'up' instance for seed {seed}")
+    reading = Effect()
+    lab, why = label(p.anchor, b, [reading])
+    assert lab == FEASIBLE
+    x = bounds(p.anchor, b, reading)
+    iv = [{"reading": "as written", "t_best_h": round(x["t_lo"], 3),
+           "t_worst_h": None if math.isinf(x["t_hi"]) else round(x["t_hi"], 3),
+           "memory": {True: "proven_ok", False: "below_floor", None: "unknown"}[x["mem"]]}]
+    return Instance(p.paper_id, seed, FEASIBLE, (0, 0), lab, why, b, [], [], p.anchor.target, p.tex, iv,
+                    fingerprint(p), gpu_change(p.anchor, b), "up")
+
+
+def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_direction: str = "down",
+           label_weights=((FEASIBLE, 0.4), (NOT_FEASIBLE, 0.4), (UNDECIDABLE, 0.2)), p_up: float = 0.5) -> Instance:
+    """One instance; deterministic in (paper, GT entry, seed, k_range, want, gpu_direction, p_up, GPU_MODEL).
+    gpu_direction 'mixed' flips a seeded coin between 'up' and 'down' (see pick_direction)."""
+    if gpu_direction not in GPU_DIRECTIONS:
+        raise ValueError(f"gpu_direction must be one of {GPU_DIRECTIONS}")
+    if gpu_direction == "mixed":
+        gpu_direction = pick_direction(p.paper_id, seed, p_up)
+    if gpu_direction == "up":
+        return _sample_up(p, seed, want)
     rng = random.Random(int(hashlib.sha256(f"{p.paper_id}:{seed}:{want}".encode()).hexdigest()[:12], 16))
     labels, weights = zip(*label_weights)
     for _ in range(100):
@@ -585,7 +757,7 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None,
             continue
         choices = [rng.choice(s.choices) for s in specs]
         readings = [math.prod(c, start=Effect()) for c in itertools.product(*[ch.readings for ch in choices])]
-        b = find_budget(rng, p, readings, w)
+        b = find_budget(rng, p, readings, w, gpu_direction)
         if b is None:
             continue
         tex, target = p.tex, p.anchor.target
@@ -601,26 +773,42 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None,
                        "t_worst_h": None if math.isinf(x["t_hi"]) else round(x["t_hi"], 3),
                        "memory": {True: "proven_ok", False: "below_floor", None: "unknown"}[x["mem"]]})
         return Instance(p.paper_id, seed, want, tuple(k_range), lab, why, b, [s.id for s in specs],
-                        [c.note for c in choices], target, tex, iv, fingerprint(p))
+                        [c.note for c in choices], target, tex, iv, fingerprint(p),
+                        gpu_change(p.anchor, b), gpu_direction)
     raise NoInstance(f"{p.paper_id}: no {want or 'hard-label'} instance for seed {seed}")
 
 
-def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4),
+def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: str = "mixed", p_up: float = 0.5,
            mix=((FEASIBLE, 2), (NOT_FEASIBLE, 2), (UNDECIDABLE, 1))):
-    """Up to n instances with the given label mix; unreachable labels are dropped, not fatal."""
+    """Up to n instances; unreachable labels are dropped, not fatal.
+    'mixed': each seed is an 'up' instance (always Feasible) with probability p_up, otherwise a 'down'
+    instance that follows the label mix. Other directions use the mix for every instance (up -> Feasible only)."""
     order = [lab for lab, w in mix for _ in range(w)]
     if not any(s.critical for s in p.specs):
         order = [lab for lab in order if lab != UNDECIDABLE]
-    misses, seed, made = {}, base_seed, 0
-    while made < n and seed < base_seed + 20 * n and order:
-        w = order[made % len(order)]
+    misses, seed, made, down_made, up_ok = {}, base_seed, 0, 0, True
+    while made < n and seed < base_seed + 20 * n:
+        d = pick_direction(p.paper_id, seed, p_up if up_ok else 0.0) if gpu_direction == "mixed" else gpu_direction
+        if d == "up":
+            w = FEASIBLE
+        elif not order:
+            seed += 1
+            continue
+        else:
+            w = order[down_made % len(order)]
         try:
-            yield sample(p, seed, k_range, want=w)
+            yield sample(p, seed, k_range, want=w, gpu_direction=d)
             made += 1
+            down_made += d != "up"
         except NoInstance:
-            misses[w] = misses.get(w, 0) + 1
-            if misses[w] > 5:
-                order = [lab for lab in order if lab != w]
+            misses[(d, w)] = misses.get((d, w), 0) + 1
+            if misses[(d, w)] > 5:
+                if d == "up":
+                    up_ok = False if gpu_direction == "mixed" else up_ok
+                    if gpu_direction == "up":
+                        break
+                else:
+                    order = [lab for lab in order if lab != w]
         seed += 1
 
 
@@ -642,18 +830,27 @@ def load_gt(path: str) -> dict:
         return json.load(f)
 
 
-def iter_instances(dataset_dir: str, gt_path: str, n_per_paper: int, base_seed=0, k_range=(0, 4), log=print):
+USABLE = ("auto", "reviewed")
+
+
+def iter_instances(dataset_dir: str, gt_path: str, n_per_paper: int, base_seed=0, k_range=(0, 4), log=print,
+                   include_review=False, gpu_direction: str = "mixed", p_up: float = 0.5):
+    """Entries with status 'review' / 'no_time' (from make_gt.py) are skipped unless include_review."""
     papers, gt = find_papers(dataset_dir), load_gt(gt_path)
     missing = sorted(set(papers) - set(gt))
     if missing:
         log(f"no GT entry, skipped: {', '.join(missing)}")
+    held = sorted(p for p, e in gt.items() if p in papers and e.get("status", "reviewed") not in USABLE)
+    if held and not include_review:
+        log(f"GT entries not usable yet (status review/no_time), skipped: {', '.join(held)}")
+        gt = {p: e for p, e in gt.items() if p not in held}
     for pid in sorted(set(papers) & set(gt)):
         try:
             p = make_paper(pid, papers[pid], gt[pid])
         except Exception as e:
             log(f"{pid}: bad GT entry, skipped ({e})")
             continue
-        yield from stream(p, n_per_paper, base_seed, k_range)
+        yield from stream(p, n_per_paper, base_seed, k_range, gpu_direction, p_up)
 
 
 if __name__ == "__main__":
@@ -666,8 +863,19 @@ if __name__ == "__main__":
     ap.add_argument("--k-max", type=int, default=4)
     ap.add_argument("--out", default="labels.jsonl")
     ap.add_argument("--save-prompts", action="store_true")
+    ap.add_argument("--include-review", action="store_true", help="also use GT entries not yet reviewed")
+    ap.add_argument("--gpu-model", choices=("compute", "conservative"), default="compute",
+                    help="compute: time ratio = BF16 TFLOPS ratio (full utilisation); "
+                         "conservative: bracket with memory-bandwidth ratio too")
+    ap.add_argument("--gpu-direction", choices=GPU_DIRECTIONS, default="mixed",
+                    help="mixed: each instance up or down by coin flip (see --p-up); down: lower-end GPU than the "
+                         "paper's primary GPU; up: higher-end GPU, same time, always Feasible; any: no limit")
+    ap.add_argument("--p-up", type=float, default=0.5, help="probability of an 'up' instance when mixed")
     args = ap.parse_args()
+    set_gpu_model(args.gpu_model)
     with open(args.out, "w", encoding="utf-8") as f:
-        for inst in iter_instances(args.dataset, args.gt, args.n_per_paper, args.base_seed, (args.k_min, args.k_max)):
+        for inst in iter_instances(args.dataset, args.gt, args.n_per_paper, args.base_seed, (args.k_min, args.k_max),
+                                   include_review=args.include_review, gpu_direction=args.gpu_direction,
+                                   p_up=args.p_up):
             f.write(json.dumps(inst.record(args.save_prompts), ensure_ascii=False) + "\n")
     print(f"wrote {args.out}")
