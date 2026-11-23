@@ -57,10 +57,28 @@ MODEL = os.environ.get("GPT_MODEL", "gpt-5.4")          # Azure deployment name
 # ---------------------------------------------------------------------------
 # Prompt
 # ---------------------------------------------------------------------------
+# PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
+
+# TASK
+# Decide whether the pipeline described in the attached methodology can be run to completion on the compute in {budget}.
+# {target_block}
+# IMPLEMENTATION DETAILS - input.tex
+# {tex}
+
+# OUTPUT FORMAT (max ~150 words, no preamble)
+# Verdict: Feasible / Can not be decided / Not feasible
+# Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
+# Confidence: Low / Medium / High
+# Key reasons (2-4 bullets, each with a number)
+# Assumptions (bullets, only if any)
+# What would change the verdict (1 line, e.g., "fails if batch size > 64 without gradient checkpointing")
+# """
+
 PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
 
 TASK
-Decide whether the pipeline described in the attached methodology can be run to completion on the compute in {budget}.
+Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
+Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
 {target_block}
 IMPLEMENTATION DETAILS - input.tex
 {tex}
@@ -71,7 +89,7 @@ Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
 Confidence: Low / Medium / High
 Key reasons (2-4 bullets, each with a number)
 Assumptions (bullets, only if any)
-What would change the verdict (1 line, e.g., "fails if batch size > 64 without gradient checkpointing")
+What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
 """
 
 
