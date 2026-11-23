@@ -52,7 +52,7 @@ Full entry:
       "target": "Train ... as described in Section X.",        # what the label refers to
       "runs": [                                                 # full runs of the target = existence proofs
         {"gpu": "A100", "n": 1, "hours": 16},                   # hours = wall-clock; or "gpu_hours": 16
-        {"gpu": "RTX3090", "n": 4, "hours": 8, "bound": "approx"}   # bound: approx (default) | upper ("<24 h")
+        {"gpu": "RTX3090", "n": 4, "hours": 8, "bound": "approx"}   # bound: approx (default) | upper ("<24 h") | lower (">24 h")
       ],
       "lower_runs": [{"gpu": "A100", "n": 4, "hours": 0.52}],   # cheaper documented runs (lower bound only)
       "gpu_bound": true,           # false for RL envs / rasterisation / data-loading-bound work
@@ -220,7 +220,7 @@ class Run:
     n: Optional[int]
     hours: Optional[float]       # wall-clock
     gpu_h: Optional[float]       # total GPU-hours
-    bound: str = "approx"        # approx | upper
+    bound: str = "approx"        # approx | upper | lower
 
     def __str__(self):
         if self.n and self.hours:
@@ -470,6 +470,8 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
     t_hi, hi_why = math.inf, "no reported run of this pipeline to extrapolate from"
     if eff.flops_lb == 0:
         for r in a.runs:
+            if r.bound == "lower":
+                continue                        # "more than X h": no upper limit on the time
             s = slowdown(r.gpu, b.gpu, a.gpu_bound)[1]
             if r.n is not None:
                 base, use = r.hours * r.n / min(b.n, r.n), f"using {min(b.n, r.n)} of {b.n} GPUs"

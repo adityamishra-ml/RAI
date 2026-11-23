@@ -92,6 +92,7 @@ TIME_RE = re.compile(
     rf"|(?P<one>{NUM}){_mul(3)}\s*{_unit(3)}",
     re.I)
 UPPER_RE = re.compile(r"(<|≤|under|within|up to|less than|at most|below)\s*~?\s*$", re.I)
+LOWER_RE = re.compile(r"(>|≥|over|more than|at least|above|exceeding|longer than)\s*~?\s*$", re.I)
 NGPU_RE = re.compile(rf"(\d+)\s*[×x]\s*(?:NVIDIA\s+)?({GPU_RE.pattern})", re.I)
 FLAGS = {  # wording that means the number is not simply "one run of the pipeline"
     r"\btotal\b|cumulative|exploratory": "aggregate over several runs/experiments",
@@ -143,7 +144,9 @@ def parse_time(text: str):
             kind, f = "wall", 24
         else:
             kind, f = "wall", 1
-        bound = "upper" if UPPER_RE.search(t[max(0, m.start() - 15):m.start()]) else "approx"
+        # bound = "upper" if UPPER_RE.search(t[max(0, m.start() - 15):m.start()]) else "approx"
+        pre = t[max(0, m.start() - 15):m.start()]
+        bound = "upper" if UPPER_RE.search(pre) else "lower" if LOWER_RE.search(pre) else "approx"
         out.append(dict(value=v * f, lo=None if lo is None else lo * f, kind=kind, bound=bound,
                         unit_text=m.group(0), span=m.span()))
     out.sort(key=lambda d: d["span"])
@@ -286,7 +289,7 @@ def to_run(d, gpu_pairs, n_pairs, context):
 
 def describe(d):
     q = "" if GPU_RE.search(d["qualifier"]) or NGPU_RE.search(d["qualifier"]) else d["qualifier"]
-    lab = re.sub(r"(<|≤|under|within|up to|less than|at most|below|about|~|[\d.,]+\s*/)\s*$", "", d["label"]).strip()
+    lab = re.sub(r"(<|≤|>|≥|under|within|up to|less than|at most|below|over|more than|at least|above|"r"exceeding|longer than|about|~|[\d.,]+\s*/)\s*$", "", d["label"]).strip()
     lab = re.sub(r"^([\d.,]+\s*/\s*)+", "", lab).strip()
     lab = re.sub(r"^(e\.g\.|i\.e\.|eg|ie)[,:]?\s*", "", lab, flags=re.I)
     lab = re.sub(r"\s+(in|on|for|with|takes|took|=)$", "", lab, flags=re.I).strip()
@@ -386,6 +389,8 @@ def convert_row(row, use_ref=False):
         notes.append("GPU count unknown for a wall-clock time: kept as null (no memory proof, no upper bound)")
     if r["bound"] == "upper":
         notes.append("only an upper bound: 'Not feasible' labels must come from memory/stage perturbations")
+    if r["bound"] == "lower":
+        notes.append("only a lower bound: 'Feasible' labels must come from another run")
     for c in candidates:
         c.pop("gpu_how", None)
         c.pop("n_ref", None)
