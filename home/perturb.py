@@ -1,4 +1,4 @@
-"""
+\"""
 perturb.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval.
 
 Inputs per paper
@@ -102,7 +102,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "3.4"
+ENGINE_VERSION = "3.5"
 NF_MARGIN = 1.5          # best case must exceed the deadline by this factor for "Not feasible"
 ROUND_SLACK = 0.10       # reported times are rounded: +-10%
 FEASIBLE, NOT_FEASIBLE, UNDECIDABLE = "Feasible", "Not feasible", "Cannot be decided"
@@ -586,8 +586,18 @@ class Instance:
         return PROMPT.format(budget=self.budget.render(), target=self.target, tex=self.tex)
 
     @property
+    def config_hash(self) -> str:
+        """Short hash of everything the instance depends on besides (paper, seed, want, direction):
+        the GT entry + tex (via the fingerprint, which also covers GPU model and engine version) and k_range."""
+        key = json.dumps([self.fingerprint, list(self.k_range)])
+        return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+    @property
     def instance_id(self) -> str:
-        return f"{self.paper_id}:{self.seed}:{self.want}" + (":up" if self.gpu_direction == "up" else "")
+        # the config hash makes the id change whenever the GT, tex, k_range, GPU model or engine changes,
+        # so a resumed run never reuses an answer that was given to a different instance
+        return (f"{self.paper_id}:{self.seed}:{self.want}" + (":up" if self.gpu_direction == "up" else "")
+                + f":{self.config_hash}")
 
     def record(self, with_prompt=False) -> dict:
         r = {"instance_id": self.instance_id, "paper_id": self.paper_id, "seed": self.seed, "want": self.want,
@@ -611,8 +621,10 @@ def nice(h: float) -> float:
 
 
 def fingerprint(p: Paper) -> str:
-    key = json.dumps([repr(p.anchor), [(s.id, len(s.choices)) for s in p.specs],
-                      hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL], sort_keys=True)
+    """Hash of the full GT content used for labels (anchor + every spec with all choices, edits and readings),
+    the tex, the GPU model and the engine version. Any edit that can change a gold label changes it."""
+    key = json.dumps([repr(p.anchor), repr(p.specs),
+                      hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL, ENGINE_VERSION], sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
