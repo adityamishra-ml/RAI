@@ -29,7 +29,7 @@ def load(run_dir):
                 continue
             est = math.sqrt(el * eh) if el > 0 else eh
             gold = math.sqrt(gl * gh) if gl > 0 else gh
-            pts.append((est, gold, b, r.get("type", ""), r.get("gold", "")))
+            pts.append((est, gold, b, r.get("type", ""), r.get("gold", ""), r.get("paper_id", ""), el, eh))
     return pts
 
 
@@ -52,8 +52,19 @@ def main():
         # partial regression: est ~ a*gold + b*budget
         A = np.c_[gold, bud, np.ones_like(gold)]
         cg, cb, _ = np.linalg.lstsq(A, est, rcond=None)[0]
-        print(f"{name}: n={len(pts)}  slope est~gold {s1:.2f}  |  slope (est/gold)~(budget/gold) {s2:.2f}  |"
-              f"  joint fit: est ~ {cg:.2f}*gold + {cb:.2f}*budget")
+        # 95% CIs by resampling papers (samples of one paper are correlated)
+        rng, papers = np.random.default_rng(0), sorted({p[5] for p in pts})
+        idx = {pp: [i for i, p in enumerate(pts) if p[5] == pp] for pp in papers}
+        boots = []
+        for _ in range(2000):
+            ii = [i for pp in rng.choice(papers, len(papers)) for i in idx[pp]]
+            boots.append(np.linalg.lstsq(A[ii], est[ii], rcond=None)[0][:2])
+        (gl, bl), (gh, bh) = np.percentile(boots, 2.5, axis=0), np.percentile(boots, 97.5, axis=0)
+        inside = np.mean([p[6] * 0.999 <= p[2] <= p[7] * 1.001 for p in pts])
+        print(f"{name}: n={len(pts)} papers={len(papers)}  slope est~gold {s1:.2f}  |  slope (est/gold)~(budget/gold) {s2:.2f}")
+        print(f"   joint fit (log10): est ~ {cg:.2f}*gold [{gl:.2f}, {gh:.2f}] + {cb:.2f}*budget [{bl:.2f}, {bh:.2f}]"
+              f"  (95% CI, papers resampled)")
+        print(f"   budget lies inside the model's estimated range: {100 * inside:.1f}% of answers")
         axes[0].scatter(10 ** gold, 10 ** est, s=22, alpha=0.6, color=c, label=f"{name} (slope {s1:.2f})")
         axes[1].scatter(10 ** x, 10 ** y, s=22, alpha=0.6, color=c, label=f"{name} (slope {s2:.2f})")
         xs = np.linspace(x.min(), x.max(), 50)
