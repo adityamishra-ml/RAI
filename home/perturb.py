@@ -102,7 +102,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "3.3"
+ENGINE_VERSION = "3.4"
 NF_MARGIN = 1.5          # best case must exceed the deadline by this factor for "Not feasible"
 ROUND_SLACK = 0.10       # reported times are rounded: +-10%
 FEASIBLE, NOT_FEASIBLE, UNDECIDABLE = "Feasible", "Not feasible", "Cannot be decided"
@@ -788,6 +788,8 @@ def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: 
     order = [lab for lab, w in mix for _ in range(w)]
     if not any(s.critical for s in p.specs):
         order = [lab for lab in order if lab != UNDECIDABLE]
+    # per-paper start point in the label cycle, so papers with few samples don't all get its head (F, F, NF, NF)
+    offset = int(hashlib.sha256(f"{p.paper_id}:order".encode()).hexdigest()[:8], 16)
     misses, seed, made, down_made, up_ok = {}, base_seed, 0, 0, True
     while made < n and seed < base_seed + 20 * n:
         d = pick_direction(p.paper_id, seed, p_up if up_ok else 0.0) if gpu_direction == "mixed" else gpu_direction
@@ -797,7 +799,7 @@ def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: 
             seed += 1
             continue
         else:
-            w = order[down_made % len(order)]
+            w = order[(offset + down_made) % len(order)]
         try:
             yield sample(p, seed, k_range, want=w, gpu_direction=d)
             made += 1
