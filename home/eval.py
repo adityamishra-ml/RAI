@@ -494,7 +494,7 @@ def write_outputs(run_dir: str, rows: list, m: dict, info: dict, text: str) -> s
 
 def main():
     ap = argparse.ArgumentParser(description="Score model.py results against the gold labels.")
-    ap.add_argument("run_dirs", nargs="+", help="one or more --out-dir folders of model.py")
+    ap.add_argument("--run_dirs", nargs="+", default=["/home/aditya.m11/tcs/p1_rai/home/runs/gpt56-sol"], help="one or more --out-dir folders of model.py")
     ap.add_argument("--no-annotations", action="store_true", help="ignore annotations.jsonl")
     ap.add_argument("--bootstrap", type=int, default=2000, help="bootstrap resamples for the CIs (0 = off)")
     args = ap.parse_args()

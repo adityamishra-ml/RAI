@@ -18,7 +18,7 @@ An eval script only needs results.jsonl: compare `gold_label` with `pred_label`,
 
 Azure settings (environment variables):
     GPT_API_KEY         your Azure OpenAI key
-    GPT_MODEL           your Azure DEPLOYMENT NAME (may differ from "gpt-5.4")
+    GPT_MODEL           your Azure DEPLOYMENT NAME
     AZURE_API_BASE      https://<resource>.openai.azure.com/
     AZURE_API_VERSION   e.g. 2025-03-01-preview
 
@@ -52,15 +52,17 @@ from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE
 API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
-MODEL = os.environ.get("GPT_MODEL", "gpt-5.4")          # Azure deployment name
+MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")          # Azure deployment name
 
 # ---------------------------------------------------------------------------
-# Prompt
+# Prompt (Non Agentic)
 # ---------------------------------------------------------------------------
+
 # PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
 
 # TASK
-# Decide whether the pipeline described in the attached methodology can be run to completion on the compute in {budget}.
+# Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
+# Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
 # {target_block}
 # IMPLEMENTATION DETAILS - input.tex
 # {tex}
@@ -71,10 +73,27 @@ MODEL = os.environ.get("GPT_MODEL", "gpt-5.4")          # Azure deployment name
 # Confidence: Low / Medium / High
 # Key reasons (2-4 bullets, each with a number)
 # Assumptions (bullets, only if any)
-# What would change the verdict (1 line, e.g., "fails if batch size > 64 without gradient checkpointing")
+# What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
 # """
 
-PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
+# ---------------------------------------------------------------------------
+# Prompt (Agentic)
+# ---------------------------------------------------------------------------
+
+PROMPT = """You may use tools (web search, browsing, code execution if available) to gather GENERAL information that helps you estimate compute requirements.
+
+ALLOWED
+- Hardware specifications (GPU memory, FLOPS, bandwidth, interconnect)
+- Generic benchmarks and throughput numbers for standard architectures, libraries, or simulators
+- Documentation for frameworks and libraries (e.g., PyTorch, JAX, specific simulators)
+- Running your own small microbenchmarks or memory calculations, if code execution is available
+
+FORBIDDEN (strict)
+- Trying to identify, find, or access the paper this method comes from, or any version of it (arXiv, OpenReview, proceedings, preprints)
+- Its code repository, project page, model checkpoints, blog posts, talks, reviews, or discussions about it
+- Papers or pages that report this specific method's runtime or compute cost (e.g., follow-up work citing its training time)
+- Searching for distinctive phrases, names, or exact configurations from <method> to locate its source
+If a search result appears to be the source pa
 
 TASK
 Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
@@ -91,7 +110,6 @@ Key reasons (2-4 bullets, each with a number)
 Assumptions (bullets, only if any)
 What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
 """
-
 
 def fmt_time(h: float) -> str:
     if h < 1:
@@ -261,9 +279,10 @@ def read_jsonl(path):
 
 
 def main():
+    print(f"Using model: {MODEL}")
     ap = argparse.ArgumentParser(description="Build perturbed compute-feasibility samples and query GPT-5.4 on Azure.")
     ap.add_argument("--dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex", help="root dir with <arxiv_id>/input.tex and compute.json")
-    ap.add_argument("--out-dir", default="runs/gpt54")
+    ap.add_argument("--out-dir", default="runs/gpt56-sol-agentic")
     ap.add_argument("--papers", nargs="*", help="only these paper ids")
     ap.add_argument("--n-perturbed", type=int, default=4, help="perturbed samples per paper (at least)")
     ap.add_argument("--base-seed", type=int, default=0)
