@@ -48,6 +48,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perturb import GPU_RE, canon_gpu, variants                      # noqa: E402
 from make_gt import NON_GPU_BOUND, read_csv, read_text, convert_row, from_tex     # noqa: E402
 
+# ---------------------------------------------------------------------------
+# API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
+# ---------------------------------------------------------------------------
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
+BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
+API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
+MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")   
+MODEL2 = None
+
+# ---------------------------------------------------------------------------
+
 PROMPT_VERSION = "1"
 MAX_WALL_H = 24 * 90          # same sanity limit as make_gt.py
 AGREE_TOL = 0.15              # two runs agree if GPU family, count and time (within 15%) match
@@ -558,9 +569,9 @@ def main():
     ap.add_argument("dataset", help="dataset directory: <arxiv_id>/input.tex per paper, output.csv in its root")
     ap.add_argument("--csv", default=None, help="training-time CSV (default: <dataset>/output.csv)")
     ap.add_argument("--orig-dir", default=None, help="unredacted papers: <dir>/<id>.tex or <dir>/<id>/*.tex")
-    ap.add_argument("--model", default="gpt-5.6", help="primary extractor (check the exact model id)")
-    ap.add_argument("--model2", default=None, help="optional second extractor for cross-checking")
-    ap.add_argument("--effort", default="medium", choices=("none", "low", "medium", "high"))
+    ap.add_argument("--model", default=MODEL, help="primary extractor (check the exact model id)")
+    ap.add_argument("--model2", default=MODEL2, help="optional second extractor for cross-checking")
+    ap.add_argument("--effort", default="high", choices=("none", "low", "medium", "high"))
     ap.add_argument("--cutoff", default="2509", help="exclude arXiv ids older than this YYMM ('' to disable)")
     ap.add_argument("--only", default="", help="comma-separated arXiv ids")
     ap.add_argument("--limit", type=int, default=0)
@@ -585,8 +596,8 @@ def main():
 
     def get_client():
         if not _client:
-            from openai import OpenAI
-            _client.append(OpenAI())
+            from openai import AzureOpenAI
+            _client.append(AzureOpenAI(api_key=API_KEY, azure_endpoint=BASE_URL, api_version=API_VERSION))
         return _client[0]
 
     gt, stats, tokens, done = {}, {}, {"input": 0, "output": 0}, 0

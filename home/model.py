@@ -52,7 +52,7 @@ from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE
 API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
-MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")          # Azure deployment name
+MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")          
 
 # ---------------------------------------------------------------------------
 # Prompt (Non Agentic)
