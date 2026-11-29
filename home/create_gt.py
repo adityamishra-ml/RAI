@@ -92,6 +92,7 @@ TIME_RE = re.compile(
     rf"|(?P<one>{NUM}){_mul(3)}\s*{_unit(3)}",
     re.I)
 UPPER_RE = re.compile(r"(<|≤|under|within|up to|less than|at most|below)\s*~?\s*$", re.I)
+LOWER_RE = re.compile(r"(>|≥|over|more than|at least|above|exceeding|longer than)\s*~?\s*$", re.I)
 NGPU_RE = re.compile(rf"(\d+)\s*[×x]\s*(?:NVIDIA\s+)?({GPU_RE.pattern})", re.I)
 FLAGS = {  # wording that means the number is not simply "one run of the pipeline"
     r"\btotal\b|cumulative|exploratory": "aggregate over several runs/experiments",
@@ -143,7 +144,9 @@ def parse_time(text: str):
             kind, f = "wall", 24
         else:
             kind, f = "wall", 1
-        bound = "upper" if UPPER_RE.search(t[max(0, m.start() - 15):m.start()]) else "approx"
+        # bound = "upper" if UPPER_RE.search(t[max(0, m.start() - 15):m.start()]) else "approx"
+        pre = t[max(0, m.start() - 15):m.start()]
+        bound = "upper" if UPPER_RE.search(pre) else "lower" if LOWER_RE.search(pre) else "approx"
         out.append(dict(value=v * f, lo=None if lo is None else lo * f, kind=kind, bound=bound,
                         unit_text=m.group(0), span=m.span()))
     out.sort(key=lambda d: d["span"])
@@ -217,9 +220,10 @@ def tagged(cell, kind):
                 for g in row_gpus(p):
                     out.append((g, re.sub(GPU_RE, "", p).replace("+", "").replace("for", "").strip()))
         else:
-            m = re.match(r"\s*(\d+)\b(?!\s*[-–])", bare)
+            m = re.match(r"\s*(\d+)(?:\s*[-–]\s*(\d+))?\b", bare)       # "8" or a range "1–4"
             if m:
-                out.append((int(m.group(1)), tag))
+                lo = int(m.group(1))
+                out.append(((lo, int(m.group(2) or lo)), tag))
     return out
 
 
@@ -260,24 +264,35 @@ def to_run(d, gpu_pairs, n_pairs, context):
     how = []
     gpu = canon_gpu(d["gpu"]) if d["gpu"] else match_tag(gpu_pairs, context, how)
     d["gpu_how"] = how[0] if how else ("inline" if d["gpu"] else "none")
-    n = d["n"] or match_tag(n_pairs, context)
-    run = {"gpu": gpu, "n": n, "bound": d["bound"]}
+    nr = (d["n"], d["n"]) if d["n"] else match_tag(n_pairs, context)      # (min, max) GPU count or None
+    key = "gpu_hours" if d["kind"] == "gpu_h" else "hours"
     if d["kind"] == "gpu_h":
-        run["gpu_hours"] = round(d["value"], 4)
+        # GPU-hours already fix the work. perturb.py's best case divides them by the budget's GPUs and its
+        # worst case assumes no speed-up beyond the reported count, so the SMALLEST count is the safe one;
+        # unknown -> 1 GPU.
+        run = {"gpu": gpu, "n": nr[0] if nr else 1, "bound": d["bound"], key: round(d["value"], 4)}
+        if not nr:
+            run["n_assumed"] = True
+        n_lo = run["n"]
     else:
-        run["hours"] = round(d["value"], 4)
+        # wall-clock: the count sets the work (GPU-h = n x h). Unknown stays null (assuming 1 would under-count);
+        # a range "4–8" -> full run at the max count (safe worst case + memory), lower bound at the min count.
+        run = {"gpu": gpu, "n": nr[1] if nr else None, "bound": d["bound"], key: round(d["value"], 4)}
+        n_lo = nr[0] if nr else None
     lower = None
-    if d.get("lo") is not None:                       # a range: max -> run, min -> lower bound
-        lower = dict(run)
-        lower.pop("gpu_hours", None), lower.pop("hours", None)
-        lower["gpu_hours" if d["kind"] == "gpu_h" else "hours"] = round(d["lo"], 4)
+    if d.get("lo") is not None or n_lo != run["n"]:
+        lower = {k: v for k, v in run.items() if k != "n_assumed"}
+        lower["n"] = n_lo
+        lower[key] = round(d["lo"] if d.get("lo") is not None else d["value"], 4)
     return run, lower
 
 
 def describe(d):
     q = "" if GPU_RE.search(d["qualifier"]) or NGPU_RE.search(d["qualifier"]) else d["qualifier"]
-    lab = re.sub(r"(<|≤|under|within|up to|less than|at most|below|about|~|[\d.,]+\s*/)\s*$", "", d["label"]).strip()
+    lab = re.sub(r"(<|≤|>|≥|under|within|up to|less than|at most|below|over|more than|at least|above|"r"exceeding|longer than|about|~|[\d.,]+\s*/)\s*$", "", d["label"]).strip()
     lab = re.sub(r"^([\d.,]+\s*/\s*)+", "", lab).strip()
+    lab = re.sub(r"^(e\.g\.|i\.e\.|eg|ie)[,:]?\s*", "", lab, flags=re.I)
+    lab = re.sub(r"\s+(in|on|for|with|takes|took|=)$", "", lab, flags=re.I).strip()
     bits = [lab, q, d["for"], d["per"] and f"one {d['per']}"]
     return "; ".join(b for b in bits if b)
 
@@ -310,7 +325,7 @@ def convert_row(row, use_ref=False):
             if not c["run"]["gpu"] and gpu_pairs:
                 c["run"]["gpu"], c["gpu_how"] = gpu_pairs[0][0], "ref-first"
             if c["run"]["n"] is None and n_pairs:
-                c["run"]["n"], c["n_ref"] = n_pairs[0][0], True
+                c["run"]["n"], c["n_ref"] = n_pairs[0][0][1], True        # max of the first listed count
     usable = [c for c in candidates if c["run"]["gpu"]]
     if not usable:
         entry.update(status="review", runs=[], candidates=candidates,
@@ -319,9 +334,21 @@ def convert_row(row, use_ref=False):
 
     # default: the first mention that is a whole-pipeline time (not per epoch / per scene)
     first = next((c for c in usable if not re.search(r"per (epoch|scene)", c["describes"])), usable[0])
-    entry["runs"] = [first["run"]]
-    if first["lower_run"]:
-        entry["lower_runs"] = [first["lower_run"]]
+    i0 = candidates.index(first)
+    group = [first]
+    for j in range(i0 + 1, len(candidates)):
+        between = time_txt[ments[j - 1]["span"][1]:ments[j]["span"][0]]
+        if not re.search(r"\b(or|vs\.?|versus)\b", between, re.I) or re.search(r"[;\n]", between):
+            break
+        group.append(candidates[j])
+    group = [c for c in group if c["run"]["gpu"]]
+    entry["runs"] = [c["run"] for c in group]
+    lows = [c["lower_run"] for c in group if c["lower_run"]]
+    if lows:
+        entry["lower_runs"] = lows
+    if len(group) > 1:
+        notes.append(f"{len(group)} hardware configurations of the same pipeline kept as runs "
+                     f"(each is an existence proof; perturb.py uses the tightest)")
     if first["describes"]:
         entry["target"] = (f"Run the following training, as described in the methodology, to completion: "
                            f"{first['describes']}.")
@@ -351,13 +378,19 @@ def convert_row(row, use_ref=False):
         if re.search(pat, time_txt + " " + n_cell, re.I):
             reasons.append(why)
     r = first["run"]
-    wall = r.get("hours") or (r["gpu_hours"] / r["n"] if r.get("gpu_hours") and r["n"] else None)
+    wall = r.get("hours") or (r["gpu_hours"] / r["n"] if r.get("gpu_hours") and r["n"] and
+                              not r.get("n_assumed") else None)
     if wall and wall > 24 * 90:
         reasons.append(f"implausible wall-clock: {wall:.0f} h ({wall / 24:.0f} days) -- check GPU count/units")
-    if r["n"] is None:
-        notes.append("GPU count unknown: kept as null (no memory proof from this run, conservative time bounds)")
+    if r.get("n_assumed"):
+        notes.append("GPU count unknown, time given in GPU-hours: n = 1 assumed (time bounds unaffected; "
+                     "memory proof assumes the model fits on one GPU)")
+    elif r["n"] is None:
+        notes.append("GPU count unknown for a wall-clock time: kept as null (no memory proof, no upper bound)")
     if r["bound"] == "upper":
         notes.append("only an upper bound: 'Not feasible' labels must come from memory/stage perturbations")
+    if r["bound"] == "lower":
+        notes.append("only a lower bound: 'Feasible' labels must come from another run")
     for c in candidates:
         c.pop("gpu_how", None)
         c.pop("n_ref", None)
