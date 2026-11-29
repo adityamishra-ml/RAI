@@ -11,10 +11,37 @@ Output per instance
   * the prompt for the LLM (perturbed .tex + perturbed compute budget), built in memory
   * a record: hard label (Feasible / Not feasible / Cannot be decided), a written
     reason ("why") derived from the numbers, the perturbations applied, per-reading
-    time/memory intervals, and hashes/versions so the instance can be rebuilt.
+    time/memory intervals, the GPU change applied, and hashes/versions so the instance can be rebuilt.
 
 Use as a module (model.py does this) or from the command line to dump labels only:
     python perturb.py --gt gt.json --dataset dataset --n-per-paper 10 --out labels.jsonl
+
+NOTHING HERE USES AN LLM OR A LEARNED MODEL. Perturbations are deterministic and rule-based:
+  * text edits: exact-string anchors from gt.json (str.count / str.replace)
+  * regex: only to parse GPU names and the '% paper_id:' header
+  * labels: interval arithmetic over the GT numbers + a GPU spec table
+  * randomness: seeded `random.Random`, so (paper, GT, seed, k_range, want, gpu_model, gpu_direction)
+    always rebuilds the same instance
+
+GPU-CHANGE ASSUMPTION (GPU_MODEL = "compute", default)
+------------------------------------------------------
+Implementation details stay as described and the GPUs are assumed fully utilised, so wall-clock
+time scales with the ratio of dense BF16 TFLOPS between the reported GPU and the budget GPU
+(going from a higher-end to a lower-end GPU makes it proportionally slower; the reverse makes it
+faster). Memory bandwidth is NOT used as a second bracket. "conservative" restores the old
+behaviour (interval between the compute ratio and the bandwidth ratio).
+Only an *unknown variant* ("A100" = 40 or 80 GB) still produces an interval.
+
+GPU DIRECTION (default "mixed": each instance is 'down' or 'up' with probability 1-p_up / p_up, p_up = 0.5)
+  down : budget GPU is strictly lower-end than the paper's primary GPU; text perturbations and all labels
+         (Feasible / Not feasible / Cannot be decided) as before.
+  up   : budget GPU is strictly higher-end (compute AND per-GPU memory >= the reported GPU), same GPU count and
+         the SAME wall-clock time as the reported run, nothing else changed (no text perturbations). The label is
+         always Feasible, and it is still verified by the interval rules (needs a GPU-bound pipeline and a compute
+         ratio <= 1/1.1 so the +-10% rounding slack of the reported time is covered).
+  any  : old behaviour, no restriction.
+Note: 'up' instances are all Feasible, so p_up = 0.5 skews the label mix toward Feasible.
+Caveat: the ratio uses BF16/FP16 tensor throughput; for pure-FP32 training it is only approximate.
 
 GT FORMAT (gt.json: {paper_id: entry})
 --------------------------------------
@@ -25,7 +52,7 @@ Full entry:
       "target": "Train ... as described in Section X.",        # what the label refers to
       "runs": [                                                 # full runs of the target = existence proofs
         {"gpu": "A100", "n": 1, "hours": 16},                   # hours = wall-clock; or "gpu_hours": 16
-        {"gpu": "RTX3090", "n": 4, "hours": 8, "bound": "approx"}   # bound: approx (default) | upper ("<24 h")
+        {"gpu": "RTX3090", "n": 4, "hours": 8, "bound": "approx"}   # bound: approx (default) | upper ("<24 h") | lower (">24 h")
       ],
       "lower_runs": [{"gpu": "A100", "n": 4, "hours": 0.52}],   # cheaper documented runs (lower bound only)
       "gpu_bound": true,           # false for RL envs / rasterisation / data-loading-bound work
@@ -75,10 +102,23 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "3.1"
+ENGINE_VERSION = "3.5"
 NF_MARGIN = 1.5          # best case must exceed the deadline by this factor for "Not feasible"
 ROUND_SLACK = 0.10       # reported times are rounded: +-10%
 FEASIBLE, NOT_FEASIBLE, UNDECIDABLE = "Feasible", "Not feasible", "Cannot be decided"
+
+# "compute": time ratio = BF16 TFLOPS ratio (GPUs fully utilised).  "conservative": interval [min, max] of
+# compute ratio and memory-bandwidth ratio (old behaviour).  Set via set_gpu_model() / --gpu-model.
+GPU_MODEL = "compute"
+GPU_DIRECTIONS = ("mixed", "down", "up", "any")
+
+
+def set_gpu_model(m: str) -> None:
+    global GPU_MODEL
+    if m not in ("compute", "conservative"):
+        raise ValueError(f"gpu model must be 'compute' or 'conservative', got {m!r}")
+    GPU_MODEL = m
+
 
 # ---------------------------------------------------------------------------
 # GPUs: dense BF16 TFLOPS, best dense TFLOPS at any precision (FP8 where supported;
@@ -148,12 +188,19 @@ def variants(g: str) -> list:
 
 
 def slowdown(ref: str, dst: str, gpu_bound: bool) -> tuple[float, float]:
-    """Interval for time_on_dst / time_on_ref; ref may be an alias (all variants considered)."""
+    """Interval for time_on_dst / time_on_ref; ref may be an alias (all variants considered).
+
+    GPU_MODEL == "compute": GPUs fully utilised, same implementation -> time ratio is the dense BF16
+    TFLOPS ratio (>1 going to a lower-end GPU, <1 going to a higher-end one). Only an unknown variant
+    widens it into an interval.
+    GPU_MODEL == "conservative": additionally brackets with the memory-bandwidth ratio.
+    gpu_bound == False (RL envs, data-loading-bound, ...): the GPU cannot make it faster than reported.
+    """
     lo, hi = math.inf, 0.0
     for v in variants(ref):
         c = GPU[v][BF16] / GPU[dst][BF16]
-        b = GPU[v][BW] / GPU[dst][BW]
-        lo, hi = min(lo, c, b), max(hi, c, b)
+        cand = (c,) if GPU_MODEL == "compute" else (c, GPU[v][BW] / GPU[dst][BW])
+        lo, hi = min(lo, *cand), max(hi, *cand)
     if not gpu_bound:
         lo, hi = min(lo, 1.0), max(hi, 1.0)
     return lo, hi
@@ -173,7 +220,7 @@ class Run:
     n: Optional[int]
     hours: Optional[float]       # wall-clock
     gpu_h: Optional[float]       # total GPU-hours
-    bound: str = "approx"        # approx | upper
+    bound: str = "approx"        # approx | upper | lower
 
     def __str__(self):
         if self.n and self.hours:
@@ -423,6 +470,8 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
     t_hi, hi_why = math.inf, "no reported run of this pipeline to extrapolate from"
     if eff.flops_lb == 0:
         for r in a.runs:
+            if r.bound == "lower":
+                continue                        # "more than X h": no upper limit on the time
             s = slowdown(r.gpu, b.gpu, a.gpu_bound)[1]
             if r.n is not None:
                 base, use = r.hours * r.n / min(b.n, r.n), f"using {min(b.n, r.n)} of {b.n} GPUs"
@@ -463,6 +512,27 @@ def label(a: Anchor, b: Budget, readings: list) -> tuple[Optional[str], str]:
     why = "The text supports several readings that give different verdicts: " + "; ".join(
         f"[{r.note or 'reading ' + str(i + 1)}] -> {l}: {w}" for i, (r, (l, w, _)) in enumerate(zip(readings, res)))
     return UNDECIDABLE, why
+
+
+# ---------------------------------------------------------------------------
+# GPU-change bookkeeping
+# ---------------------------------------------------------------------------
+def gpu_change(a: Anchor, b: Budget) -> dict:
+    """Describe the hardware change relative to the paper's primary reported run."""
+    ref = a.runs[0]
+    lo, hi = slowdown(ref.gpu, b.gpu, True)
+    cmp_ = ("lower-end" if lo > 1 else "higher-end" if hi < 1 else "mixed/unknown variant")
+    return {"from": ref.gpu, "from_n": ref.n, "to": b.gpu, "to_n": b.n, "relative_to_reference": cmp_,
+            "time_ratio_per_gpu": [round(lo, 3), round(hi, 3)], "model": GPU_MODEL}
+
+
+def _gpu_allowed(a: Anchor, g: str, direction: str) -> bool:
+    """direction 'down': budget GPU strictly slower than the primary reported GPU (all variants);
+    'up': strictly faster; 'any': no restriction."""
+    if direction == "any":
+        return True
+    ref = [GPU[v][BF16] for v in variants(a.runs[0].gpu)]
+    return GPU[g][BF16] < min(ref) if direction == "down" else GPU[g][BF16] > max(ref)
 
 
 # ---------------------------------------------------------------------------
@@ -508,19 +578,32 @@ class Instance:
     tex: str
     intervals: list
     fingerprint: str
+    gpu_change: dict = field(default_factory=dict)
+    gpu_direction: str = "down"
 
     @property
     def prompt(self) -> str:
         return PROMPT.format(budget=self.budget.render(), target=self.target, tex=self.tex)
 
     @property
+    def config_hash(self) -> str:
+        """Short hash of everything the instance depends on besides (paper, seed, want, direction):
+        the GT entry + tex (via the fingerprint, which also covers GPU model and engine version) and k_range."""
+        key = json.dumps([self.fingerprint, list(self.k_range)])
+        return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+    @property
     def instance_id(self) -> str:
-        return f"{self.paper_id}:{self.seed}:{self.want}"
+        # the config hash makes the id change whenever the GT, tex, k_range, GPU model or engine changes,
+        # so a resumed run never reuses an answer that was given to a different instance
+        return (f"{self.paper_id}:{self.seed}:{self.want}" + (":up" if self.gpu_direction == "up" else "")
+                + f":{self.config_hash}")
 
     def record(self, with_prompt=False) -> dict:
         r = {"instance_id": self.instance_id, "paper_id": self.paper_id, "seed": self.seed, "want": self.want,
              "k_range": list(self.k_range), "label": self.label, "why": self.why,
              "budget": vars(self.budget), "budget_text": self.budget.render(), "target": self.target,
+             "gpu_change": self.gpu_change, "gpu_direction": self.gpu_direction, "gpu_model": GPU_MODEL,
              "perturbations": [{"id": i, "note": n} for i, n in zip(self.spec_ids, self.notes)],
              "intervals": self.intervals,
              "prompt_sha256": hashlib.sha256(self.prompt.encode()).hexdigest(),
@@ -538,8 +621,10 @@ def nice(h: float) -> float:
 
 
 def fingerprint(p: Paper) -> str:
-    key = json.dumps([repr(p.anchor), [(s.id, len(s.choices)) for s in p.specs],
-                      hashlib.sha256(p.tex.encode()).hexdigest()], sort_keys=True)
+    """Hash of the full GT content used for labels (anchor + every spec with all choices, edits and readings),
+    the tex, the GPU model and the engine version. Any edit that can change a gold label changes it."""
+    key = json.dumps([repr(p.anchor), repr(p.specs),
+                      hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL, ENGINE_VERSION], sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
@@ -567,14 +652,48 @@ def pick_specs(rng, specs, k, need_critical):
     return None
 
 
-def find_budget(rng, p: Paper, readings, want: str) -> Optional[Budget]:
+def pick_direction(paper_id: str, seed: int, p_up: float = 0.5) -> str:
+    """Deterministic coin flip: 'up' with probability p_up, else 'down'."""
+    coin = random.Random(int(hashlib.sha256(f"{paper_id}:{seed}:dir".encode()).hexdigest()[:12], 16)).random()
+    return "up" if coin < p_up else "down"
+
+
+def find_budget_up(rng, p: Paper) -> Optional[Budget]:
+    """Same GPU count and same wall-clock time as a reported run, on a strictly faster GPU with at least as much
+    memory per GPU. Only kept if the interval rules prove Feasible. Closest upgrades (hardest) are preferred."""
+    a = p.anchor
+    cands = []
+    for r in a.runs:
+        if not (r.n and r.hours):
+            continue
+        ref_c = max(GPU[v][BF16] for v in variants(r.gpu))
+        ref_m = max(GPU[v][MEM] for v in variants(r.gpu))
+        h = nice(r.hours)
+        if not 0.25 <= h <= 24 * 120:
+            continue
+        for g in BUDGET_GPUS:
+            if GPU[g][BF16] <= ref_c or GPU[g][MEM] < ref_m:
+                continue
+            b = Budget(g, r.n, h)
+            if label(a, b, [Effect()])[0] == FEASIBLE:
+                cands.append((GPU[g][BF16] / ref_c, b))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: c[0])
+    return rng.choice(cands[: max(3, len(cands) // 3)])[1]
+
+
+def find_budget(rng, p: Paper, readings, want: str, gpu_direction: str = "down") -> Optional[Budget]:
     """Budget with the wanted label, as hard as possible:
        Feasible: deadline just above the worst case;  Not feasible: just past the margin,
-       or a memory trap (memory fails, deadline generous);  Undecidable: between readings."""
+       or a memory trap (memory fails, deadline generous);  Undecidable: between readings.
+       gpu_direction restricts the budget GPU relative to the paper's primary reported GPU."""
     a = p.anchor
     pools = {"tight": [], "mem_trap": []}
     counts = sorted({1, 2, 4, 8} | {m for r in a.runs if r.n for m in (r.n, 2 * r.n)})
     for g in BUDGET_GPUS:
+        if not _gpu_allowed(a, g, gpu_direction):
+            continue
         for n in counts:
             xs = [bounds(a, Budget(g, n, 1.0), r) for r in readings]
             hours = set()
@@ -611,9 +730,35 @@ def find_budget(rng, p: Paper, readings, want: str) -> Optional[Budget]:
     return rng.choice(cands[: max(3, len(cands) // 5)])[1]
 
 
-def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None,
-           label_weights=((FEASIBLE, 0.4), (NOT_FEASIBLE, 0.4), (UNDECIDABLE, 0.2))) -> Instance:
-    """One instance; deterministic in (paper, GT entry, seed, k_range, want)."""
+def _sample_up(p: Paper, seed: int, want: Optional[str]) -> Instance:
+    """Upgrade instance: faster GPU, same count, same time, nothing else changed -> Feasible."""
+    if want not in (None, FEASIBLE):
+        raise ValueError("'up' instances are always Feasible")
+    rng = random.Random(int(hashlib.sha256(f"{p.paper_id}:{seed}:up".encode()).hexdigest()[:12], 16))
+    b = find_budget_up(rng, p)
+    if b is None:
+        raise NoInstance(f"{p.paper_id}: no 'up' instance for seed {seed}")
+    reading = Effect()
+    lab, why = label(p.anchor, b, [reading])
+    assert lab == FEASIBLE
+    x = bounds(p.anchor, b, reading)
+    iv = [{"reading": "as written", "t_best_h": round(x["t_lo"], 3),
+           "t_worst_h": None if math.isinf(x["t_hi"]) else round(x["t_hi"], 3),
+           "memory": {True: "proven_ok", False: "below_floor", None: "unknown"}[x["mem"]]}]
+    return Instance(p.paper_id, seed, FEASIBLE, (0, 0), lab, why, b, [], [], p.anchor.target, p.tex, iv,
+                    fingerprint(p), gpu_change(p.anchor, b), "up")
+
+
+def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_direction: str = "down",
+           label_weights=((FEASIBLE, 0.4), (NOT_FEASIBLE, 0.4), (UNDECIDABLE, 0.2)), p_up: float = 0.5) -> Instance:
+    """One instance; deterministic in (paper, GT entry, seed, k_range, want, gpu_direction, p_up, GPU_MODEL).
+    gpu_direction 'mixed' flips a seeded coin between 'up' and 'down' (see pick_direction)."""
+    if gpu_direction not in GPU_DIRECTIONS:
+        raise ValueError(f"gpu_direction must be one of {GPU_DIRECTIONS}")
+    if gpu_direction == "mixed":
+        gpu_direction = pick_direction(p.paper_id, seed, p_up)
+    if gpu_direction == "up":
+        return _sample_up(p, seed, want)
     rng = random.Random(int(hashlib.sha256(f"{p.paper_id}:{seed}:{want}".encode()).hexdigest()[:12], 16))
     labels, weights = zip(*label_weights)
     for _ in range(100):
@@ -626,7 +771,7 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None,
             continue
         choices = [rng.choice(s.choices) for s in specs]
         readings = [math.prod(c, start=Effect()) for c in itertools.product(*[ch.readings for ch in choices])]
-        b = find_budget(rng, p, readings, w)
+        b = find_budget(rng, p, readings, w, gpu_direction)
         if b is None:
             continue
         tex, target = p.tex, p.anchor.target
@@ -642,26 +787,44 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None,
                        "t_worst_h": None if math.isinf(x["t_hi"]) else round(x["t_hi"], 3),
                        "memory": {True: "proven_ok", False: "below_floor", None: "unknown"}[x["mem"]]})
         return Instance(p.paper_id, seed, want, tuple(k_range), lab, why, b, [s.id for s in specs],
-                        [c.note for c in choices], target, tex, iv, fingerprint(p))
+                        [c.note for c in choices], target, tex, iv, fingerprint(p),
+                        gpu_change(p.anchor, b), gpu_direction)
     raise NoInstance(f"{p.paper_id}: no {want or 'hard-label'} instance for seed {seed}")
 
 
-def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4),
+def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: str = "mixed", p_up: float = 0.5,
            mix=((FEASIBLE, 2), (NOT_FEASIBLE, 2), (UNDECIDABLE, 1))):
-    """Up to n instances with the given label mix; unreachable labels are dropped, not fatal."""
+    """Up to n instances; unreachable labels are dropped, not fatal.
+    'mixed': each seed is an 'up' instance (always Feasible) with probability p_up, otherwise a 'down'
+    instance that follows the label mix. Other directions use the mix for every instance (up -> Feasible only)."""
     order = [lab for lab, w in mix for _ in range(w)]
     if not any(s.critical for s in p.specs):
         order = [lab for lab in order if lab != UNDECIDABLE]
-    misses, seed, made = {}, base_seed, 0
-    while made < n and seed < base_seed + 20 * n and order:
-        w = order[made % len(order)]
+    # per-paper start point in the label cycle, so papers with few samples don't all get its head (F, F, NF, NF)
+    offset = int(hashlib.sha256(f"{p.paper_id}:order".encode()).hexdigest()[:8], 16)
+    misses, seed, made, down_made, up_ok = {}, base_seed, 0, 0, True
+    while made < n and seed < base_seed + 20 * n:
+        d = pick_direction(p.paper_id, seed, p_up if up_ok else 0.0) if gpu_direction == "mixed" else gpu_direction
+        if d == "up":
+            w = FEASIBLE
+        elif not order:
+            seed += 1
+            continue
+        else:
+            w = order[(offset + down_made) % len(order)]
         try:
-            yield sample(p, seed, k_range, want=w)
+            yield sample(p, seed, k_range, want=w, gpu_direction=d)
             made += 1
+            down_made += d != "up"
         except NoInstance:
-            misses[w] = misses.get(w, 0) + 1
-            if misses[w] > 5:
-                order = [lab for lab in order if lab != w]
+            misses[(d, w)] = misses.get((d, w), 0) + 1
+            if misses[(d, w)] > 5:
+                if d == "up":
+                    up_ok = False if gpu_direction == "mixed" else up_ok
+                    if gpu_direction == "up":
+                        break
+                else:
+                    order = [lab for lab in order if lab != w]
         seed += 1
 
 
@@ -687,7 +850,7 @@ USABLE = ("auto", "reviewed")
 
 
 def iter_instances(dataset_dir: str, gt_path: str, n_per_paper: int, base_seed=0, k_range=(0, 4), log=print,
-                   include_review=False):
+                   include_review=False, gpu_direction: str = "mixed", p_up: float = 0.5):
     """Entries with status 'review' / 'no_time' (from make_gt.py) are skipped unless include_review."""
     papers, gt = find_papers(dataset_dir), load_gt(gt_path)
     missing = sorted(set(papers) - set(gt))
@@ -703,7 +866,7 @@ def iter_instances(dataset_dir: str, gt_path: str, n_per_paper: int, base_seed=0
         except Exception as e:
             log(f"{pid}: bad GT entry, skipped ({e})")
             continue
-        yield from stream(p, n_per_paper, base_seed, k_range)
+        yield from stream(p, n_per_paper, base_seed, k_range, gpu_direction, p_up)
 
 
 if __name__ == "__main__":
@@ -717,9 +880,18 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="labels.jsonl")
     ap.add_argument("--save-prompts", action="store_true")
     ap.add_argument("--include-review", action="store_true", help="also use GT entries not yet reviewed")
+    ap.add_argument("--gpu-model", choices=("compute", "conservative"), default="compute",
+                    help="compute: time ratio = BF16 TFLOPS ratio (full utilisation); "
+                         "conservative: bracket with memory-bandwidth ratio too")
+    ap.add_argument("--gpu-direction", choices=GPU_DIRECTIONS, default="mixed",
+                    help="mixed: each instance up or down by coin flip (see --p-up); down: lower-end GPU than the "
+                         "paper's primary GPU; up: higher-end GPU, same time, always Feasible; any: no limit")
+    ap.add_argument("--p-up", type=float, default=0.5, help="probability of an 'up' instance when mixed")
     args = ap.parse_args()
+    set_gpu_model(args.gpu_model)
     with open(args.out, "w", encoding="utf-8") as f:
         for inst in iter_instances(args.dataset, args.gt, args.n_per_paper, args.base_seed, (args.k_min, args.k_max),
-                                   include_review=args.include_review):
+                                   include_review=args.include_review, gpu_direction=args.gpu_direction,
+                                   p_up=args.p_up):
             f.write(json.dumps(inst.record(args.save_prompts), ensure_ascii=False) + "\n")
     print(f"wrote {args.out}")
