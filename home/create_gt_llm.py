@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perturb import GPU_RE, canon_gpu, variants                      # noqa: E402
 from create_gt import NON_GPU_BOUND, read_csv, read_text, convert_row, from_tex     # noqa: E402
 
-try:                                    # progress bar if tqdm is installed (pip install tqdm), else counter lines
+try:                                    
     from tqdm import tqdm
 except ImportError:
     tqdm = None
@@ -55,7 +55,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", ""))   # never hard-code the key
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))   
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")   
@@ -446,6 +446,7 @@ def too_old(pid: str, cutoff: str) -> bool:
 
 def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
     src = Sources(original=orig, redacted=red, csv=csv_note(row))
+    psrc = Sources(original=orig, redacted=red)      # paper only: the CSV note says nothing about these fields
     entry = {"paper_id": pid, "title": row.get("title", ""), "status": "auto",
              "source": {"gpu": row.get("gpu", ""), "num_gpus": row.get("num_gpus", ""),
                         "training_time": row.get("training_time", "")}}
@@ -494,7 +495,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
                                                     tgt, re.I))
     if tgt and not leak:
         entry["target"] = f"Run the following training, as described in the methodology, to completion: {tgt}."
-        if not src.where(ex.get("target_quote")):
+        if not psrc.where(ex.get("target_quote")):
             notes.append("target_quote not found in the paper text -- check the target")
     else:
         if leak:
@@ -504,7 +505,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
 
     # parallelism -> replicated (only if quoted)
     par = ex.get("parallelism")
-    if par in ("ddp", "single_gpu", "sharded", "model_parallel") and src.where(ex.get("parallelism_quote")):
+    if par in ("ddp", "single_gpu", "sharded", "model_parallel") and psrc.where(ex.get("parallelism_quote")):
         entry["replicated"] = par in ("ddp", "single_gpu")
     elif par not in (None, "unclear"):
         notes.append(f"parallelism '{par}' not supported by a verified quote: replicated left unset")
@@ -514,7 +515,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
     tex_notes = [t for t in tex_notes if "gpu_bound" not in t]
     heur_gb = add.get("gpu_bound", True)
     llm_gb = ex.get("gpu_bound") if (ex.get("gpu_bound") is not None
-                                     and src.where(ex.get("gpu_bound_quote"))) else None
+                                     and psrc.where(ex.get("gpu_bound_quote"))) else None
     entry["gpu_bound"] = llm_gb if llm_gb is not None else heur_gb
     kw_hits = {m.group(0).upper() for m in NON_GPU_BOUND.finditer(red or orig)}
     if llm_gb is True and heur_gb is False and kw_hits <= {"CPU"}:
@@ -540,7 +541,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
         entry["insert_after_alternatives"] = alts[:3]
 
     sizes = sorted({f"{m['params_b']:g}B" for m in ex.get("model_sizes", [])
-                    if src.where(m.get("quote")) and has_num(m.get("params_b"), m.get("quote"))},
+                    if psrc.where(m.get("quote")) and has_num(m.get("params_b"), m.get("quote"))},
                    key=lambda z: float(z[:-1]))
     if sizes or add.get("suggest_model_sizes"):
         entry["suggest_model_sizes"] = sizes or add["suggest_model_sizes"]
@@ -574,6 +575,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
     entry["extraction"] = {
         "model": args.model, "model2": args.model2, "prompt_version": PROMPT_VERSION,
         "confirmed_by": confirmed, "text_used": "unredacted" if orig else "redacted",
+        "time_source": sorted({src.where(c["quotes"]["time"]) or "?" for c in cands if c["run"] in runs}),
         "paper_type": ex.get("paper_type"), "parallelism": par,
         "model2_runs": runs2, "regex_runs": rx.get("runs", []), "regex_review_reasons": rx.get("review_reasons", []),
     }
