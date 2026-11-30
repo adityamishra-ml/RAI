@@ -126,6 +126,7 @@ GPU = {
     "RTX2080Ti":   (54,   54,   11,  0.62, "NVIDIA RTX 2080 Ti"),
     "RTX3090":     (71,   71,   24,  0.94, "NVIDIA RTX 3090"),
     "RTX4090":     (165,  330,  24,  1.01, "NVIDIA RTX 4090"),
+    "RTX5090":     (209,  419,  32,  1.79, "NVIDIA RTX 5090"),            # approximate -- check datasheet
     "A10":         (125,  125,  24,  0.60, "NVIDIA A10"),
     "A40":         (150,  150,  48,  0.70, "NVIDIA A40"),
     "RTXA6000":    (155,  155,  48,  0.77, "NVIDIA RTX A6000"),
@@ -137,7 +138,10 @@ GPU = {
     "H100-PCIe":   (756,  1513, 80,  2.00, "NVIDIA H100 80GB PCIe"),
     "H100-80GB":   (989,  1979, 80,  3.35, "NVIDIA H100 80GB SXM"),
     "H800-80GB":   (989,  1979, 80,  3.35, "NVIDIA H800 80GB"),
+    "H20":         (148,  296,  96,  4.00, "NVIDIA H20 96GB"),            # approximate -- check datasheet
     "H200":        (989,  1979, 141, 4.80, "NVIDIA H200 141GB"),
+    "GH200-96GB":  (989,  1979, 96,  4.00, "NVIDIA GH200 96GB"),          # approximate -- check datasheet
+    "GH200-144GB": (989,  1979, 144, 4.90, "NVIDIA GH200 144GB"),
     "B200":        (2250, 4500, 180, 8.00, "NVIDIA B200 180GB"),
     "MI250X":      (383,  383,  128, 3.20, "AMD MI250X 128GB"),
     "MI300X":      (1307, 2615, 192, 5.30, "AMD MI300X 192GB"),
@@ -146,13 +150,15 @@ BF16, BEST, MEM, BW, NAME = range(5)
 ALIASES = {                      # unknown variant -> all candidates
     "A100": ["A100-40GB", "A100-80GB"], "V100": ["V100-16GB", "V100-32GB"],
     "H100": ["H100-PCIe", "H100-80GB"], "A800": ["A800-80GB"], "H800": ["H800-80GB"],
+    "GH200": ["GH200-96GB", "GH200-144GB"],
 }
-BUDGET_GPUS = [g for g in GPU if g not in ("A800-80GB", "H800-80GB", "H100-PCIe", "RTX2080Ti", "A10", "L40")]
+BUDGET_GPUS = [g for g in GPU if g not in ("A800-80GB", "H800-80GB", "H100-PCIe", "RTX2080Ti", "A10", "L40", "H20",
+                                          "GH200-96GB", "GH200-144GB", "RTX5090")]
 
 
 GPU_RE = re.compile(
-    r"(?<![A-Z0-9])(B200|H200|H100|H800|A100|A800|RTX\s?A6000|A6000|A40|A10(?!0)|L40S|L40(?!S)|L4(?!0)|T4(?!0)|V100|"
-    r"(?:RTX\s?)?(?:4090|3090|2080\s?TI)|MI250X|MI300X)", re.I)
+    r"(?<![A-Z0-9])(B200|GH200|H200|H100|H800|H20(?!\d)|A100|A800|RTX\s?A6000|A6000|A40|A10(?!0)|L40S|L40(?!S)|"
+    r"L4(?!0)|T4(?!0)|V100|(?:RTX\s?)?(?:5090|4090|3090|2080\s?TI)|MI250X|MI300X)", re.I)
 
 
 def canon_gpu(s: str) -> str:
@@ -169,10 +175,13 @@ def canon_gpu(s: str) -> str:
         if "PCIE" in rest:
             return "H100-PCIe"
         return "H100-80GB" if "SXM" in rest else "H100"
+    if fam == "GH200":
+        return {"96": "GH200-96GB", "144": "GH200-144GB"}.get(mem, "GH200")
     if fam in ("A100", "V100"):
         cand = f"{fam}-{mem}GB"
         return cand if cand in GPU else fam
     return {"A800": "A800-80GB", "H800": "H800-80GB", "A6000": "RTXA6000", "4090": "RTX4090", "3090": "RTX3090",
+            "5090": "RTX5090",
             "2080TI": "RTX2080Ti"}.get(fam, fam)
 
 

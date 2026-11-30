@@ -50,7 +50,7 @@ from create_gt import NON_GPU_BOUND, read_csv, read_text, convert_row, from_tex 
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", ""))   # never hard-code the key
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")   
@@ -67,9 +67,15 @@ UNIT_RE = {
     "hours": r"\d\s*h\b|hours?|hrs?\b|\bh\b",
     "days": r"day",
     "weeks": r"week",
-    "gpu_hours": r"gpu[\s-]*(h\b|hours?|hrs?)|[a-z]\d{2,4}[\s-]*(h\b|hours?)",
-    "gpu_days": r"gpu[\s-]*days?",
+    "gpu_hours": r"gpu[^.;\n]{0,20}?(h\b|hours?|hrs?\b)|[a-z]\d{2,4}[\s-]*(h\b|hours?)",
+    "gpu_days": r"gpu[^.;\n]{0,20}?days?",
 }
+HYPHENS = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"), "-")
+
+
+def dehyphen(s: str) -> str:
+    """Unicode hyphens / dashes / minus -> '-' (papers write 'GPU\u2011hours')."""
+    return (s or "").translate(HYPHENS)
 
 # ---------------------------------------------------------------------------
 # 1. What the LLM must return (strict JSON schema)
@@ -155,10 +161,14 @@ def clean_tex(tex: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+def csv_note(row: dict) -> str:
+    """The CSV note exactly as the LLM sees it (also the text its CSV quotes are verified against)."""
+    return (f"gpu: {row.get('gpu', '')}\nnum_gpus: {row.get('num_gpus', '')}\n"
+            f"training_time: {row.get('training_time', '')}")
+
+
 def build_user(row: dict, text: str, label: str) -> str:
-    return (f"CSV NOTE (curated by the dataset authors)\n"
-            f"gpu: {row.get('gpu', '')}\nnum_gpus: {row.get('num_gpus', '')}\n"
-            f"training_time: {row.get('training_time', '')}\n\n"
+    return (f"CSV NOTE (curated by the dataset authors)\n{csv_note(row)}\n\n"
             f"PAPER TEXT ({label}, LaTeX)\n<<<\n{text}\n>>>")
 
 
@@ -212,7 +222,7 @@ def extract(get_client, model: str, user: str, pdir: str, args):
 # ---------------------------------------------------------------------------
 def norm(s: str) -> str:
     """Match quotes regardless of whitespace, LaTeX commands, braces, math mode and dash/quote styles."""
-    s = (s or "").replace("\\times", "x").replace("×", "x").replace("\\%", "%")
+    s = dehyphen(s).replace("\\times", "x").replace("×", "x").replace("\\%", "%")
     for a, b in (("–", "-"), ("—", "-"), ("’", "'"), ("“", '"'), ("”", '"'), ("``", '"'), ("''", '"')):
         s = s.replace(a, b)
     s = re.sub(r"\\[a-zA-Z]+\*?", "", s)               # \textbf, \cref, ... (arguments are kept)
@@ -225,11 +235,14 @@ class Sources:
         self.src = {k: norm(v) for k, v in texts.items() if v}
 
     def where(self, quote):
-        """Name of the source that contains the quote, or None."""
-        q = norm(quote)
-        if len(q) < 3:
-            return None
-        return next((k for k, v in self.src.items() if q in v), None)
+        """Name of the source that contains the quote, or None. A leading CSV field label ('training_time: ')
+        is accepted, since the LLM sees the CSV note with its labels."""
+        for cand in (quote or "", re.sub(r"^\s*(gpu|num_gpus|training_time)\s*:\s*", "", quote or "")):
+            q = norm(cand)
+            hit = len(q) >= 3 and next((k for k, v in self.src.items() if q in v), None)
+            if hit:
+                return hit
+        return None
 
 
 WORDS = {"a single": 1, "single": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
@@ -279,7 +292,8 @@ def check_run(x: dict, src: Sources) -> dict:
     c = {"time_quote_in": src.where(x.get("time_quote")),
          "time_value_in_quote": has_num(x.get("time_value"), x.get("time_quote")),
          "time_low_in_quote": x.get("time_value_low") is None or has_num(x["time_value_low"], x.get("time_quote")),
-         "unit_in_quote": bool(re.search(UNIT_RE.get(x.get("time_unit"), r"(?!)"), (x.get("time_quote") or "").lower())),
+         "unit_in_quote": bool(re.search(UNIT_RE.get(x.get("time_unit"), r"(?!)"),
+                                         dehyphen(x.get("time_quote")).lower())),
          "gpu_quote_in": src.where(x.get("gpu_quote"))}
     c["gpu"] = verified_gpu(x.get("gpu"), x.get("gpu_quote")) if c["gpu_quote_in"] else None
     n = x.get("n_gpus")
@@ -426,8 +440,7 @@ def too_old(pid: str, cutoff: str) -> bool:
 
 
 def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
-    src = Sources(original=orig, redacted=red,
-                  csv=" ; ".join(row.get(k, "") for k in ("gpu", "num_gpus", "training_time")))
+    src = Sources(original=orig, redacted=red, csv=csv_note(row))
     entry = {"paper_id": pid, "title": row.get("title", ""), "status": "auto",
              "source": {"gpu": row.get("gpu", ""), "num_gpus": row.get("num_gpus", ""),
                         "training_time": row.get("training_time", "")}}
@@ -599,8 +612,19 @@ def main():
             _client.append(AzureOpenAI(api_key=API_KEY, azure_endpoint=BASE_URL, api_version=API_VERSION))
         return _client[0]
 
+    rows = read_csv(csv_path)
+    no_id = [r.get("title", "?")[:60] for r in rows if not r.get("arxiv_id", "").strip()]
+    if no_id:
+        print(f"WARNING: {len(no_id)} CSV rows have no arxiv_id and are skipped: " + " | ".join(no_id))
+    id_count = {}
+    for r in rows:
+        k = r.get("arxiv_id", "").strip()
+        id_count[k] = id_count.get(k, 0) + 1
+    dup = {k for k, v in id_count.items() if k and v > 1}
+    if dup:
+        print(f"WARNING: arxiv_id used by several CSV rows (only one paper folder each): {', '.join(sorted(dup))}")
     gt, stats, tokens, done = {}, {}, {"input": 0, "output": 0}, 0
-    for row in read_csv(csv_path):
+    for row in rows:
         pid = row.get("arxiv_id", "").strip()
         if not pid or (only and pid not in only):
             continue
@@ -652,6 +676,10 @@ def main():
                         tokens["input"] += uu.get("input_tokens", 0)
                         tokens["output"] += uu.get("output_tokens", 0)
                 entry = build_entry(row, pid, red, orig, ex, ex2, args, truncated)
+                if pid in dup:
+                    entry["status"] = "review"
+                    entry.setdefault("review_reasons", []).insert(
+                        0, f"arxiv_id {pid} appears in {id_count[pid]} CSV rows (different papers?) -- fix the CSV")
             except Exception as e:
                 print(f"  {pid}: FAILED ({e})")
                 stats["failed"] = stats.get("failed", 0) + 1
