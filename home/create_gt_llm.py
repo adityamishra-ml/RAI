@@ -523,8 +523,11 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
     elif llm_gb is not None and llm_gb != heur_gb:
         reasons.append(f"gpu_bound: LLM says {llm_gb} ({ex.get('gpu_bound_quote')!r}), keyword heuristic says "
                        f"{heur_gb} -- check")
+    elif llm_gb is None and heur_gb is False and kw_hits <= {"CPU"}:
+        entry["gpu_bound"] = True                    # a bare mention of 'CPU' does not make training CPU-bound
+        notes.append("gpu_bound: keyword heuristic only matched 'CPU'; set to true")
     elif llm_gb is None and heur_gb is False:
-        reasons.append("gpu_bound=false from keywords only (RL/rendering/simulation/CPU) -- check")
+        reasons.append(f"gpu_bound=false from keywords only ({', '.join(sorted(kw_hits))}) -- check")
 
     s = (ex.get("insert_after") or "").strip()
     anchor_tex = red or orig
@@ -670,7 +673,7 @@ def main():
                     old = json.load(f)
             except ValueError:
                 pass
-        if old.get("status") == "reviewed" and not args.force:
+        if (old.get("status") == "reviewed" or old.get("manual")) and not args.force:   # never overwrite a human decision
             gt[pid] = old
             stats["reviewed (kept)"] = stats.get("reviewed (kept)", 0) + 1
             step(pid, "reviewed (kept)")
