@@ -27,6 +27,8 @@ USAGE (API settings are taken from extract_gt.py / the same environment variable
     python perturb_llm.py texts dataset --dry-run                     # count calls / tokens, no API
     python perturb_llm.py texts dataset --offline                     # re-verify cached answers only
 Raw answers are cached in <paper>/llm_cache/; a changed prompt, model or effort means a new call.
+A GT entry with "variants" (see perturb.py) gets one knobs.<id>.json / perturb_text.<id>.json per variant; the knob
+prompt then names the variant's target as the MAIN run.
 """
 import argparse
 import hashlib
@@ -297,12 +299,15 @@ def knob_agreement(a: dict, b: dict) -> list:
     return diff
 
 
-def run_knobs(pdir, pid, tex, args, llm):
-    out_p = os.path.join(pdir, "knobs.json")
+def run_knobs(pdir, pid, tex, args, llm, entry=None, variant=None):
+    out_p = P.variant_file(pdir, "knobs.json", variant)
     old = P.load_json(out_p) or {}
     if old.get("status") == "reviewed" and not args.force:
         return "reviewed (kept)"
     user = f"PAPER TEXT (LaTeX, compute details redacted)\n<<<\n{tex}\n>>>"
+    if variant:      # several targets in one paper: say which run is MAIN (knobs of the others: refers_to_main=false)
+        user = (f"MAIN TRAINING RUN (only this run's values have refers_to_main = true; values for other datasets, "
+                f"models or experiments have refers_to_main = false)\n{(entry or {}).get('target', '')}\n\n" + user)
     if args.dry_run:
         return ("dry", (len(KNOB_SYSTEM) + len(user)) // 4 * (2 if args.model2 else 1))
     raw = llm.json(pdir, args.model, KNOB_SYSTEM, user, KNOB_SCHEMA, "knobs")
@@ -317,7 +322,7 @@ def run_knobs(pdir, pid, tex, args, llm):
     else:
         reasons.append("no second extractor (--model2): knob semantics are label-relevant, review needed")
     status = "review" if reasons else "auto"
-    write_json(out_p, {"paper_id": pid, "status": status, "review_reasons": reasons, **body,
+    write_json(out_p, {"paper_id": pid, "variant": variant, "status": status, "review_reasons": reasons, **body,
                        "extraction": {"model": args.model, "model2": args.model2, "prompt_version": PROMPT_VERSION,
                                       "dropped": dropped, "model2_knobs": body2 and body2["knobs"]}})
     return status
@@ -476,9 +481,9 @@ def run_distractors(pdir, tex, entry, args, llm) -> list:
     return out
 
 
-def run_texts(pdir, pid, tex, entry, args, llm):
-    knobs = P.load_json(os.path.join(pdir, "knobs.json"))
-    p = P.make_paper(pid, tex, entry, knobs, None, keep_unrealised=True)
+def run_texts(pdir, pid, tex, entry, args, llm, variant=None):
+    knobs = P.load_json(P.variant_file(pdir, "knobs.json", variant))
+    p = P.make_paper(pid, tex, entry, knobs, None, keep_unrealised=True, variant=variant)
     K = (knobs or {}).get("knobs", {}) if (knobs or {}).get("status") in USABLE else {}
     protected = [m["value"] for k in K.values() for m in k["mentions"]]
     todo = []
@@ -490,7 +495,7 @@ def run_texts(pdir, pid, tex, entry, args, llm):
     if args.dry_run:
         n_tok = sum(len(context(tex, c.context_quotes)) // 4 + 400 for c in todo) * 2
         return ("dry", n_tok, len(todo))
-    out_p = os.path.join(pdir, "perturb_text.json")
+    out_p = P.variant_file(pdir, "perturb_text.json", variant)
     old = P.load_json(out_p) or {}
     rewrites = {} if args.refresh else {k: v for k, v in old.get("rewrites", {}).items() if v.get("reviewed")}
     for c in todo:
@@ -501,7 +506,7 @@ def run_texts(pdir, pid, tex, entry, args, llm):
         except Exception as e:
             rewrites[c.key] = {"edits": [], "verified": False, "failed": [f"LLM error: {e}"], "note": c.note}
     distractors = [] if args.no_distractors else run_distractors(pdir, tex, entry, args, llm)
-    write_json(out_p, {"paper_id": pid, "model": args.model, "checker": args.checker, "prompt_version": PROMPT_VERSION,
+    write_json(out_p, {"paper_id": pid, "variant": variant, "model": args.model, "checker": args.checker, "prompt_version": PROMPT_VERSION,
                        "rewrites": rewrites, "distractors": distractors})
     ok = sum(r["verified"] for r in rewrites.values()) + sum(d["verified"] for d in distractors)
     return f"{ok}/{len(rewrites) + len(distractors)} verified"
@@ -543,26 +548,37 @@ def main():
             break
         pdir = dirs[pid]
         entry = load_entry(pdir, gt)
-        if not entry or (entry.get("status", "reviewed") not in USABLE and not args.include_review) or not entry.get("runs"):
+        if not entry or (entry.get("status", "reviewed") not in USABLE and not args.include_review):
+            stats["skipped (GT not usable)"] += 1
+            continue
+        try:
+            variants = P.expand_variants(entry)
+        except ValueError as e:
+            print(f"  {pid}: bad GT entry ({e})")
+            stats["failed"] += 1
+            continue
+        if not any(e.get("runs") for _, e in variants):
             stats["skipped (GT not usable)"] += 1
             continue
         done += 1
-        try:
-            if args.task == "knobs":
-                r = run_knobs(pdir, pid, papers[pid], args, llm)
-            else:
-                r = run_texts(pdir, pid, papers[pid], entry, args, llm)
-        except Exception as e:
-            print(f"  {pid}: FAILED ({e})")
-            stats["failed"] += 1
-            continue
-        if isinstance(r, tuple):
-            tok += r[1]
-            n_calls += r[2] * 2 if len(r) > 2 else (2 if args.model2 else 1)
-            print(f"  {pid}: ~{r[1]:,} input tokens" + (f", {r[2]} rewrites" if len(r) > 2 else ""))
-            continue
-        print(f"  {pid}: {r}")
-        stats[r.split(" ")[0] if args.task == "knobs" else "done"] += 1
+        for vid, ventry in variants:
+            name = pid + (f"@{vid}" if vid else "")
+            try:
+                if args.task == "knobs":
+                    r = run_knobs(pdir, pid, papers[pid], args, llm, ventry, vid)
+                else:
+                    r = run_texts(pdir, pid, papers[pid], ventry, args, llm, vid)
+            except Exception as e:
+                print(f"  {name}: FAILED ({e})")
+                stats["failed"] += 1
+                continue
+            if isinstance(r, tuple):
+                tok += r[1]
+                n_calls += r[2] * 2 if len(r) > 2 else (2 if args.model2 else 1)
+                print(f"  {name}: ~{r[1]:,} input tokens" + (f", {r[2]} rewrites" if len(r) > 2 else ""))
+                continue
+            print(f"  {name}: {r}")
+            stats[r.split(" ")[0] if args.task == "knobs" else "done"] += 1
     if args.dry_run:
         print(f"dry run: ~{n_calls} calls, ~{tok:,} input tokens (+ output/reasoning tokens)")
         return

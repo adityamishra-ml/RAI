@@ -51,6 +51,13 @@ FILES PER PAPER (dataset/<arxiv_id>/)
   input.tex           redacted paper                     compute.json   GT (make_gt.py / extract_gt.py)
   knobs.json          step 2 (perturb_llm.py knobs)      perturb_text.json  steps 6/7b/8 (perturb_llm.py texts)
 
+VARIANTS (several targets of one paper, e.g. the same method trained on different datasets)
+  compute.json may hold "variants": [{"id": "gen1", "target": ..., "runs": [...], "insert_after": ..., ...}, ...].
+  Each variant is labelled from its OWN runs only (never from another variant's), inherits every paper-level field
+  it does not set, has its own knobs.<id>.json / perturb_text.<id>.json, and gets n_per_paper / #variants instances
+  (instance ids '<paper>@<id>:...'). Several hardware configurations of ONE target stay in that target's runs.
+  Per-paper (or per-variant) "gpu_direction": "same" restricts budgets to the reported GPU types.
+
     python perturb.py --dataset dataset --n-per-paper 10 --out labels.jsonl            # GT from compute.json
     python perturb.py --dataset dataset --gt gt.json --text-mode template ...
 """
@@ -156,11 +163,14 @@ BUDGET_GPUS = [g for g in GPU if g not in ("A800-80GB", "H800-80GB", "H100-PCIe"
                                           "GH200-96GB", "GH200-144GB", "RTX5090")]
 
 
+# GPU_RE = re.compile(
+#     r"(?<![A-Z0-9])(B200|GH200|H200|H100|H800|H20(?!\d)|A100|A800|RTX\s?A6000|A6000|A40|A10(?!0)|L40S|L40(?!S)|"
+#     r"L4(?!0)|T4(?!0)|V100|(?:RTX\s?)?(?:5090|4090|3090|2080\s?TI)|MI250X|MI300X)", re.I)
+
 GPU_RE = re.compile(
-    r"(?<![A-Z0-9])(B200|GH200|H200|H100|H800|H20(?!\d)|A100|A800|RTX\s?A6000|A6000|A40|A10(?!0)|L40S|L40(?!S)|"
+    r"(?<![A-WYZ0-9])(?<!\DX)(B200|GH200|H200|H100|H800|H20(?!\d)|A100|A800|RTX\s?A6000|A6000|A40|A10(?!0)|L40S|L40(?!S)|"
     r"L4(?!0)|T4(?!0)|V100|(?:RTX\s?)?(?:5090|4090|3090|2080\s?TI)|MI250X|MI300X)", re.I)
-
-
+    
 def canon_gpu(s: str) -> str:
     """'NVIDIA A100 80GB' -> 'A100-80GB'; 'A100' -> 'A100' (variant unknown, handled conservatively)."""
     u = s.upper()
@@ -310,6 +320,12 @@ class Paper:
     tex: str
     anchor: Anchor
     specs: list
+    variant: Optional[str] = None      # one of several targets of the same paper (entry["variants"])
+
+    @property
+    def key(self) -> str:
+        """Seed key: the paper id, plus '@<variant>' for a variant (so variants draw independently)."""
+        return self.paper_id + (f"@{self.variant}" if self.variant else "")
 
 
 @dataclass
@@ -731,7 +747,7 @@ def distractor_specs(texts: Optional[dict]) -> list:
 
 
 def make_paper(paper_id: str, tex: str, entry: dict, knobs: Optional[dict] = None, texts: Optional[dict] = None,
-               keep_unrealised: bool = False) -> Paper:
+               keep_unrealised: bool = False, variant: Optional[str] = None) -> Paper:
     """keep_unrealised: also keep choices that have an LLM instruction but no text yet (perturb_llm.py uses it)."""
     a = Anchor(
         target=entry.get("target", DEFAULT_TARGET),
@@ -768,7 +784,7 @@ def make_paper(paper_id: str, tex: str, entry: dict, knobs: Optional[dict] = Non
         olds = {e.a for c in sp.choices for e in c.edits + (c.llm_edits or []) if e.kind in ("replace", "delete_between")}
         if olds:
             sp.group = "|".join([sp.group] + sorted(f"q:{_h(o)}" for o in olds))
-    return Paper(paper_id, tex, a, specs)
+    return Paper(paper_id, tex, a, specs, variant)
 
 
 def _anchors_ok(tex, edits) -> bool:
@@ -1024,6 +1040,7 @@ class Instance:
     gpu_change: dict = field(default_factory=dict)
     gpu_direction: str = "down"
     text_sources: list = field(default_factory=list)
+    variant: Optional[str] = None
 
     @property
     def prompt(self) -> str:
@@ -1039,11 +1056,12 @@ class Instance:
 
     @property
     def instance_id(self) -> str:
-        return (f"{self.paper_id}:{self.seed}:{self.want}"
+        return (f"{self.paper_id}" + (f"@{self.variant}" if self.variant else "") + f":{self.seed}:{self.want}"
                 + {"up": ":up", "same": ":same"}.get(self.gpu_direction, "") + f":{self.config_hash}")
 
     def record(self, with_prompt=False) -> dict:
-        r = {"instance_id": self.instance_id, "paper_id": self.paper_id, "seed": self.seed, "want": self.want,
+        r = {"instance_id": self.instance_id, "paper_id": self.paper_id, "variant": self.variant,
+             "seed": self.seed, "want": self.want,
              "k_range": list(self.k_range), "label": self.label, "why": self.why,
              "budget": vars(self.budget), "budget_text": self.budget.render(), "target": self.target,
              "gpu_change": self.gpu_change, "gpu_direction": self.gpu_direction, "gpu_model": GPU_MODEL,
@@ -1068,8 +1086,11 @@ def nice(h: float) -> float:
 def fingerprint(p: Paper) -> str:
     """Hash of everything used for labels and text (anchor, every spec with all choices, edits, LLM texts and
     readings), the tex, the GPU model, the text mode, the train share and the engine version."""
-    key = json.dumps([repr(p.anchor), repr(p.specs), hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL,
-                      TEXT_MODE, TRAIN_SHARE_MIN, ENGINE_VERSION], sort_keys=True)
+    parts = [repr(p.anchor), repr(p.specs), hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL,
+             TEXT_MODE, TRAIN_SHARE_MIN, ENGINE_VERSION]
+    if p.variant:                       # appended only for variants: fingerprints of plain entries are unchanged
+        parts.append(p.variant)
+    key = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
@@ -1194,14 +1215,14 @@ def _sample_up(p: Paper, seed: int, want: Optional[str]) -> Instance:
     """Upgrade instance: faster GPU, same count, same time, nothing else changed -> Feasible."""
     if want not in (None, FEASIBLE):
         raise ValueError("'up' instances are always Feasible")
-    rng = random.Random(int(hashlib.sha256(f"{p.paper_id}:{seed}:up".encode()).hexdigest()[:12], 16))
+    rng = random.Random(int(hashlib.sha256(f"{p.key}:{seed}:up".encode()).hexdigest()[:12], 16))
     b = find_budget_up(rng, p)
     if b is None:
-        raise NoInstance(f"{p.paper_id}: no 'up' instance for seed {seed}")
+        raise NoInstance(f"{p.key}: no 'up' instance for seed {seed}")
     lab, why = label(p.anchor, b, [Effect()])
     assert lab == FEASIBLE
     return Instance(p.paper_id, seed, FEASIBLE, (0, 0), lab, why, b, [], [], p.anchor.target, p.tex,
-                    _intervals(p, b, [Effect()]), fingerprint(p), gpu_change(p.anchor, b), "up")
+                    _intervals(p, b, [Effect()]), fingerprint(p), gpu_change(p.anchor, b), "up", variant=p.variant)
 
 
 def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_direction: str = "down",
@@ -1211,10 +1232,10 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_
     if gpu_direction not in GPU_DIRECTIONS:
         raise ValueError(f"gpu_direction must be one of {GPU_DIRECTIONS}")
     if gpu_direction == "mixed":
-        gpu_direction = pick_direction(p.paper_id, seed, p_up, p_same)
+        gpu_direction = pick_direction(p.key, seed, p_up, p_same)
     if gpu_direction == "up":
         return _sample_up(p, seed, want)
-    rng = random.Random(int(hashlib.sha256(f"{p.paper_id}:{seed}:{want}".encode()).hexdigest()[:12], 16))
+    rng = random.Random(int(hashlib.sha256(f"{p.key}:{seed}:{want}".encode()).hexdigest()[:12], 16))
     labels, weights = zip(*label_weights)
     for _ in range(100):
         w = want or rng.choices(labels, weights)[0]
@@ -1238,8 +1259,8 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_
         assert lab == w
         return Instance(p.paper_id, seed, want, tuple(k_range), lab, why, b, [s.id for s in specs],
                         [c.note for c in choices], target, tex, _intervals(p, b, readings), fingerprint(p),
-                        gpu_change(p.anchor, b), gpu_direction, srcs)
-    raise NoInstance(f"{p.paper_id}: no {want or 'hard-label'} instance for seed {seed}")
+                        gpu_change(p.anchor, b), gpu_direction, srcs, p.variant)
+    raise NoInstance(f"{p.key}: no {want or 'hard-label'} instance for seed {seed}")
 
 
 def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: str = "mixed", p_up: float = P_UP,
@@ -1250,10 +1271,10 @@ def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: 
     order = [lab for lab, w in mix for _ in range(w)]
     if not any(s.critical for s in p.specs):
         order = [lab for lab in order if lab != UNDECIDABLE]
-    offset = int(hashlib.sha256(f"{p.paper_id}:order".encode()).hexdigest()[:8], 16)
+    offset = int(hashlib.sha256(f"{p.key}:order".encode()).hexdigest()[:8], 16)
     misses, seed, made, down_made, up_ok, seen = {}, base_seed, 0, 0, True, set()
     while made < n and seed < base_seed + 20 * n:
-        d = (pick_direction(p.paper_id, seed, p_up if up_ok else 0.0, p_same) if gpu_direction == "mixed"
+        d = (pick_direction(p.key, seed, p_up if up_ok else 0.0, p_same) if gpu_direction == "mixed"
              else gpu_direction)
         if d == "up":
             w = FEASIBLE
@@ -1347,10 +1368,49 @@ def load_dir_gt(dirs: dict, name: str = "compute.json") -> dict:
     return gt
 
 
-def load_paper(pid: str, tex: str, entry: dict, folder: Optional[str], keep_unrealised=False) -> Paper:
-    knobs = load_json(os.path.join(folder, "knobs.json")) if folder else None
-    texts = load_json(os.path.join(folder, "perturb_text.json")) if folder else None
-    return make_paper(pid, tex, entry, knobs, texts, keep_unrealised)
+VARIANT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+def expand_variants(entry: dict) -> list:
+    """[(variant_id, entry)]: one (None, entry) for a plain GT entry; for an entry with "variants", one merged entry
+    per variant -- the variant's own fields (target, runs, lower_runs, insert_after, gpu_bound, gpu_direction, specs,
+    disable_generic, ...) replace the paper-level ones; every other paper-level field is inherited.
+    A variant is a separate TARGET (e.g. the same method trained on another dataset), never another hardware
+    configuration of the same target: those stay together in one runs list."""
+    vs = entry.get("variants")
+    if not vs:
+        return [(None, entry)]
+    base = {k: v for k, v in entry.items() if k != "variants"}
+    out, seen = [], set()
+    for v in vs:
+        vid = v.get("id", "")
+        if not VARIANT_ID_RE.match(vid) or vid in seen:
+            raise ValueError(f"variant id must be unique and match {VARIANT_ID_RE.pattern}: {vid!r}")
+        seen.add(vid)
+        if "target" not in v or not v.get("runs"):
+            raise ValueError(f"variant {vid!r} needs its own target and runs")
+        out.append((vid, {**base, **{k: val for k, val in v.items() if k != "id"}}))
+    return out
+
+
+def variant_file(folder: str, name: str, variant: Optional[str]) -> str:
+    """knobs.json -> knobs.<variant>.json (knob locations and LLM texts belong to one target)."""
+    if not variant:
+        return os.path.join(folder, name)
+    stem, ext = os.path.splitext(name)
+    return os.path.join(folder, f"{stem}.{variant}{ext}")
+
+
+def load_paper(pid: str, tex: str, entry: dict, folder: Optional[str], keep_unrealised=False,
+               variant: Optional[str] = None) -> Paper:
+    knobs = load_json(variant_file(folder, "knobs.json", variant)) if folder else None
+    texts = load_json(variant_file(folder, "perturb_text.json", variant)) if folder else None
+    return make_paper(pid, tex, entry, knobs, texts, keep_unrealised, variant)
+
+
+def split_n(n: int, k: int) -> list:
+    """n instances over k variants: equal shares, the remainder to the first variants (the paper keeps weight n)."""
+    return [n // k + (i < n % k) for i in range(k)]
 
 
 def iter_instances(dataset_dir: str, gt_path: Optional[str], n_per_paper: int, base_seed=0, k_range=(0, 4), log=print,
@@ -1368,11 +1428,24 @@ def iter_instances(dataset_dir: str, gt_path: Optional[str], n_per_paper: int, b
         gt = {p: e for p, e in gt.items() if p not in held}
     for pid in sorted(set(papers) & set(gt)):
         try:
-            p = load_paper(pid, papers[pid], gt[pid], dirs.get(pid))
-        except Exception as e:
+            variants = expand_variants(gt[pid])
+        except ValueError as e:
             log(f"{pid}: bad GT entry, skipped ({e})")
             continue
-        yield from stream(p, n_per_paper, base_seed, k_range, gpu_direction, p_up, p_same=p_same)
+        for (vid, entry), n in zip(variants, split_n(n_per_paper, len(variants))):
+            name = pid + (f"@{vid}" if vid else "")
+            if n == 0:
+                continue
+            try:
+                p = load_paper(pid, papers[pid], entry, dirs.get(pid), variant=vid)
+            except Exception as e:
+                log(f"{name}: bad GT entry, skipped ({e})")
+                continue
+            gd = entry.get("gpu_direction", gpu_direction)        # per-paper / per-variant override, e.g. "same"
+            if gd not in GPU_DIRECTIONS:
+                log(f"{name}: unknown gpu_direction {gd!r}, skipped")
+                continue
+            yield from stream(p, n, base_seed, k_range, gd, p_up, p_same=p_same)
 
 
 if __name__ == "__main__":
