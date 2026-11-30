@@ -47,6 +47,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perturb import GPU_RE, canon_gpu, variants                      # noqa: E402
 from create_gt import NON_GPU_BOUND, read_csv, read_text, convert_row, from_tex     # noqa: E402
 
+try:                                    # progress bar if tqdm is installed (pip install tqdm), else counter lines
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
+
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
 # ---------------------------------------------------------------------------
@@ -624,6 +629,25 @@ def main():
     if dup:
         print(f"WARNING: arxiv_id used by several CSV rows (only one paper folder each): {', '.join(sorted(dup))}")
     gt, stats, tokens, done = {}, {}, {"input": 0, "output": 0}, 0
+
+    # ---- progress: [k/N] per paper, with elapsed time and a rough estimate of the time left ----
+    todo = [r for r in rows if r.get("arxiv_id", "").strip() and (not only or r["arxiv_id"].strip() in only)]
+    total = min(len(todo), args.limit) if args.limit else len(todo)
+    bar = tqdm(total=total, unit="paper", dynamic_ncols=True) if tqdm else None
+    log = bar.write if bar else print
+    t0, n_seen = time.time(), [0]
+
+    def step(pid, msg):
+        n_seen[0] += 1
+        if bar:
+            bar.set_postfix_str(f"{pid}: {msg}", refresh=False)
+            bar.update(1)
+        else:
+            el = time.time() - t0
+            left = el / n_seen[0] * max(total - n_seen[0], 0)
+            print(f"  [{n_seen[0]}/{total}] {pid}: {msg}   (elapsed {el / 60:.1f} min, ~{left / 60:.1f} min left)",
+                  flush=True)
+
     for row in rows:
         pid = row.get("arxiv_id", "").strip()
         if not pid or (only and pid not in only):
@@ -632,7 +656,8 @@ def main():
             break
         pdir = os.path.join(root, pid)
         if not os.path.isdir(pdir):
-            print(f"  {pid}: no folder, skipped")
+            log(f"  {pid}: no folder, skipped")
+            step(pid, "no folder")
             continue
         done += 1
         out = os.path.join(pdir, args.out_name)
@@ -646,6 +671,7 @@ def main():
         if old.get("status") == "reviewed" and not args.force:
             gt[pid] = old
             stats["reviewed (kept)"] = stats.get("reviewed (kept)", 0) + 1
+            step(pid, "reviewed (kept)")
             continue
 
         if too_old(pid, args.cutoff):
@@ -663,7 +689,8 @@ def main():
             if args.dry_run:
                 n_tok = (len(SYSTEM) + len(user)) // 4
                 tokens["input"] += n_tok * (2 if args.model2 else 1)
-                print(f"  {pid}: ~{n_tok:,} input tokens ({'unredacted' if orig else 'REDACTED only'})")
+                log(f"  {pid}: ~{n_tok:,} input tokens ({'unredacted' if orig else 'REDACTED only'})")
+                step(pid, "dry run")
                 continue
             try:
                 ex, u, cached = extract(get_client, args.model, user, pdir, args)
@@ -681,14 +708,18 @@ def main():
                     entry.setdefault("review_reasons", []).insert(
                         0, f"arxiv_id {pid} appears in {id_count[pid]} CSV rows (different papers?) -- fix the CSV")
             except Exception as e:
-                print(f"  {pid}: FAILED ({e})")
+                log(f"  {pid}: FAILED ({e})")
                 stats["failed"] = stats.get("failed", 0) + 1
+                step(pid, "FAILED")
                 continue
         with open(out, "w", encoding="utf-8") as f:
             json.dump(entry, f, indent=1, ensure_ascii=False)
         gt[pid] = entry
         stats[entry["status"]] = stats.get(entry["status"], 0) + 1
+        step(pid, entry["status"] + ("" if entry["status"] == "excluded" else " (cached)" if cached else " (API)"))
 
+    if bar:
+        bar.close()
     if args.dry_run:
         print(f"dry run: {done} papers, ~{tokens['input']:,} input tokens in total "
               f"(+ output and reasoning tokens, typically a few thousand per paper)")
