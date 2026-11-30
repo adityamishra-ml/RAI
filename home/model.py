@@ -109,6 +109,8 @@ Confidence: Low / Medium / High
 Key reasons (2-4 bullets, each with a number)
 Assumptions (bullets, only if any)
 What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
+Sources used (list of URLs or tools, one line each)
+Contamination: [None | describe any encounter with the source paper or its artifacts]
 """
 
 def fmt_time(h: float) -> str:

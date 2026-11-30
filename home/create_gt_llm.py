@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
 extract_gt.py -- LLM-assisted, quote-verified ground truth -> <dataset>/<arxiv_id>/compute.json
-(same format as make_gt.py, so perturb.py reads it unchanged).
+(same format as create_gt.py, so perturb.py reads it unchanged).
 
 THE LLM ONLY EXTRACTS what the paper (or the CSV note) states: GPU type, GPU count and time of each run, what
 each time covers (whole pipeline / one stage / per epoch / aggregate), measured vs projected, parallelism,
 whether the work is GPU-bound, stated model sizes, the paper type, a target sentence and one anchor sentence.
 Every value comes with a verbatim quote.
 
-EVERYTHING ELSE IS DETERMINISTIC, as in make_gt.py:
+EVERYTHING ELSE IS DETERMINISTIC, as in create_gt.py:
   * each quote must occur in the source text (whitespace/LaTeX-insensitive match) and contain its number/unit
   * unit conversion, GPU canonicalisation (perturb.canon_gpu), runs / lower_runs, bounds, notes, sanity checks
-  * cross-check against make_gt.py's regex parser of the CSV, and optionally a second LLM (--model2)
+  * cross-check against create_gt.py's regex parser of the CSV, and optionally a second LLM (--model2)
   * status: auto   all values used are verified AND the regex parser or a second model agrees
             review anything unverified, any disagreement, projected times, non-method papers, ...
             excluded  arXiv id older than --cutoff (skipped by perturb.py)
@@ -26,7 +26,6 @@ Keep the unredacted files OUTSIDE dataset/: perturb.find_papers() loads every *.
 Without --orig-dir the LLM sees the redacted paper, so times/GPUs can only be quoted from the CSV note.
 
 USAGE
-    pip install openai ; export OPENAI_API_KEY=...
     python extract_gt.py dataset --orig-dir originals --dry-run                # token estimate, no API calls
     python extract_gt.py dataset --orig-dir originals --only 2510.15678        # one paper
     python extract_gt.py dataset --orig-dir originals --model gpt-5.6 --model2 gpt-5.4 --gt gt.json
@@ -46,7 +45,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perturb import GPU_RE, canon_gpu, variants                      # noqa: E402
-from make_gt import NON_GPU_BOUND, read_csv, read_text, convert_row, from_tex     # noqa: E402
+from create_gt import NON_GPU_BOUND, read_csv, read_text, convert_row, from_tex     # noqa: E402
 
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
@@ -568,11 +567,11 @@ def main():
     ap = argparse.ArgumentParser(description="LLM-assisted, quote-verified compute.json extraction.")
     ap.add_argument("dataset", help="dataset directory: <arxiv_id>/input.tex per paper, output.csv in its root")
     ap.add_argument("--csv", default=None, help="training-time CSV (default: <dataset>/output.csv)")
-    ap.add_argument("--orig-dir", default=None, help="unredacted papers: <dir>/<id>.tex or <dir>/<id>/*.tex")
+    ap.add_argument("--orig-dir", default="/home/aditya.m11/tcs/p1_rai/code/arxiv_papers", help="unredacted papers: <dir>/<id>.tex or <dir>/<id>/*.tex")
     ap.add_argument("--model", default=MODEL, help="primary extractor (check the exact model id)")
     ap.add_argument("--model2", default=MODEL2, help="optional second extractor for cross-checking")
     ap.add_argument("--effort", default="high", choices=("none", "low", "medium", "high"))
-    ap.add_argument("--cutoff", default="2509", help="exclude arXiv ids older than this YYMM ('' to disable)")
+    ap.add_argument("--cutoff", default=None, help="exclude arXiv ids older than this YYMM ('' to disable)")
     ap.add_argument("--only", default="", help="comma-separated arXiv ids")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--max-chars", type=int, default=800_000)
