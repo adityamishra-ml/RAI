@@ -10,8 +10,9 @@ rules before perturb.py may use it. The LLM never decides a label, a multiplier,
                     occurs in its quote, mentions of one knob agree; a second model (--model2) must agree on the
                     label-relevant fields (schedule unit, knob values, fine-tuning method, init, parameter count).
                     status auto only then; otherwise review (perturb.py ignores knobs.json until "reviewed").
-  texts   step 6  natural rewrites of the rule-chosen changes (seeds, grid search, LoRA <-> full, from scratch)
-          step 7b natural phrasing of the rule-defined ambiguities (run-count conflict)
+  texts   step 6  natural rewrites of the rule-chosen changes (seeds, grid search, LoRA <-> full, from scratch,
+                  schedule, dataset size, batch size)
+          step 7b natural phrasing of the rule-defined ambiguities (run-count and schedule conflicts)
           step 8  label-preserving distractors (paraphrase of a compute-free paragraph, one irrelevant sentence)
                                                                                  -> <paper>/perturb_text.json
             checks (rules): every edited span occurs exactly once; no number added or removed except those the
@@ -19,7 +20,13 @@ rules before perturb.py may use it. The LLM never decides a label, a multiplier,
                     then a BLIND check: a checker model (--checker, default --model2 or --model) answers the
                     choice's question from the edited text alone and must give exactly the expected value(s)
                     (for an ambiguity: every reading).
+            Number changes (schedule, data, batch) are also checked per passage: each template passage lies inside
+            one edit, and each edit changes exactly the numbers the template changes there.
+            Distractors: rule checks (citations / refs and math unchanged in a paraphrase, none in a new sentence),
+            then the checker model judges meaning (paraphrase) or harmlessness (new sentence). Any doubt, malformed
+            answer or error rejects it. Set "reviewed": true on a hand-checked entry to keep it across runs.
             Failed rewrites are stored with the reason and never used; perturb.py falls back to the template.
+            Use a --checker that differs from --model: a model judging its own text is a weaker check.
 
 USAGE (API settings are taken from extract_gt.py / the same environment variables)
     python perturb_llm.py knobs dataset --model gpt-5.6-sol --model2 gpt-5.4
@@ -60,6 +67,7 @@ COMPUTE_KW = re.compile(
     r"learning rate|warm-?up|schedul|dataset|samples?|\[REDACTED\]", re.I)
 TIME_RE = re.compile(r"\d\s*(?:GPU[\s-]*)?(?:h|hours?|hrs?|days?|minutes?|mins?)\b", re.I)
 MAX_ADDED_CHARS = 1500
+MAX_CHECK_CHARS = 150_000   # whole paper shown to the harmlessness check
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +352,33 @@ CHECK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["v
 CHECK_SYSTEM = """Answer the QUESTION using only the TEXT. If the text is inconsistent, list every value it states. Give bare values: numbers as digits (e.g. "5", "300000000000"), or the single word asked for. quote: the sentence that supports the answer."""
 
 
+def _delta(old: str, new: str) -> Counter:
+    """Signed change of the number multiset from old to new (zero entries removed)."""
+    d = num_tokens(new)
+    d.subtract(num_tokens(old))
+    return Counter({k: v for k, v in d.items() if v})
+
+
+def check_value_change(tex: str, edits: list, template: list) -> list:
+    """The numbers must change exactly as in the rule template, and in the same places. -> list of failures."""
+    spans = [(tex.find(e["old"]), tex.find(e["old"]) + len(e["old"])) for e in edits]
+    want = [Counter() for _ in edits]
+    for old, new in template:
+        i = tex.find(old)
+        host = [k for k, (s, t) in enumerate(spans) if s <= i and i + len(old) <= t]
+        if tex.count(old) != 1 or not host:
+            return [f"passage not contained in any edit: {old[:60]!r}"]
+        want[host[0]].update(_delta(old, new))            # update() adds signed counts
+    fails = []
+    for e, w in zip(edits, want):
+        got = _delta(e["old"], e["new"])
+        w = Counter({k: v for k, v in w.items() if v})
+        if got != w:
+            fails.append(f"numbers change differently from the rule in {e['old'][:40]!r}: "
+                         f"expected {dict(w)}, got {dict(got)}")
+    return fails
+
+
 def verify_edits(tex: str, edits: list, allow: dict, protected: list) -> tuple:
     """Rule checks of an LLM rewrite. -> (new edits with exact old spans, new tex, list of failures)."""
     fails, fixed, spans = [], [], []
@@ -369,19 +404,23 @@ def verify_edits(tex: str, edits: list, allow: dict, protected: list) -> tuple:
     olds, news = "\n".join(e["old"] for e in fixed), "\n".join(e["new"] for e in fixed)
     if olds == news:
         fails.append("rewrite changes nothing")
-    added = num_tokens(news) - num_tokens(olds)
-    removed = num_tokens(olds) - num_tokens(news)
-    ok_add = [float(x) for x in allow.get("add", [])]
-    bad_add = [v for v in added if not any(abs(v - a) <= 1e-9 * max(1, abs(a)) for a in ok_add)]
-    if bad_add:
-        fails.append(f"numbers added that the change does not allow: {bad_add}")
-    rem = allow.get("remove", [])
-    if rem == "any":
-        bad_rem = [v for v in removed if any(abs(v - p) <= 1e-9 * max(1, abs(p)) for p in protected)]
+    if "template" in allow:                                  # rule-defined number change
+        if not fails:
+            fails += check_value_change(tex, fixed, allow["template"])
     else:
-        bad_rem = [v for v in removed if not any(abs(v - float(a)) <= 1e-9 * max(1, abs(float(a))) for a in rem)]
-    if bad_rem:
-        fails.append(f"numbers removed that must stay: {bad_rem}")
+        added = num_tokens(news) - num_tokens(olds)
+        removed = num_tokens(olds) - num_tokens(news)
+        ok_add = [float(x) for x in allow.get("add", [])]
+        bad_add = [v for v in added if not any(abs(v - a) <= 1e-9 * max(1, abs(a)) for a in ok_add)]
+        if bad_add:
+            fails.append(f"numbers added that the change does not allow: {bad_add}")
+        rem = allow.get("remove", [])
+        if rem == "any":
+            bad_rem = [v for v in removed if any(abs(v - p) <= 1e-9 * max(1, abs(p)) for p in protected)]
+        else:
+            bad_rem = [v for v in removed if not any(abs(v - float(a)) <= 1e-9 * max(1, abs(float(a))) for a in rem)]
+        if bad_rem:
+            fails.append(f"numbers removed that must stay: {bad_rem}")
     if len(P.GPU_RE.findall(news)) > len(P.GPU_RE.findall(olds)):
         fails.append("adds a GPU name")
     if len(TIME_RE.findall(news)) > len(TIME_RE.findall(olds)):
@@ -452,32 +491,109 @@ def para_candidates(tex: str) -> list:
     return out
 
 
+CITE_RE = re.compile(r"\\(?:[a-zA-Z]*(?:cite|ref)[a-zA-Z]*|label|url|href|footnote)\*?\s*(?:\[[^\]]*\]\s*)*\{[^{}]*\}")
+MATH_RE = re.compile(r"\$\$.+?\$\$|(?<!\\)\$.+?(?<!\\)\$|\\\(.+?\\\)|\\\[.+?\\\]", re.S)
+SAME_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["same_meaning", "differences"],
+               "properties": {"same_meaning": {"type": "boolean"},
+                              "differences": {"type": "array", "items": {"type": "string"}}}}
+SAME_SYSTEM = """You compare two versions (A, B) of a paragraph from an ML paper. Set same_meaning to true ONLY if each version states every claim the other states and nothing more. Any added, dropped, strengthened, weakened or reversed claim, any change of a negation, comparison, order of steps, name, or of what a citation or formula refers to, makes it false. Wording and sentence structure may differ. If unsure, answer false. List each difference in `differences`."""
+HARMLESS_SCHEMA = {"type": "object", "additionalProperties": False,
+                   "required": ["affects_compute", "contradicts_or_changes_method", "reason"],
+                   "properties": {"affects_compute": {"type": "boolean"},
+                                  "contradicts_or_changes_method": {"type": "boolean"}, "reason": {"type": "string"}}}
+HARMLESS_SYSTEM = """You are given the TEXT of an ML paper's methodology and one extra SENTENCE inserted into it. affects_compute: could the sentence change any estimate of the training time, memory, FLOPs, number of runs, or hardware needed (including extra processing, evaluation or training stages)? contradicts_or_changes_method: does it contradict anything in the TEXT, or change what the method, data or training procedure is? If unsure, answer true. Give a short reason."""
+
+
+def _markup(s: str) -> tuple:
+    """Citations / references / links and math of a LaTeX string, whitespace-insensitive."""
+    squash = lambda rx: Counter(re.sub(r"\s+", "", m.group(0)) for m in rx.finditer(s))
+    return squash(CITE_RE), squash(MATH_RE)
+
+
+def paraphrase_rules(old: str, new: str) -> list:
+    fails = []
+    if re.search(r"\d", MATH_RE.sub("", CITE_RE.sub("", new))) or COMPUTE_KW.search(new):
+        fails.append("paraphrase adds numbers or compute-related terms")
+    if not 0.6 <= len(new) / len(old) <= 1.5 or new == old:
+        fails.append("paraphrase length out of range or unchanged")
+    (c0, m0), (c1, m1) = _markup(old), _markup(new)
+    if c0 != c1:
+        fails.append("citations / references changed")
+    if m0 != m1:
+        fails.append("math changed")
+    return fails
+
+
+def detail_rules(s: str) -> list:
+    fails = []
+    if re.search(r"\d", s) or COMPUTE_KW.search(s) or P.GPU_RE.search(s):
+        fails.append("detail mentions numbers, hardware or compute-related terms")
+    if len(s.split()) > 40 or len(re.findall(r"[.!?](?:\s|$)", s)) > 1 or not s:
+        fails.append("not a single short sentence")
+    cites, math_ = _markup(s)
+    if cites or math_ or "$" in s:
+        fails.append("detail adds a citation, reference, link or math")
+    return fails
+
+
 def run_distractors(pdir, tex, entry, args, llm) -> list:
+    """Every distractor passes the rule checks AND a checker-model judgement; errors reject it (never raise)."""
     out = []
-    paras = sorted(para_candidates(tex), key=P._h)[:1]
-    for p in paras:
-        ans = llm.json(pdir, args.model, PARA_SYSTEM, f"PARAGRAPH\n<<<\n{p}\n>>>", PARA_SCHEMA, "paraphrase")
+
+    def record(key, note, old, new, fails, check):
+        rec = {"key": key, "note": note, "edits": [{"old": old, "new": new}], "failed": fails}
+        if not fails:
+            try:
+                verdict, bad = check()
+                rec["meaning_check"] = {"checker": args.checker, **verdict}
+                if bad:
+                    fails.append(bad)
+            except Exception as e:
+                fails.append(f"meaning check error: {e}")
+        rec["verified"] = not fails
+        rec["check_version"] = P.CHECK_VERSION
+        out.append(rec)
+
+    for p in sorted(para_candidates(tex), key=P._h)[:1]:
+        key = f"d_para:{P._h(p)}"
+        try:
+            ans = llm.json(pdir, args.model, PARA_SYSTEM, f"PARAGRAPH\n<<<\n{p}\n>>>", PARA_SCHEMA, "paraphrase")
+        except Exception as e:
+            out.append({"key": key, "note": "paraphrased paragraph", "edits": [], "verified": False,
+                        "failed": [f"LLM error: {e}"]})
+            continue
         new = (ans.get("new") or "").strip()
-        fails = []
-        if re.search(r"\d", new) or COMPUTE_KW.search(new):
-            fails.append("paraphrase adds numbers or compute-related terms")
-        if not 0.6 <= len(new) / len(p) <= 1.5 or new == p:
-            fails.append("paraphrase length out of range or unchanged")
-        out.append({"key": f"d_para:{P._h(p)}", "note": "paraphrased paragraph", "edits": [{"old": p, "new": new}],
-                    "verified": not fails, "failed": fails})
+
+        def same(p=p, new=new):
+            v = llm.json(pdir, args.checker, SAME_SYSTEM, f"A\n<<<\n{p}\n>>>\n\nB\n<<<\n{new}\n>>>",
+                         SAME_SCHEMA, "same_meaning")
+            ok = v.get("same_meaning") is True and v.get("differences") == []
+            return v, None if ok else f"meaning check: {v.get('differences') or 'not equivalent'}"
+
+        record(key, "paraphrased paragraph", p, new, paraphrase_rules(p, new), same)
+
     anchors = [a for a in [entry.get("insert_after")] + entry.get("insert_after_alternatives", []) if a and tex.count(a) == 1]
     if anchors:
         a = sorted(anchors, key=P._h)[0]
         topic = DETAIL_TOPICS[int(P._h(a), 16) % len(DETAIL_TOPICS)]
-        ans = llm.json(pdir, args.model, DETAIL_SYSTEM, f"TOPIC\n{topic}\n\nSENTENCE\n{a}", PARA_SCHEMA, "detail")
+        key, note = f"d_detail:{P._h(a + topic)}", f"irrelevant detail: {topic}"
+        try:
+            ans = llm.json(pdir, args.model, DETAIL_SYSTEM, f"TOPIC\n{topic}\n\nSENTENCE\n{a}", PARA_SCHEMA, "detail")
+        except Exception as e:
+            out.append({"key": key, "note": note, "edits": [], "verified": False, "failed": [f"LLM error: {e}"]})
+            return out
         s = (ans.get("new") or "").strip()
-        fails = []
-        if re.search(r"\d", s) or COMPUTE_KW.search(s) or P.GPU_RE.search(s):
-            fails.append("detail mentions numbers, hardware or compute-related terms")
-        if len(s.split()) > 40 or len(re.findall(r"[.!?](?:\s|$)", s)) > 1 or not s:
-            fails.append("not a single short sentence")
-        out.append({"key": f"d_detail:{P._h(a + topic)}", "note": f"irrelevant detail: {topic}",
-                    "edits": [{"old": a, "new": a + " " + s}], "verified": not fails, "failed": fails})
+
+        def harmless():
+            if len(tex) > MAX_CHECK_CHARS:                    # cannot rule out a contradiction in unseen text
+                raise ValueError(f"paper longer than {MAX_CHECK_CHARS} characters: review by hand")
+            new_tex = tex.replace(a, a + " " + s)
+            v = llm.json(pdir, args.checker, HARMLESS_SYSTEM, f"SENTENCE\n{s}\n\nTEXT\n<<<\n{new_tex}\n>>>",
+                         HARMLESS_SCHEMA, "harmless")
+            ok = v.get("affects_compute") is False and v.get("contradicts_or_changes_method") is False
+            return v, None if ok else f"harmlessness check: {v.get('reason')}"
+
+        record(key, note, a, a + " " + s, detail_rules(s), harmless)
     return out
 
 
@@ -494,7 +610,9 @@ def run_texts(pdir, pid, tex, entry, args, llm, variant=None):
         todo += cs
     if args.dry_run:
         n_tok = sum(len(context(tex, c.context_quotes)) // 4 + 400 for c in todo) * 2
-        return ("dry", n_tok, len(todo))
+        if not args.no_distractors:                          # up to 2 distractors, each written then checked
+            n_tok += (len(tex) + 4000) // 4
+        return ("dry", n_tok, len(todo) + (0 if args.no_distractors else 2))
     out_p = P.variant_file(pdir, "perturb_text.json", variant)
     old = P.load_json(out_p) or {}
     rewrites = {} if args.refresh else {k: v for k, v in old.get("rewrites", {}).items() if v.get("reviewed")}
@@ -505,7 +623,10 @@ def run_texts(pdir, pid, tex, entry, args, llm, variant=None):
             rewrites[c.key] = rewrite_choice(pdir, tex, c, protected, args, llm)
         except Exception as e:
             rewrites[c.key] = {"edits": [], "verified": False, "failed": [f"LLM error: {e}"], "note": c.note}
-    distractors = [] if args.no_distractors else run_distractors(pdir, tex, entry, args, llm)
+    kept = [] if args.refresh else [d for d in old.get("distractors", []) if d.get("reviewed")]
+    keys = {d["key"] for d in kept}
+    fresh = [] if args.no_distractors else run_distractors(pdir, tex, entry, args, llm)
+    distractors = kept + [d for d in fresh if d["key"] not in keys]
     write_json(out_p, {"paper_id": pid, "variant": variant, "model": args.model, "checker": args.checker, "prompt_version": PROMPT_VERSION,
                        "rewrites": rewrites, "distractors": distractors})
     ok = sum(r["verified"] for r in rewrites.values()) + sum(d["verified"] for d in distractors)
@@ -534,6 +655,8 @@ def main():
     ap.add_argument("--force", action="store_true", help="knobs: also overwrite files marked 'reviewed'")
     args = ap.parse_args()
     args.checker = args.checker or args.model2 or args.model
+    if args.task == "texts" and args.checker == args.model:
+        print("WARNING: --checker is the same as --model, so the rewriter checks its own text")
     set_mode = P.set_text_mode
     set_mode("mixed")
 
@@ -575,7 +698,7 @@ def main():
             if isinstance(r, tuple):
                 tok += r[1]
                 n_calls += r[2] * 2 if len(r) > 2 else (2 if args.model2 else 1)
-                print(f"  {name}: ~{r[1]:,} input tokens" + (f", {r[2]} rewrites" if len(r) > 2 else ""))
+                print(f"  {name}: ~{r[1]:,} input tokens" + (f", {r[2]} rewrites + distractors" if len(r) > 2 else ""))
                 continue
             print(f"  {name}: {r}")
             stats[r.split(" ")[0] if args.task == "knobs" else "done"] += 1

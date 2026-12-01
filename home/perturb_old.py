@@ -1,5 +1,5 @@
 """
-perturb.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval.
+perturb_old.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval.
 
 Inputs per paper
 ----------------
@@ -14,7 +14,7 @@ Output per instance
     time/memory intervals, the GPU change applied, and hashes/versions so the instance can be rebuilt.
 
 Use as a module (model.py does this) or from the command line to dump labels only:
-    python perturb.py --gt gt.json --dataset dataset --n-per-paper 10 --out labels.jsonl
+    python perturb_old.py --gt gt.json --dataset dataset --n-per-paper 10 --out labels.jsonl
 
 NOTHING HERE USES AN LLM OR A LEARNED MODEL. Perturbations are deterministic and rule-based:
   * text edits: exact-string anchors from gt.json (str.count / str.replace)

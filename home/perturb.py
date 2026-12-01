@@ -1,5 +1,5 @@
 """
-perturb.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval (engine 4.0).
+perturb.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval (engine 4.1).
 
 WHO DOES WHAT
   Rules -- this file. No LLM calls, deterministic:
@@ -22,11 +22,14 @@ PERTURBATION FAMILIES (scope: compute budget, training workload, pipeline struct
   workload      k_epochs / k_steps  scale the training schedule (every mention, incl. derived ones), linear
                 k_data              dataset size; linear if the schedule is in epochs
                 t_data              dataset size with a fixed number of steps: compute unchanged (a trap)
-                k_batch             batch size, only if the schedule is in steps (linear; memory proof lost if larger)
+                k_batch             batch size, only if the schedule is in steps (linear; if larger, the memory
+                                    proof needs memory scaled by the same factor)
   pipeline      g_seeds, g_grid     repeat the full procedure (n seeds / grid search + final run)
-                p_lora_full         LoRA -> full fine-tuning: >= params x bytes/param of state (memory floor)
+                p_lora_full         LoRA -> full fine-tuning: >= params x bytes/param of state (memory floor); memory
+                                    proof = proven base memory + params x FULL_FT_MAX_BYTES
                 p_full_lora         full fine-tuning -> LoRA: less memory, 0.6-1.0x compute
-                p_scratch           pre-train from scratch on D tokens first: flops_lb = 6 * params * D
+                p_scratch           pre-train from scratch on D tokens first: flops_lb = 6 * params * D; the upper
+                                    bound and memory proof rest on the SCRATCH_* assumptions
   ambiguity     g_run_conflict      "trained once" vs "mean over n runs"
                 a_<unit>_conflict   the schedule stated with two different values
   distractor    d_lr, d_llm         learning rate changed / paraphrase / irrelevant detail: label unchanged
@@ -39,6 +42,8 @@ GPU MODEL (GPU_MODEL = "roofline", default)
 
 LABEL RULES (intervals, never point estimates)
   Feasible            worst-case time <= deadline AND memory proven sufficient
+                      (for p_lora_full / p_scratch "proven" is conditional on the stated assumptions; the written
+                      reason of a p_scratch verdict names them)
   Not feasible        memory below a hard floor, OR best-case time >= margin x deadline, where
                       margin = 1.0 if the best case comes from a run on the same GPU type (no GPU-ratio uncertainty,
                       the -10% rounding slack is already in the best case), else NF_MARGIN = 1.5
@@ -46,6 +51,9 @@ LABEL RULES (intervals, never point estimates)
   otherwise           no hard label -> resampled, never emitted
   Workload scaling assumes the reported time is training time (TRAIN_SHARE_MIN = 1.0); set e.g. 0.8 to allow
   20% of it to be evaluation / data loading that does not scale.
+
+  p_lora_full, p_scratch and k_batch choices are used on a paper only if, alone, they can be both Feasible and
+  Not feasible on a lower-end or the same GPU (two_sided). On many papers (large model, few GPUs) some are dropped.
 
 FILES PER PAPER (dataset/<arxiv_id>/)
   input.tex           redacted paper                     compute.json   GT (make_gt.py / extract_gt.py)
@@ -75,7 +83,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "4.0"
+ENGINE_VERSION = "4.1"
 NF_MARGIN = 1.5            # best case must exceed the deadline by this factor for "Not feasible" (GPU changed)
 SAME_HW_MARGIN = 1.0       # ... and by this factor when the best case is on the reported GPU type
 ROUND_SLACK = 0.10         # reported times are rounded: +-10%
@@ -89,6 +97,12 @@ DATA_FACTORS = (0.5, 0.75, 1.5, 2.0)
 BATCH_FACTORS = (0.5, 2.0)
 LORA_FULL_WORK = (1.0, 1.6)   # full FT adds the weight-gradient pass (~1/3 of fwd+bwd) and the optimizer step
 FULL_LORA_WORK = (0.6, 1.0)
+# Upper bounds that let p_lora_full / p_scratch be Feasible. They are ASSUMPTIONS (not measurements): review them.
+FULL_FT_MAX_BYTES = 16.0     # <= bytes/parameter ADDED by full FT (fp32 weights + grads + 2 Adam moments)
+SCRATCH_FLOPS_UB = 8.0       # pre-training costs <= this x params x tokens FLOPs (the lower bound uses 6)
+SCRATCH_MIN_EFF = 0.2        # pre-training reaches >= this share of dense BF16 peak; 0 = never build p_scratch
+SCRATCH_MEM_HEADROOM = 1.5   # pre-training fits if per-GPU memory >= this x unsharded state at FULL_FT_MAX_BYTES
+CHECK_VERSION = 2            # LLM distractors need this meaning check (or "reviewed": true)
 LORA_TERMS = r"\b(?:Q?LoRA|PEFT)\b|low[- ]rank|\badapters?\b|\brank\b"
 
 GPU_MODEL = "roofline"
@@ -111,6 +125,13 @@ def set_text_mode(m: str) -> None:
     if m not in ("template", "llm", "mixed"):
         raise ValueError(f"text mode must be template / llm / mixed, got {m!r}")
     TEXT_MODE = m
+
+
+def set_scratch_min_eff(x: float) -> None:
+    global SCRATCH_MIN_EFF
+    if not 0 <= x <= 1:
+        raise ValueError("scratch min efficiency must be in [0, 1]")
+    SCRATCH_MIN_EFF = x
 
 
 def set_train_share(s: float) -> None:
@@ -272,15 +293,24 @@ class Effect:
     flops_lb: float = 0.0
     mem_total_gb: float = 0.0     # absolute lower bound on model/optimizer state over all GPUs (divided if sharded)
     note: str = ""
+    flops_ub: float = math.inf    # upper bound on the FLOPs of the extra stage (read only if flops_lb > 0)
+    mem_add_gb: float = 0.0       # memory needed ON TOP of the proven base memory
+    mem_min_ok_gb: float = 0.0    # the memory proof also needs at least this much per GPU
+
+    def extra_ub(self) -> float:
+        return self.flops_ub if self.flops_lb > 0 else 0.0
 
     def __mul__(self, o: "Effect") -> "Effect":
+        lb = self.flops_lb + o.flops_lb
         return Effect((self.work[0] * o.work[0], self.work[1] * o.work[1]), self.floor * o.floor,
-                      self.ok * o.ok, self.flops_lb + o.flops_lb, max(self.mem_total_gb, o.mem_total_gb),
-                      " + ".join(x for x in (self.note, o.note) if x))
+                      self.ok * o.ok, lb, max(self.mem_total_gb, o.mem_total_gb),
+                      " + ".join(x for x in (self.note, o.note) if x),
+                      self.extra_ub() + o.extra_ub() if lb > 0 else math.inf,
+                      self.mem_add_gb + o.mem_add_gb, max(self.mem_min_ok_gb, o.mem_min_ok_gb))
 
     def is_noop(self) -> bool:
         return (self.work == (1.0, 1.0) and self.floor == 1 and self.ok == 1 and self.flops_lb == 0
-                and self.mem_total_gb == 0)
+                and self.mem_total_gb == 0 and self.mem_add_gb == 0 and self.mem_min_ok_gb == 0)
 
 
 @dataclass
@@ -526,6 +556,21 @@ def _scaled_edits(mentions: list, f: float, exact_value: Optional[float] = None)
     return edits
 
 
+def _llm_value_change(key: str, edits: list, question: str, values: list, conflict: bool = False) -> dict:
+    """Choice fields that let perturb_llm.py rephrase a rule-defined number change. The template edits fix which
+    numbers change and where; verify_edits enforces that, and a blind checker reads the values back."""
+    changes = "\n".join(f"- the passage <<{e.a}>> must state what this version states: <<{e.b}>>" for e in edits)
+    ins = ("Apply exactly the following value change(s); every new value must be stated in digits, written as shown:\n"
+           f"{changes}\nYou may rephrase the sentence around each value so that it reads naturally. Each `old` must "
+           "contain the whole passage quoted before the arrow. Change no other number.")
+    if conflict:
+        ins += (" This deliberately makes the text inconsistent: leave every other statement of this value exactly "
+                "as it is, and do not resolve, explain or point out the inconsistency.")
+    return {"key": f"{key}:{_h(ins)}", "instruction": ins, "check": {"question": question, "values": values},
+            "allow": {"template": [[e.a, e.b] for e in edits]},
+            "context_quotes": [e.a for e in edits]}
+
+
 def _share_work(f: float) -> tuple:
     a, b = f, 1 + (f - 1) * TRAIN_SHARE_MIN
     return (min(a, b), max(a, b))
@@ -607,10 +652,11 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
             if DEAD_ZONE[0] < fa < DEAD_ZONE[1] or ed is None:
                 continue
             ch.append(Choice(f"{unit} {v:g} -> {new:g} (x{fa:.3g})", ed,
-                             [Effect(work=_share_work(fa), note=f"{unit} x{fa:.3g}")], key=f"k_{unit}:{f:g}",
+                             [Effect(work=_share_work(fa), note=f"{unit} x{fa:.3g}")],
                              always=_target_edits(target, ms, fa, v),
-                             check={"question": f"How many training {unit} does the main training run use?",
-                                    "values": [f"{new:g}"]}))
+                             **_llm_value_change(f"k_{unit}:{f:g}", ed,
+                                                 f"How many training {unit} does the main training run use? If the "
+                                                 f"text is inconsistent, list every value.", [f"{new:g}"])))
         if ch:
             S.append(Spec(f"k_{unit}", "workload", "schedule", ch))
         qs = list(dict.fromkeys(m["quote"] for m in K[unit]["mentions"]))
@@ -626,9 +672,11 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                 ch.append(Choice(f"{unit} stated as {v:g} in one place and {new:g} in another", ed,
                                  readings=[Effect(note=f"{unit} = {v:g}"),
                                            Effect(work=_share_work(fa), note=f"{unit} = {new:g}")],
-                                 key=f"a_{unit}:{f:g}", always=_target_edits(target, ms, None, v),
-                                 check={"question": f"How many training {unit} does the text state? If it is "
-                                                    f"inconsistent, list every value.", "values": [f"{v:g}", f"{new:g}"]}))
+                                 always=_target_edits(target, ms, None, v),
+                                 **_llm_value_change(f"a_{unit}:{f:g}", ed,
+                                                     f"How many training {unit} does the text state for the main "
+                                                     f"training run? If it is inconsistent, list every value.",
+                                                     [f"{v:g}", f"{new:g}"], conflict=True)))
             if ch:
                 S.append(Spec(f"a_{unit}_conflict", "ambiguity", "schedule", ch, critical=True))
 
@@ -645,8 +693,11 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                 continue
             eff = (Effect(work=_share_work(fa), note=f"dataset x{fa:.3g} at a fixed number of epochs") if linear else
                    Effect(note=f"dataset x{fa:.3g} at a fixed number of steps: compute unchanged"))
-            ch.append(Choice(f"training set {v:g} -> {new:g} samples", ed, [eff], key=f"data:{f:g}",
-                             always=_target_edits(target, ms, fa, v)))
+            ch.append(Choice(f"training set {v:g} -> {new:g} samples", ed, [eff],
+                             always=_target_edits(target, ms, fa, v),
+                             **_llm_value_change(f"data:{f:g}", ed,
+                                                 "How many training samples does the main training set contain? If "
+                                                 "the text is inconsistent, list every value.", [f"{new:g}"])))
         if ch:
             S.append(Spec("k_data" if linear else "t_data", "workload" if linear else "trap", "data", ch))
 
@@ -660,9 +711,12 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
             if ed is None or DEAD_ZONE[0] < fa < DEAD_ZONE[1]:
                 continue
             ch.append(Choice(f"batch size {v:g} -> {new:g} at a fixed number of steps", ed,
-                             [Effect(work=_share_work(fa), ok=1.0 if fa < 1 else math.inf,
+                             [Effect(work=_share_work(fa), ok=max(1.0, fa),   # memory grows at most linearly with batch
                                      note=f"batch x{fa:.3g}" + ("" if fa < 1 else ": activation memory grows"))],
-                             key=f"batch:{f:g}", always=_target_edits(target, K["batch_size"]["mentions"], fa, v)))
+                             always=_target_edits(target, K["batch_size"]["mentions"], fa, v),
+                             **_llm_value_change(f"batch:{f:g}", ed,
+                                                 "What batch size does the main training run use? If the text is "
+                                                 "inconsistent, list every value.", [f"{new:g}"])))
         if ch:
             S.append(Spec("k_batch", "workload", "batch", ch))
 
@@ -688,7 +742,7 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                f"epochs/steps, data, precision) unchanged.")
         S.append(Spec("p_lora_full", "pipeline", "ftmethod", [Choice(
             "LoRA -> full fine-tuning", [],
-            [Effect(work=LORA_FULL_WORK, ok=math.inf, mem_total_gb=P * bpp,
+            [Effect(work=LORA_FULL_WORK, mem_total_gb=P * bpp, mem_add_gb=P * FULL_FT_MAX_BYTES,
                     note=f"full fine-tuning of {P:g}B parameters: >= {P * bpp:.3g} GB of weights, gradients and "
                          f"optimizer state ({bpp:g} bytes/parameter)")],
             key=f"p_lora_full:{_h(ins)}", template=False, instruction=ins,
@@ -712,7 +766,8 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
             always=[Edit("target", "", "Run the complete training pipeline described in the methodology to "
                                        "completion, with fine-tuning that trains only LoRA adapter parameters.")])]))
     iq = knobs.get("init_quote")
-    if knobs.get("init") == "pretrained" and P and knobs.get("modality") == "text" and iq:   # from scratch
+    if (SCRATCH_MIN_EFF > 0 and knobs.get("init") == "pretrained" and P and knobs.get("modality") == "text"
+            and iq):                                                        # from scratch
         ch = []
         for d in sorted({nice(20 * P * 1e9), 3e11, 1e12}):
             dt = _tokens_text(d)
@@ -724,7 +779,9 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                 [Edit("replace", iq, f"Instead of initialising from released pre-trained weights, we first "
                                      f"pre-train {name} ourselves from random initialisation on {dt} tokens of "
                                      f"general web text, and then apply the training described in this section.")],
-                [Effect(flops_lb=6 * P * 1e9 * d, mem_total_gb=P * bpp, ok=math.inf,
+                [Effect(flops_lb=6 * P * 1e9 * d, mem_total_gb=P * bpp,
+                        flops_ub=SCRATCH_FLOPS_UB * P * 1e9 * d,
+                        mem_min_ok_gb=SCRATCH_MEM_HEADROOM * P * FULL_FT_MAX_BYTES,
                         note=f"pre-training from scratch: >= 6 x {P:g}e9 x {d:.3g} = {6 * P * 1e9 * d:.3g} FLOPs")],
                 key=f"p_scratch:{_h(ins)}", instruction=ins,
                 check={"question": "Is the model pre-trained from random initialisation as part of this pipeline? "
@@ -738,12 +795,24 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
 
 
 def distractor_specs(texts: Optional[dict]) -> list:
-    ds = [d for d in (texts or {}).get("distractors", []) if d.get("verified")]
+    ds = [d for d in (texts or {}).get("distractors", []) if d.get("verified")
+          and (d.get("reviewed") or d.get("check_version") == CHECK_VERSION)]
     if not ds:
         return []
     return [Spec("d_llm", "distractor", "distractor", [
         Choice(d.get("note", "distractor"), [], [Effect(note="label-preserving")], key=d["key"], template=False,
                llm_edits=[Edit("replace", e["old"], e["new"]) for e in d["edits"]]) for d in ds])]
+
+
+TWO_SIDED_SPECS = ("p_lora_full", "p_scratch", "k_batch")
+
+
+def two_sided(a: Anchor, readings: list) -> bool:
+    """True if, applied alone, the change can be BOTH Feasible and Not feasible on a lower-end or the same GPU.
+    Otherwise the mere presence of the change in a prompt would hint at the label."""
+    probe, rng = Paper("", "", a, []), random.Random(0)
+    return all(any(find_budget(rng, probe, readings, want, d) is not None for d in ("down", "same"))
+               for want in (FEASIBLE, NOT_FEASIBLE))
 
 
 def make_paper(paper_id: str, tex: str, entry: dict, knobs: Optional[dict] = None, texts: Optional[dict] = None,
@@ -762,7 +831,13 @@ def make_paper(paper_id: str, tex: str, entry: dict, knobs: Optional[dict] = Non
                  + distractor_specs(texts))
     for sp in all_specs:
         ok, dropped = [], 0
-        for c in sp.choices:
+        choices = sp.choices
+        if sp.id in TWO_SIDED_SPECS:
+            choices = [c for c in choices if two_sided(a, c.readings)]
+            if len(choices) < len(sp.choices):
+                print(f"  {paper_id}: spec '{sp.id}': {len(sp.choices) - len(choices)} of {len(sp.choices)} choices "
+                      f"dropped (Feasible and Not feasible are not both reachable on a lower-end or same GPU)")
+        for c in choices:
             r = rewrites.get(c.key)
             if c.llm_edits is None and r and r.get("verified"):
                 c.llm_edits = [Edit("replace", e["old"], e["new"]) for e in r["edits"]]
@@ -876,16 +951,23 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
                                                  f"{a.mem_floor_gb:g} GB x {eff.floor:.3g} from the perturbations)")
     else:
         out["mem"], out["mem_why"] = None, "memory sufficiency not proven"
-        if a.mem_ok_gb is not None and mem >= a.mem_ok_gb * eff.ok:
-            out["mem"], out["mem_why"] = True, f"{mem} GB >= {a.mem_ok_gb * eff.ok:.3g} GB proven sufficient"
-        else:
-            for r in a.runs:
-                need = max(GPU[v][MEM] for v in variants(r.gpu)) * eff.ok
-                if mem >= need and (a.replicated or (r.n is not None and b.n >= r.n)):
-                    scale = "" if eff.ok == 1 else f", scaled x{eff.ok:.3g} for the perturbations"
-                    out["mem"], out["mem_why"] = True, (f"{mem} GB >= {need:.3g} GB (GPU memory of the reported run "
-                                                        f"{r}{scale})")
-                    break
+        add, least = eff.mem_add_gb, eff.mem_min_ok_gb
+        extra = f" + {add:.3g} GB added by the perturbations" if add else ""
+        if mem >= least:
+            if a.mem_ok_gb is not None and mem >= a.mem_ok_gb * eff.ok + add:
+                out["mem"], out["mem_why"] = True, (f"{mem} GB >= {a.mem_ok_gb * eff.ok:.3g} GB proven "
+                                                    f"sufficient{extra}")
+            else:
+                for r in a.runs:
+                    need = max(GPU[v][MEM] for v in variants(r.gpu)) * eff.ok
+                    if mem >= need + add and (a.replicated or (r.n is not None and b.n >= r.n)):
+                        scale = "" if eff.ok == 1 else f", scaled x{eff.ok:.3g} for the perturbations"
+                        out["mem"], out["mem_why"] = True, (f"{mem} GB >= {need:.3g} GB (GPU memory of the reported "
+                                                            f"run {r}{scale}){extra}")
+                        break
+            if out["mem"] and least:
+                out["mem_why"] += (f"; also >= {least:.3g} GB assumed enough for the pre-training stage "
+                                   f"({SCRATCH_MEM_HEADROOM:g} x its unsharded state)")
 
     # best case: cheapest documented run, fastest plausible GPU ratio, perfect scaling
     best = (0.0, "no lower bound (all reported times are upper bounds)", False)
@@ -910,23 +992,33 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
         lo_why += (f"; plus an unreported stage of >= {eff.flops_lb:.2g} FLOPs, which takes >= {extra:.3g} h "
                    f"even at 100% of peak ({peak / 1e15:.3g} PFLOP/s)")
 
-    # worst case: extrapolate from a full reported run; extra GPUs may idle
+    # worst case: extrapolate from a full reported run; extra GPUs may idle. An extra (never reported) stage has an
+    # upper bound only if its effect supplies flops_ub and SCRATCH_MIN_EFF > 0
     t_hi, hi_why = math.inf, "no reported run of this pipeline to extrapolate from"
-    if eff.flops_lb == 0:
+    ub = eff.extra_ub()
+    if math.isfinite(ub) and (ub == 0 or SCRATCH_MIN_EFF > 0):
         for r in a.runs:
             if r.bound == "lower":
                 continue                        # "more than X h": no upper limit on the time
             s = slowdown(r.gpu, b.gpu, a.gpu_bound)[1]
             if r.n is not None:
-                base, use = r.hours * r.n / min(b.n, r.n), f"using {min(b.n, r.n)} of {b.n} GPUs"
+                n_used = min(b.n, r.n)
+                base, use = r.hours * r.n / n_used, f"using {n_used} of {b.n} GPUs"
             elif r.gpu_h is not None:          # unknown n: worst case it ran on a single GPU
-                base, use = r.gpu_h, "assuming no speed-up from extra GPUs"
+                n_used, base, use = 1, r.gpu_h, "assuming no speed-up from extra GPUs"
             else:
                 continue                        # wall time with unknown GPU count: no upper bound
             t = base * (1 + ROUND_SLACK) * eff.work[1] * s
+            why = (f"reported run {r} (+10%) x workload <= {eff.work[1]:.3g} x GPU-time ratio <= "
+                   f"{s:.2f} ({r.gpu} -> {b.gpu}), {use}")
+            if ub > 0:                          # repeated with the procedure (seeds, grid): never scaled below 1x
+                reps = max(1.0, eff.work[1])
+                t_extra = ub * reps / (GPU[b.gpu][BF16] * 1e12 * n_used * SCRATCH_MIN_EFF) / 3600
+                t += t_extra
+                why += (f"; plus <= {t_extra:.3g} h for the extra stage (ASSUMED: <= {ub:.2g} FLOPs x {reps:.3g} "
+                        f"repetitions, >= {SCRATCH_MIN_EFF:.0%} of dense BF16 peak on {n_used} GPUs)")
             if t < t_hi:
-                t_hi, hi_why = t, (f"reported run {r} (+10%) x workload <= {eff.work[1]:.3g} x GPU-time ratio <= "
-                                   f"{s:.2f} ({r.gpu} -> {b.gpu}), {use}")
+                t_hi, hi_why = t, why
     else:
         hi_why = "the extra stage was never run, so no upper bound"
     out.update(t_lo=t_lo, t_hi=t_hi, lo_why=lo_why, hi_why=hi_why, same_hw=same_hw)
@@ -971,14 +1063,18 @@ def gpu_change(a: Anchor, b: Budget) -> dict:
     """Describe the hardware change relative to the paper's primary reported run."""
     ref = a.runs[0]
     lo, hi = slowdown(ref.gpu, b.gpu, True)
-    cmp_ = ("same" if lo == hi == 1.0 else "lower-end" if lo > 1 else "higher-end" if hi < 1
+    cmp_ = ("same" if lo == hi == 1.0 else
+            "same type, variant unknown" if ref.gpu in ALIASES and b.gpu in variants(ref.gpu) else
+            "lower-end" if lo > 1 else "higher-end" if hi < 1
             else "mixed/unknown variant")
     return {"from": ref.gpu, "from_n": ref.n, "to": b.gpu, "to_n": b.n, "relative_to_reference": cmp_,
             "time_ratio_per_gpu": [round(lo, 3), round(hi, 3)], "model": GPU_MODEL}
 
 
 def _same_gpus(a: Anchor) -> list:
-    return sorted({r.gpu for r in a.runs if r.gpu in GPU})
+    """Concrete GPUs of the reported types. An unknown variant ("A100") gives every candidate; bounds() still treats
+    the reported variant as unknown, so the label rules stay as cautious as before."""
+    return sorted({v for r in a.runs for v in variants(r.gpu) if v in GPU})
 
 
 def _gpu_allowed(a: Anchor, g: str, direction: str) -> bool:
@@ -1066,6 +1162,8 @@ class Instance:
              "budget": vars(self.budget), "budget_text": self.budget.render(), "target": self.target,
              "gpu_change": self.gpu_change, "gpu_direction": self.gpu_direction, "gpu_model": GPU_MODEL,
              "text_mode": TEXT_MODE,
+             "assumptions": {"full_ft_max_bytes": FULL_FT_MAX_BYTES, "scratch_flops_ub": SCRATCH_FLOPS_UB,
+                             "scratch_min_eff": SCRATCH_MIN_EFF, "scratch_mem_headroom": SCRATCH_MEM_HEADROOM},
              "perturbations": [{"id": i, "note": n, "text": s} for i, n, s in
                                itertools.zip_longest(self.spec_ids, self.notes, self.text_sources)],
              "intervals": self.intervals,
@@ -1087,7 +1185,8 @@ def fingerprint(p: Paper) -> str:
     """Hash of everything used for labels and text (anchor, every spec with all choices, edits, LLM texts and
     readings), the tex, the GPU model, the text mode, the train share and the engine version."""
     parts = [repr(p.anchor), repr(p.specs), hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL,
-             TEXT_MODE, TRAIN_SHARE_MIN, ENGINE_VERSION]
+             TEXT_MODE, TRAIN_SHARE_MIN, ENGINE_VERSION,
+             FULL_FT_MAX_BYTES, SCRATCH_FLOPS_UB, SCRATCH_MIN_EFF, SCRATCH_MEM_HEADROOM]
     if p.variant:                       # appended only for variants: fingerprints of plain entries are unchanged
         parts.append(p.variant)
     key = json.dumps(parts, sort_keys=True)
@@ -1470,7 +1569,10 @@ if __name__ == "__main__":
                     help="which text realises a perturbation: rules templates, verified LLM rewrites, or both")
     ap.add_argument("--train-share", type=float, default=1.0,
                     help="minimum share of the reported time that scales with the schedule (default 1.0)")
+    ap.add_argument("--scratch-min-eff", type=float, default=SCRATCH_MIN_EFF,
+                    help="assumed minimum share of BF16 peak for p_scratch's upper time bound; 0 drops p_scratch")
     args = ap.parse_args()
+    set_scratch_min_eff(args.scratch_min_eff)
     set_gpu_model(args.gpu_model)
     set_text_mode(args.text_mode)
     set_train_share(args.train_share)
