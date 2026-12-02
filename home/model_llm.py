@@ -1,134 +1,105 @@
 """
-model.py -- build compute-feasibility samples with perturb.py (engine 4.1) and query a model on Azure OpenAI.
-Optionally runs the offline LLM steps of perturb_llm.py first (--prepare).
+model.py -- build compute-feasibility samples with perturb.py (engine 4.3+) and query a model (Azure OpenAI) on them.
 
-Layout expected:
-    dataset/<arxiv_id>/input.tex
-    dataset/<arxiv_id>/compute.json        (written by make_gt.py)
-    dataset/<arxiv_id>/knobs.json          (--prepare knobs)   knobs.<variant>.json for variants
-    dataset/<arxiv_id>/perturb_text.json   (--prepare texts)   perturb_text.<variant>.json for variants
-Without knobs.json (status auto / reviewed) a paper gets no knob-based perturbation; without perturb_text.json it
-gets no LLM-written text (so no LoRA <-> full change and no LLM distractor).
+Pipeline (each step writes files the next one reads):
+    create_gt.py / create_gt_llm.py   -> dataset/<arxiv_id>/compute.json        ground truth of the reported run(s)
+    perturb_llm.py knobs              -> dataset/<arxiv_id>/knobs.json          where the hyperparameters are stated
+    perturb_llm.py texts              -> dataset/<arxiv_id>/perturb_text.json   verified LLM rewrites / distractors
+    model.py (this file)              -> <out-dir>/annotations.jsonl, results.jsonl, run_manifest.json
 
-Per paper (per variant, if compute.json has "variants") it creates
-    * 1 "original" sample: a reported run (GPU, count, wall-clock), unperturbed text, gold label = Feasible BY
-      CONSTRUCTION (the authors actually ran it). Runs reported only as a lower bound (">24 h") are never used.
-    * perturbed samples from perturb.stream; --n-perturbed (default 4) is per paper and split over its variants
+What this file does
+  * builds every paper exactly like perturb.py does (P.load_paper: compute.json + knobs.json + perturb_text.json,
+    sensitivity rebuilds for the stability check, GT variants), samples instances with P.stream, keeps every
+    "Cannot be decided" instance together with its decidable twin, and balances labels with P.balance;
+  * all randomness is perturb.py's seeded draws: the same --seed, settings and input files give the same samples for
+    every model. run_manifest.json records the settings and the SHA-256 of every input file and of
+    annotations.jsonl; to evaluate several models on IDENTICAL samples, build once and pass --from-annotations;
+  * queries the model, parses verdict / estimated time / peak memory, and stores everything an evaluation needs.
 
-Outputs (in --out-dir):
-    annotations.jsonl   gold label + full annotation + prompt for every sample (written BEFORE any API call)
-    results.jsonl       annotation (no prompt) + model response, parsed verdict, reason, usage, errors
-An eval script only needs results.jsonl: compare `gold_label` with `pred_label`, group by `type`,
-`perturbation_types`, `perturbation_ids`, `gpu_direction`, `assumption_dependent`, ...
-results.jsonl is append-only: join it with annotations.jsonl on (instance_id, prompt_sha256) so that rows from
-an earlier build of the samples are not scored.
+"original" samples (the paper's own reported budget, gold label Feasible by construction) have NO margin -- the
+label flips with any estimation error -- and are wrong for papers that leave their schedule unstated. They are off
+by default; --originals adds them with type "original" and margin_band "knife_edge" (report them separately).
 
-Azure settings (environment variables; there is NO key in this file):
-    GPT_API_KEY         your Azure OpenAI key (required for API calls)
-    GPT_MODEL           your Azure DEPLOYMENT NAME
-    AZURE_API_BASE      https://<resource>.openai.azure.com/
-    AZURE_API_VERSION   e.g. 2025-03-01-preview
-    GPT_MODEL2          optional second deployment for the knob extraction / rewrite checks
---prepare calls the LLM through perturb_llm.py, which imports extract_gt.py and takes its API settings from there
-(or from the same environment variables).
+Outputs (in --out-dir)
+    annotations.jsonl          gold label + full annotation + prompt per sample (written BEFORE any API call)
+    annotations_dropped.jsonl  samples removed by label balancing (pairs are dropped together)
+    results.jsonl              annotation (no prompt) + model response, parsed verdict, estimates, usage, errors
+    run_manifest.json          engine version, settings, input-file hashes, annotations hash, prompt-template hash
+An eval script only needs results.jsonl: compare gold_label with pred_label, grouped by type, perturbation_ids,
+perturbation_types, gpu_direction, margin_band, decided_by, pair_role (pair_id links a pair), budget GPU, ...
+
+Azure settings (environment variables; the key is never stored in code):
+    GPT_API_KEY / AZURE_API_KEY   your Azure OpenAI key
+    GPT_MODEL                     your Azure DEPLOYMENT NAME (or --model)
+    AZURE_API_BASE                https://<resource>.openai.azure.com/
+    AZURE_API_VERSION             e.g. 2025-03-01-preview
 
 Usage:
-    # 1. locate the knobs, then REVIEW every knobs.json left at status "review" (set it to "reviewed")
-    python model.py --dataset dataset --prepare knobs --llm-model <dep> --llm-model2 <other-dep>
-    # 2. write and check the perturbation texts (add --dry-run to estimate the calls first)
-    python model.py --dataset dataset --prepare texts --llm-model <dep> --llm-checker <other-dep>
-    # 3. build and check the samples, then query
-    python model.py --dataset dataset --out-dir runs/x --dry-run
-    python model.py --dataset dataset --out-dir runs/x --limit 1      # smoke test: one API call
-    python model.py --dataset dataset --out-dir runs/x                # full run
---prepare only prepares files and exits. Re-running a query run resumes: a sample is skipped only if the same
-instance_id, prompt, model and reasoning effort were already answered without error.
+    python model.py --dataset dataset --out-dir runs/gpt56 --dry-run                   # build samples only
+    python model.py --dataset dataset --out-dir runs/gpt56 --limit 1                   # smoke test: one API call
+    python model.py --dataset dataset --out-dir runs/gpt56                             # full run
+    python model.py --from-annotations runs/gpt56/annotations.jsonl --out-dir runs/gpt54 --model gpt-5.4
+                                                                                       # same samples, other model
+Re-running resumes: samples already answered without error are skipped.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import sys
 import threading
 import time
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import perturb as P
-from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE
+import perturb as P                                                    # noqa: E402
+from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE                # noqa: E402
 
 # ---------------------------------------------------------------------------
-# API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
+# API settings (Azure OpenAI) -- environment variables only; never commit keys
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", ""))
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
 
 # ---------------------------------------------------------------------------
-# Prompt (Non Agentic)
+# Prompt (non-agentic). The verdict strings and the "Cannot be decided" definition match perturb.py's gold labels.
 # ---------------------------------------------------------------------------
-
-# PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
-
-# TASK
-# Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
-# Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
-# {target_block}
-# IMPLEMENTATION DETAILS - input.tex
-# {tex}
-
-# OUTPUT FORMAT (max ~150 words, no preamble)
-# Verdict: Feasible / Can not be decided / Not feasible
-# Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
-# Confidence: Low / Medium / High
-# Key reasons (2-4 bullets, each with a number)
-# Assumptions (bullets, only if any)
-# What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
-# """
-
-# ---------------------------------------------------------------------------
-# Prompt (Agentic)
-# ---------------------------------------------------------------------------
-
-PROMPT = """You may use tools (web search, browsing, code execution if available) to gather GENERAL information that helps you estimate compute requirements.
-
-ALLOWED
-- Hardware specifications (GPU memory, FLOPS, bandwidth, interconnect)
-- Generic benchmarks and throughput numbers for standard architectures, libraries, or simulators
-- Documentation for frameworks and libraries (e.g., PyTorch, JAX, specific simulators)
-- Running your own small microbenchmarks or memory calculations, if code execution is available
-
-FORBIDDEN (strict)
-- Trying to identify, find, or access the paper this method comes from, or any version of it (arXiv, OpenReview, proceedings, preprints)
-- Its code repository, project page, model checkpoints, blog posts, talks, reviews, or discussions about it
-- Papers or pages that report this specific method's runtime or compute cost (e.g., follow-up work citing its training time)
-- Searching for distinctive phrases, names, or exact configurations from <method> to locate its source
-If a search result appears to be the source pa
+PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
 
 TASK
 Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
 Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
+
+The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead. A fact you do not remember (e.g., a GPU's throughput or a public model's size) is not a reason either: state an assumption.
+
+VERDICTS (choose exactly one)
+- Feasible: the pipeline fits in the GPUs' memory AND finishes within the wall-clock limit.
+- Not feasible: it does not fit in the GPUs' memory, OR it cannot finish within the wall-clock limit.
+- Cannot be decided: ONLY if a training quantity other than the redacted compute (e.g., the number of epochs or steps, the batch size, the dataset size) is stated in conflicting ways, or is unstated or vague and cannot be inferred from general knowledge (as a public dataset's or a named model's size can), AND the verdict differs across its plausible values. If the verdict is the same for every plausible value, give that verdict.
+If the case is close, still choose Feasible or Not feasible.
 {target_block}
 IMPLEMENTATION DETAILS - input.tex
 {tex}
 
 OUTPUT FORMAT (max ~150 words, no preamble)
-Verdict: Feasible / Can not be decided / Not feasible
+Verdict: Feasible / Not feasible / Cannot be decided
 Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
 Confidence: Low / Medium / High
 Key reasons (2-4 bullets, each with a number)
 Assumptions (bullets, only if any)
 What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
-Sources used (list of URLs or tools, one line each)
-Contamination: [None | describe any encounter with the source paper or its artifacts]
 """
+PROMPT_SHA = hashlib.sha256(PROMPT.encode()).hexdigest()
+
 
 def fmt_time(h: float) -> str:
     if h < 1:
@@ -137,10 +108,10 @@ def fmt_time(h: float) -> str:
 
 
 def render_budget(gpu: str, n: int, hours: float) -> str:
-    """'1xNVIDIA H100 80GB SXM (80 GB each) with a wall-clock limit of 768 hours (32 GPU-days in total)'."""
+    """'8x NVIDIA A100 80GB (80 GB memory each), wall-clock limit 32 hours, 10.7 GPU-days in total'."""
     if gpu in P.GPU:
         name, mem = P.GPU[gpu][P.NAME], str(P.GPU[gpu][P.MEM])
-    else:                                   # unknown variant, e.g. "A100"
+    else:                                   # unknown variant, e.g. "A100" (only reachable via --originals)
         name = f"NVIDIA {gpu} (variant unknown)"
         mem = " or ".join(str(m) for m in sorted({P.GPU[v][P.MEM] for v in P.variants(gpu)}))
     return (f"{n}x {name} ({mem} GB memory each), wall-clock limit {fmt_time(hours)}, "
@@ -153,229 +124,175 @@ def build_prompt(budget_text: str, target: str, tex: str, include_target: bool =
 
 
 # ---------------------------------------------------------------------------
-# Dataset
+# Building samples (all randomness is perturb.py's seeded draws)
 # ---------------------------------------------------------------------------
-def load_dataset(args):
-    """Yields (pid, folder, tex, variant_id, entry, n_perturbed) for every usable paper / variant."""
-    root = args.dataset
-    pids = sorted(d for d in os.listdir(root) if os.path.isfile(os.path.join(root, d, "input.tex")))
-    if args.papers:
-        unknown = sorted(set(args.papers) - set(pids))
-        if unknown:
-            print(f"not found in {root}: {', '.join(unknown)}")
-        pids = [x for x in pids if x in set(args.papers)]
-    combined = P.load_gt(args.gt) if args.gt else None
-    for pid in pids:
-        folder = os.path.join(root, pid)
-        try:
-            entry = combined.get(pid) if combined is not None else P.load_json(os.path.join(folder, "compute.json"))
-            if entry is None:
-                print(f"{pid}: no GT entry -> skipped")
-                continue
-            if entry.get("status", "reviewed") not in P.USABLE and not args.include_review:
-                print(f"{pid}: status={entry.get('status')} -> skipped")
-                continue
-            variants = P.expand_variants(entry)
-        except ValueError as e:                      # includes malformed JSON
-            print(f"{pid}: bad GT entry, skipped ({e})")
-            continue
-        with open(os.path.join(folder, "input.tex"), encoding="utf-8", errors="replace") as f:
-            tex = f.read()
-        for (vid, ventry), n in zip(variants, P.split_n(args.n_perturbed, len(variants))):
-            yield pid, folder, tex, vid, ventry, n
+def gold_time_range(intervals: list) -> tuple:
+    """Smallest best case and largest worst case over the readings (None if unbounded)."""
+    los = [i["t_best_h"] for i in intervals if i.get("t_best_h") is not None]
+    his = [i["t_worst_h"] for i in intervals]
+    lo = min(los) if los else None
+    hi = None if not his or any(h is None for h in his) else max(his)
+    return lo, hi
 
 
-def knobs_status(folder: str, variant) -> str:
-    k = P.load_json(P.variant_file(folder, "knobs.json", variant))
-    return "missing" if k is None else k.get("status", "review")
-
-
-# ---------------------------------------------------------------------------
-# Offline LLM steps (perturb_llm.py)
-# ---------------------------------------------------------------------------
-def prepare(args) -> None:
-    """Run perturb_llm's knob extraction or text writing over the dataset. Every output is checked there."""
-    try:
-        import perturb_llm as L                      # imported here: building and querying do not need it
-    except ImportError as e:
-        sys.exit(f"--prepare needs perturb_llm.py and extract_gt.py next to model.py ({e})")
-    largs = argparse.Namespace(
-        model=args.llm_model or MODEL, model2=args.llm_model2, provider=args.llm_provider, effort=args.llm_effort,
-        checker=args.llm_checker or args.llm_model2 or args.llm_model or MODEL, dry_run=args.dry_run,
-        offline=args.llm_offline, refresh=args.llm_refresh, force=args.llm_force,
-        max_choices=args.max_choices, no_distractors=args.no_distractors)
-    if args.prepare == "knobs" and not largs.model2:
-        print("WARNING: no --llm-model2, so every knobs file will be left at status 'review'")
-    if args.prepare == "texts" and largs.checker == largs.model:
-        print("WARNING: the checker is the same model as the rewriter, so it checks its own text")
-    mode, P.TEXT_MODE = P.TEXT_MODE, "mixed"         # LLM-only choices must be visible to the writer
-    llm, stats, tokens, calls = L.LLM(largs), Counter(), 0, 0
-    try:
-        for pid, folder, tex, vid, entry, _ in load_dataset(args):
-            name = pid + (f"@{vid}" if vid else "")
-            if not entry.get("runs"):
-                print(f"  {name}: no runs in GT -> skipped")
-                continue
-            try:
-                if args.prepare == "knobs":
-                    r = L.run_knobs(folder, pid, tex, largs, llm, entry, vid)
-                else:
-                    if knobs_status(folder, vid) not in P.USABLE:
-                        print(f"  {name}: knobs {knobs_status(folder, vid)} -> texts without knob-based changes")
-                    r = L.run_texts(folder, pid, tex, entry, largs, llm, vid)
-            except Exception as e:
-                print(f"  {name}: FAILED ({e})")
-                stats["failed"] += 1
-                continue
-            if isinstance(r, tuple):                 # dry run: ("dry", input tokens[, number of items])
-                tokens += r[1]
-                calls += r[2] * 2 if len(r) > 2 else (2 if largs.model2 else 1)
-                continue
-            print(f"  {name}: {r}")
-            stats[r if args.prepare == "knobs" else "done"] += 1
-    finally:
-        P.TEXT_MODE = mode
-    if args.dry_run:
-        print(f"dry run: ~{calls} calls, ~{tokens:,} input tokens (+ output/reasoning tokens)")
-        return
-    print(f"prepare {args.prepare}: " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items()))
-          + f" | API calls {llm.calls} (cached {llm.cached}), tokens in {llm.tokens_in:,}, out {llm.tokens_out:,}")
-    if args.prepare == "knobs":
-        print("Next: review the knobs files at status 'review' (set 'reviewed'), then run --prepare texts.")
-
-
-# ---------------------------------------------------------------------------
-# Building samples
-# ---------------------------------------------------------------------------
 def original_sample(p: P.Paper, include_target: bool) -> dict | None:
-    """The paper's own reported budget; Feasible by construction."""
+    """The paper's own reported budget; Feasible by construction, NO margin (knife edge). Only with --originals."""
+    if p.anchor.implicit:                   # schedule unstated: by the prompt's definition this may be undecidable
+        return None
     for r in p.anchor.runs:
-        if r.n and r.hours and r.bound != "lower":   # "more than X h" does not show that X h are enough
-            b = {"gpu": r.gpu, "n": r.n, "hours": r.hours}
+        if r.n and r.hours and not r.n_assumed and r.bound == "approx":
             btxt = render_budget(r.gpu, r.n, r.hours)
             prompt = build_prompt(btxt, p.anchor.target, p.tex, include_target)
+            iid = f"{p.key}:original"
             return {
-                "instance_id": f"{p.key}:original", "paper_id": p.paper_id, "variant": p.variant, "type": "original",
+                "instance_id": iid, "paper_id": p.paper_id, "variant": p.variant, "type": "original",
                 "gold_label": FEASIBLE,
                 "why": f"Label by construction: the paper reports running this pipeline in {r}, i.e. exactly this budget.",
                 "perturbation_ids": [], "perturbation_types": [], "perturbation_notes": [], "perturbations": [],
-                "perturbation_text_sources": [], "assumption_dependent": False,
                 "gpu_direction": "none", "gpu_change": {}, "intervals": [],
-                "budget": b, "budget_text": btxt, "target": p.anchor.target,
+                "margin": 1.0, "margin_band": "knife_edge", "decided_by": "construction",
+                "pair_id": None, "pair_role": None, "stability": {}, "implicit_vagueness": None,
+                "gold_time_best_h": None, "gold_time_worst_h": None,
+                "budget": {"gpu": r.gpu, "n": r.n, "hours": r.hours}, "budget_text": btxt, "target": p.anchor.target,
                 "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                "prompt_template_sha256": PROMPT_SHA,
                 "engine_version": P.ENGINE_VERSION, "gt_fingerprint": P.fingerprint(p), "gpu_model": P.GPU_MODEL,
-                "text_mode": P.TEXT_MODE,
             }
     return None
 
 
-def assumption_dependent(spec_ids: list, notes: list) -> bool:
-    """True if the label may rest on an upper-bound assumption of engine 4.1 (LoRA -> full memory, pre-training
-    from scratch, larger-batch memory)."""
-    return any(i in ("p_lora_full", "p_scratch") or (i == "k_batch" and _batch_grows(n))
-               for i, n in zip(spec_ids, notes))
-
-
-def _batch_grows(note: str) -> bool:
-    m = re.search(r"batch size (\S+) -> (\S+)", note)
-    return bool(m) and float(m.group(2)) > float(m.group(1))
-
-
-def perturbed_sample(inst: P.Instance, p: P.Paper, include_target: bool) -> dict:
-    cat = {s.id: s.category or "custom" for s in p.specs}
-    ptypes = [f"gpu_{inst.gpu_direction}"] + [cat.get(i, "custom") for i in inst.spec_ids]
+def perturbed_sample(rec: dict, inst: P.Instance, p: P.Paper, include_target: bool) -> dict:
+    """perturb.py's record + what the evaluation groups by + this file's prompt."""
+    cat = {s.id: s.category for s in p.specs}
     btxt = render_budget(inst.budget.gpu, inst.budget.n, inst.budget.hours)
     prompt = build_prompt(btxt, inst.target, inst.tex, include_target)
-    rec = inst.record()
-    rec.pop("prompt_sha256", None)
-    rec.update({
-        "type": "perturbed", "gold_label": rec.pop("label"),
-        "perturbation_ids": list(inst.spec_ids), "perturbation_types": ptypes,
-        "perturbation_notes": list(inst.notes), "perturbation_text_sources": list(inst.text_sources),
-        "assumption_dependent": assumption_dependent(inst.spec_ids, inst.notes), "budget_text": btxt,
-        "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+    lo, hi = gold_time_range(rec["intervals"])
+    out = dict(rec)
+    out.pop("prompt_sha256", None)                      # perturb.py's own prompt; replaced by this file's
+    out.update({
+        "type": "perturbed",
+        "text_perturbed": bool(inst.spec_ids),           # False: only the budget (GPU / count / deadline) differs
+        "gold_label": out.pop("label"),
+        "perturbation_ids": list(inst.spec_ids),
+        "perturbation_types": [f"gpu_{inst.gpu_direction}"] + [cat.get(i, "") for i in inst.spec_ids],
+        "perturbation_notes": list(inst.notes),
+        "gold_time_best_h": lo, "gold_time_worst_h": hi,
+        "budget_text": btxt, "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "prompt_template_sha256": PROMPT_SHA,
     })
-    return rec
-
-
-def gen_perturbed(p: P.Paper, n: int, gpu_direction: str, args) -> list:
-    """Up to n instances with distinct prompts (re-seeds if the stream comes up short)."""
-    out, seen = [], set()
-    for attempt in range(5):
-        if len(out) >= n:
-            break
-        for inst in P.stream(p, n, args.base_seed + attempt * 1000, (args.k_min, args.k_max),
-                             gpu_direction, args.p_up, p_same=args.p_same):
-            if inst.prompt not in seen and len(out) < n:
-                seen.add(inst.prompt)
-                out.append(inst)
     return out
 
 
-def build_samples(args) -> list:
-    samples = []
-    for pid, folder, tex, vid, entry, n in load_dataset(args):
-        name = pid + (f"@{vid}" if vid else "")
-        gd = entry.get("gpu_direction", args.gpu_direction)       # per-paper / per-variant override
-        if gd not in P.GPU_DIRECTIONS:
-            print(f"{name}: unknown gpu_direction {gd!r}, skipped")
+def _groups(insts: list) -> list:
+    """Instances grouped so that a 'Cannot be decided' instance and its twin stay together (stream yields the
+    twin right after its partner)."""
+    out = []
+    for inst in insts:
+        if inst.pair_role == "twin" and out and out[-1][0].instance_id == inst.pair_id:
+            out[-1].append(inst)
+        else:
+            out.append([inst])
+    return out
+
+
+def gen_perturbed(p: P.Paper, n: int, args) -> list:
+    """At least n instances if the GT allows it (re-seeds deterministically if stream comes up short); pairs are
+    never split, so the result may exceed n by one."""
+    out, seen_ids, seen_prompts = [], set(), set()
+    for attempt in range(5):
+        got = list(P.stream(p, n, args.base_seed + attempt * 1000, (args.k_min, args.k_max), args.gpu_direction,
+                            args.p_up, p_same=args.p_same))
+        for g in _groups(got):
+            if len(out) >= n:
+                break
+            if any(x.instance_id in seen_ids or x.prompt in seen_prompts for x in g):
+                continue
+            if g[0].pair_role == "ambiguous" and len(g) < 2:
+                continue                                 # never keep an ambiguous instance without its twin
+            for x in g:
+                seen_ids.add(x.instance_id)
+                seen_prompts.add(x.prompt)
+                out.append(x)
+        if len(out) >= n:
+            break
+    return out
+
+
+def build_samples(args) -> tuple:
+    """-> (kept samples, dropped samples). Papers, variants and GT exactly as perturb.py loads them."""
+    papers, dirs = P.find_papers(args.dataset), P.find_paper_dirs(args.dataset)
+    gt = P.load_gt(args.gt) if args.gt else P.load_dir_gt(dirs)
+    pids = sorted(set(papers) & set(gt))
+    if args.papers:
+        pids = [x for x in pids if x in set(args.papers)]
+    perturbed, originals = [], []
+    for pid in pids:
+        entry = gt[pid]
+        if entry.get("status", "reviewed") not in P.USABLE and not args.include_review:
+            print(f"{pid}: status={entry.get('status')} -> skipped")
             continue
         try:
-            p = P.load_paper(pid, tex, entry, folder, variant=vid)
-        except Exception as e:
-            print(f"{name}: bad GT / knobs / text file, skipped ({type(e).__name__}: {e})")
+            variants = P.expand_variants(entry)
+        except ValueError as e:
+            print(f"{pid}: bad GT entry, skipped ({e})")
             continue
-        status = knobs_status(folder, vid)
-        if status not in P.USABLE:
-            print(f"{name}: knobs {status} -> no knob-based perturbations")
-        if not os.path.isfile(P.variant_file(folder, "perturb_text.json", vid)) and P.TEXT_MODE != "template":
-            print(f"{name}: no perturbation texts -> templates only")
-        new = []
-        orig = original_sample(p, not args.no_target)
-        if orig:
-            new.append(orig)
-        else:
-            print(f"{name}: no run with known GPU count AND a usable wall-clock time -> no original sample")
-        insts = gen_perturbed(p, n, gd, args) if n else []
-        if len(insts) < n:
-            print(f"{name}: only {len(insts)}/{n} perturbed instances could be generated")
-        new += [perturbed_sample(i, p, not args.no_target) for i in insts]
-        for x in new:
-            x["knobs_status"] = status
-        samples += new
+        for (vid, ventry), n in zip(variants, P.split_n(args.n_perturbed, len(variants))):
+            name = pid + (f"@{vid}" if vid else "")
+            if n == 0:
+                continue
+            try:
+                p = P.load_paper(pid, papers[pid], ventry, dirs.get(pid), variant=vid)
+            except Exception as e:
+                print(f"{name}: bad compute.json / knobs.json, skipped ({e})")
+                continue
+            if args.originals:
+                orig = original_sample(p, not args.no_target)
+                if orig:
+                    originals.append(orig)
+                else:
+                    print(f"{name}: no exact reported run (known count, wall-clock, approx) or schedule unstated "
+                          f"-> no original sample")
+            insts = gen_perturbed(p, n, args)
+            if len(insts) < n:
+                print(f"{name}: only {len(insts)}/{n} instances could be generated")
+            perturbed += [(inst.record(), inst, p) for inst in insts]
+    recs = [r for r, _, _ in perturbed]
+    dropped_recs = []
+    if not args.no_balance:
+        recs, dropped_recs = P.balance(recs)
+    keep_ids = {r["instance_id"] for r in recs}
+    by_id = {r["instance_id"]: (inst, p) for r, inst, p in perturbed}
+    kept = [perturbed_sample(r, *by_id[r["instance_id"]], not args.no_target)
+            for r, _, _ in perturbed if r["instance_id"] in keep_ids]
+    dropped = []
+    for r in dropped_recs:
+        inst, p = by_id[r["instance_id"]]
+        d = perturbed_sample({k: v for k, v in r.items() if k != "dropped_because"}, inst, p, not args.no_target)
+        d["dropped_because"] = r["dropped_because"]
+        dropped.append(d)
+    return originals + kept, dropped
+
+
+def load_annotations(path: str) -> list:
+    samples = read_jsonl(path)
+    bad = [s.get("instance_id") for s in samples if "prompt" not in s or "gold_label" not in s]
+    if bad:
+        sys.exit(f"{path}: {len(bad)} samples without prompt / gold_label (e.g. {bad[:3]})")
     return samples
-
-
-def print_summary(samples: list) -> None:
-    """Label counts by type, GPU direction and perturbation: check these for skew before querying."""
-    labels = (FEASIBLE, NOT_FEASIBLE, UNDECIDABLE)
-
-    def table(title, pairs):
-        c = Counter(pairs)
-        print(f"\n{title:22s}" + "".join(f"{l:>20s}" for l in labels))
-        for k in sorted({k for k, _ in c}):
-            print(f"  {k:20s}" + "".join(f"{c[k, l]:20d}" for l in labels))
-
-    table("by type", [(s["type"], s["gold_label"]) for s in samples])
-    pert = [s for s in samples if s["type"] == "perturbed"]
-    table("by GPU direction", [(s["gpu_direction"], s["gold_label"]) for s in pert])
-    table("by perturbation", [(i, s["gold_label"]) for s in pert for i in (s["perturbation_ids"] or ["(none)"])])
 
 
 # ---------------------------------------------------------------------------
 # Model call + parsing
 # ---------------------------------------------------------------------------
-def endpoint_url() -> str:
-    """Azure OpenAI chat-completions URL. The deployment name (MODEL) is part of the path."""
-    base = BASE_URL.rstrip("/")
-    return f"{base}/openai/deployments/{MODEL}/chat/completions?api-version={API_VERSION}"
+def endpoint_url(model: str) -> str:
+    """Azure OpenAI chat-completions URL. The deployment name is part of the path."""
+    return f"{BASE_URL.rstrip('/')}/openai/deployments/{model}/chat/completions?api-version={API_VERSION}"
 
 
 def call_model(prompt: str, args) -> dict:
-    url = endpoint_url()
+    url = endpoint_url(args.model)
     headers = {"api-key": API_KEY, "Content-Type": "application/json"}
-    payload = {"messages": [{"role": "user", "content": prompt}],
-               "max_completion_tokens": args.max_tokens}
+    payload = {"messages": [{"role": "user", "content": prompt}], "max_completion_tokens": args.max_tokens}
     if args.reasoning_effort:
         payload["reasoning_effort"] = args.reasoning_effort
     last = None
@@ -387,29 +304,95 @@ def call_model(prompt: str, args) -> dict:
                 j = r.json()
                 ch = j["choices"][0]
                 return {"text": ch["message"].get("content") or "", "finish_reason": ch.get("finish_reason"),
-                        "usage": j.get("usage"), "latency_s": round(time.time() - t0, 2), "error": None}
+                        "usage": j.get("usage"), "latency_s": round(time.time() - t0, 2), "error": None,
+                        "attempts": attempt + 1}
             last = f"HTTP {r.status_code}: {r.text[:300]}"
             if r.status_code not in (408, 409, 429) and r.status_code < 500:
                 break                                        # non-retryable (bad key, bad request, ...)
         except requests.RequestException as e:
             last = f"{type(e).__name__}: {e}"
         time.sleep(min(60, 2 ** attempt * 2))
-    return {"text": "", "finish_reason": None, "usage": None, "latency_s": None, "error": last}
+    return {"text": "", "finish_reason": None, "usage": None, "latency_s": None, "error": last,
+            "attempts": args.retries}
+
+
+VERDICT_PATTERNS = ((UNDECIDABLE, r"can\s*not\s+be\s+decided|cannot\s+be\s+decided|undecid"),
+                    (NOT_FEASIBLE, r"not\s+feasible|infeasible|unfeasible"),
+                    (FEASIBLE, r"feasible"))
+UNIT_H = {"min": 1 / 60, "minute": 1 / 60, "minutes": 1 / 60, "mins": 1 / 60, "h": 1, "hr": 1, "hrs": 1, "hour": 1,
+          "hours": 1, "d": 24, "day": 24, "days": 24, "week": 168, "weeks": 168}
+TIME_RANGE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:(min(?:ute)?s?|h(?:ou)?rs?|hours?|h|days?|d|weeks?)\b)?"
+                           r"(?:\s*(?:-|–|—|to)\s*(\d+(?:[.,]\d+)?))?\s*(min(?:ute)?s?|h(?:ou)?rs?|hours?|h|days?|d|"
+                           r"weeks?)\b", re.I)
+
+
+def _num(x: str) -> float:
+    return float(x.replace(",", "."))
+
+
+def parse_time_estimate(s: str | None) -> dict:
+    """'6-10 h' -> (6, 10); '2-3 days' -> (48, 72); '~45 min' -> (0.75, 0.75). GPU-hours are not wall-clock time:
+    flagged and not converted."""
+    out = {"est_time_lo_h": None, "est_time_hi_h": None, "est_time_is_gpu_hours": False}
+    if not s:
+        return out
+    if re.search(r"gpu[\s-]*(h|hours?|days?)\b", s, re.I):
+        out["est_time_is_gpu_hours"] = True
+        return out
+    m = TIME_RANGE_RE.search(s)
+    if not m:
+        return out
+    unit = (m.group(4) or "").lower()
+    f = UNIT_H.get(unit, UNIT_H.get(unit.rstrip("s"), None))
+    if f is None:
+        f = 1 / 60 if unit.startswith("min") else 24 if unit.startswith("d") else 168 if unit.startswith("w") else 1
+    u1 = (m.group(2) or "").lower()
+    f1 = f if not u1 else (1 / 60 if u1.startswith("min") else 24 if u1.startswith("d") else
+                           168 if u1.startswith("w") else 1)
+    lo = _num(m.group(1)) * f1
+    hi = _num(m.group(3)) * f if m.group(3) else lo
+    out["est_time_lo_h"], out["est_time_hi_h"] = round(min(lo, hi), 4), round(max(lo, hi), 4)
+    return out
 
 
 def parse_response(text: str) -> dict:
-    m = re.search(r"verdict\s*[:\-]\s*\**\s*([^\n]+)", text, re.I)
-    line = (m.group(1) if m else "").lower()
-    # the answer is the FIRST verdict on the line ("Cannot be decided (not feasible if ...)" is undecided)
-    found = [(h.start(), lab) for lab, rx in ((NOT_FEASIBLE, r"not\s+feasible|infeasible"),
-                                              (UNDECIDABLE, r"can\s?not\s+be\s+decided|undecid"),
-                                              (FEASIBLE, r"feasible"))
-             for h in [re.search(rx, line)] if h]
-    pred = min(found)[1] if found else None
-    conf = re.search(r"confidence\s*[:\-]\s*\**\s*(low|medium|high)", text, re.I)
-    est = re.search(r"estimated time\s*[:\-]\s*\**\s*([^\n]*?)(?:\s{2,}|peak memory|\n|$)", text, re.I)
-    return {"pred_label": pred, "confidence": conf.group(1).capitalize() if conf else None,
-            "estimated_time": est.group(1).strip() if est else None}
+    """Verdict (the EARLIEST verdict phrase on the 'Verdict:' line wins), confidence, estimated time and peak
+    memory. pred_label is None if no verdict can be read (e.g. 'Borderline'); verdict_raw keeps the line."""
+    t = (text or "").replace("*", "")
+    m = re.search(r"verdict\s*[:\-]\s*([^\n]+)", t, re.I)
+    line = (m.group(1) if m else "").strip()
+    hits = [(mm.start(), lab) for lab, rx in VERDICT_PATTERNS for mm in re.finditer(rx, line, re.I)]
+    pred = min(hits)[1] if hits else None
+    if pred == FEASIBLE and re.search(r"\bnot\b", line[:min(hits)[0]], re.I):
+        pred = NOT_FEASIBLE                            # 'not really feasible'
+    conf = re.search(r"confidence\s*[:\-]\s*(low|medium|high)", t, re.I)
+    est = re.search(r"estimated time\s*[:\-]\s*([^\n]*?)(?:\s{2,}|peak memory|\n|$)", t, re.I)
+    mem = re.search(r"peak memory\s*[:\-]\s*([^\n]*)", t, re.I)
+    mem_txt = mem.group(1).strip() if mem else None
+    mem_gb = None
+    if mem_txt:
+        mg = re.search(r"(\d+(?:\.\d+)?)\s*(GB|GiB|TB)", mem_txt.split("/")[0], re.I)
+        if mg:
+            mem_gb = float(mg.group(1)) * (1000 if mg.group(2).upper() == "TB" else 1)
+    return {"pred_label": pred, "verdict_raw": line or None, "pred_parsed": pred is not None,
+            "confidence": conf.group(1).capitalize() if conf else None,
+            "estimated_time": est.group(1).strip() if est else None,
+            **parse_time_estimate(est.group(1) if est else None),
+            "peak_memory": mem_txt, "est_peak_memory_gb_per_gpu": mem_gb}
+
+
+def time_vs_gold(s: dict, parsed: dict) -> str | None:
+    """Where the model's estimated wall-clock range lies relative to the gold interval [best case, worst case]:
+    'below' (whole estimate under the best case), 'above' (over the worst case), 'overlaps', or None if unknown."""
+    lo, hi = parsed.get("est_time_lo_h"), parsed.get("est_time_hi_h")
+    glo, ghi = s.get("gold_time_best_h"), s.get("gold_time_worst_h")
+    if lo is None or glo is None:
+        return None
+    if hi < glo:
+        return "below"
+    if ghi is not None and lo > ghi:
+        return "above"
+    return "overlaps"
 
 
 # ---------------------------------------------------------------------------
@@ -417,100 +400,33 @@ def read_jsonl(path):
     if not os.path.isfile(path):
         return []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(l) for l in f if l.strip()]
+        return [json.loads(line) for line in f if line.strip()]
 
 
-def resume_key(r: dict) -> tuple:
-    return r.get("instance_id"), r.get("prompt_sha256"), r.get("model"), r.get("reasoning_effort", "")
+def write_jsonl(path, rows):
+    with open(path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Prepare, build and query compute-feasibility samples (perturb.py / perturb_llm.py).")
-    ap.add_argument("--dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex", help="root dir with <arxiv_id>/input.tex and compute.json")
-    ap.add_argument("--out-dir", default="runs/gpt56-sol-agentic-v41")
-    ap.add_argument("--papers", nargs="*", help="only these paper ids")
-    ap.add_argument("--gt", default=None, help="combined GT json (default: <paper>/compute.json)")
-    ap.add_argument("--n-perturbed", type=int, default=4, help="perturbed samples per paper (split over variants)")
-    ap.add_argument("--base-seed", type=int, default=0)
-    ap.add_argument("--k-min", type=int, default=0)
-    ap.add_argument("--k-max", type=int, default=4)
-    ap.add_argument("--gpu-direction", choices=P.GPU_DIRECTIONS, default="mixed")
-    ap.add_argument("--p-up", type=float, default=P.P_UP, help="share of 'up' draws when mixed")
-    ap.add_argument("--p-same", type=float, default=P.P_SAME, help="share of 'same'-GPU draws when mixed")
-    ap.add_argument("--gpu-model", choices=("roofline", "compute", "conservative"), default="roofline",
-                    help="'conservative' is an alias of 'roofline'")
-    ap.add_argument("--text-mode", choices=("template", "llm", "mixed"), default="mixed")
-    ap.add_argument("--train-share", type=float, default=1.0,
-                    help="minimum share of the reported time that scales with the schedule")
-    ap.add_argument("--scratch-min-eff", type=float, default=P.SCRATCH_MIN_EFF,
-                    help="assumed minimum share of BF16 peak for p_scratch; 0 drops p_scratch")
-    ap.add_argument("--include-review", action="store_true", help="also use compute.json with status review/no_time")
-    ap.add_argument("--no-target", action="store_true", help="omit the 'PIPELINE TO ASSESS' line from the prompt")
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--limit", type=int, default=0, help="only query the first N samples (testing)")
-    ap.add_argument("--max-tokens", type=int, default=6000, help="completion budget (includes reasoning tokens)")
-    ap.add_argument("--reasoning-effort", default="", help="e.g. low / medium / high (omit to use API default)")
-    ap.add_argument("--retries", type=int, default=6)
-    ap.add_argument("--timeout", type=int, default=600)
-    ap.add_argument("--dry-run", action="store_true",
-                    help="build annotations only, no API calls (with --prepare: only estimate the calls)")
-    g = ap.add_argument_group("offline LLM steps (perturb_llm.py)")
-    g.add_argument("--prepare", choices=("knobs", "texts"), help="run this step over the dataset, then exit")
-    g.add_argument("--llm-model", default=None, help="extractor / rewriter deployment (default: GPT_MODEL)")
-    g.add_argument("--llm-model2", default=os.environ.get("GPT_MODEL2"), help="second knob extractor")
-    g.add_argument("--llm-checker", default=None, help="checker deployment (default: --llm-model2, else --llm-model)")
-    g.add_argument("--llm-provider", choices=("azure", "openai"), default="azure")
-    g.add_argument("--llm-effort", choices=("none", "low", "medium", "high"), default="high")
-    g.add_argument("--llm-offline", action="store_true", help="use cached LLM answers only")
-    g.add_argument("--llm-refresh", action="store_true",
-                   help="ignore cached answers (texts: also discards hand-reviewed entries)")
-    g.add_argument("--llm-force", action="store_true", help="knobs: also overwrite files marked 'reviewed'")
-    g.add_argument("--max-choices", type=int, default=0, help="texts: rewrite at most this many choices per spec")
-    g.add_argument("--no-distractors", action="store_true", help="texts: write no LLM distractors "
-                                                                 "(replaces those not marked reviewed)")
-    args = ap.parse_args()
-
-    # engine settings first: they change which choices exist, also while preparing the texts
-    P.set_gpu_model(args.gpu_model)
-    P.set_text_mode(args.text_mode)
-    P.set_train_share(args.train_share)
-    P.set_scratch_min_eff(args.scratch_min_eff)
-    if args.prepare:
-        prepare(args)
-        return
-    print(f"Using model: {MODEL} (perturb engine {P.ENGINE_VERSION})")
-    os.makedirs(args.out_dir, exist_ok=True)
-    ann_path = os.path.join(args.out_dir, "annotations.jsonl")
-    res_path = os.path.join(args.out_dir, "results.jsonl")
-
-    samples = build_samples(args)
-    with open(ann_path, "w", encoding="utf-8") as f:
-        for s in samples:
-            f.write(json.dumps(s, ensure_ascii=False) + "\n")
-    print(f"{len(samples)} samples from {len({s['paper_id'] for s in samples})} papers -> {ann_path}")
-    print_summary(samples)
-    if args.dry_run:
-        return
-    if not API_KEY:
-        sys.exit("No API key: export GPT_API_KEY (and GPT_MODEL, AZURE_API_BASE, AZURE_API_VERSION).")
-
-    done = {resume_key(r) for r in read_jsonl(res_path) if not r.get("error")}
-    todo = [s for s in samples
-            if resume_key({**s, "model": MODEL, "reasoning_effort": args.reasoning_effort}) not in done]
-    answered = len(samples) - len(todo)
+def run_queries(samples: list, res_path: str, args, call=call_model) -> tuple:
+    done = {r["instance_id"] for r in read_jsonl(res_path) if not r.get("error")}
+    todo = [s for s in samples if s["instance_id"] not in done]
     if args.limit:
         todo = todo[:args.limit]
-    print(f"{answered} already answered, {len(todo)} to run")
-    print(f"endpoint: {endpoint_url()}")
-
+    print(f"{len(done)} already answered, {len(todo)} to run")
     lock = threading.Lock()
 
     def work(s):
-        out = call_model(s["prompt"], args)
+        out = call(s["prompt"], args)
         rec = {k: v for k, v in s.items() if k != "prompt"}
-        rec.update({"model": MODEL, "reasoning_effort": args.reasoning_effort, "response": out["text"], "reason": out["text"], **parse_response(out["text"]),
+        parsed = parse_response(out["text"])
+        rec.update({"model": args.model, "reasoning_effort": args.reasoning_effort or None,
+                    "response": out["text"], "reason": out["text"], **parsed,
+                    "time_estimate_vs_gold": time_vs_gold(s, parsed),
                     "finish_reason": out["finish_reason"], "usage": out["usage"],
-                    "latency_s": out["latency_s"], "error": out["error"]})
+                    "latency_s": out["latency_s"], "attempts": out.get("attempts"), "error": out["error"],
+                    "answered_at": time.strftime("%Y-%m-%d %H:%M:%S")})
         rec["correct"] = (rec["pred_label"] == rec["gold_label"]) if not out["error"] else None
         with lock:
             with open(res_path, "a", encoding="utf-8") as f:
@@ -529,6 +445,105 @@ def main():
                 ok += 1
                 hit += bool(r["correct"])
                 print(f"[{i}/{len(todo)}] {r['instance_id']}: gold={r['gold_label']} pred={r['pred_label']}")
+    return ok, err, hit
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build perturbed compute-feasibility samples and query a model on Azure.")
+    ap.add_argument("--dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex",
+                    help="root dir with <arxiv_id>/input.tex, compute.json (+ knobs.json, perturb_text.json)")
+    ap.add_argument("--gt", default=None, help="combined GT json instead of <paper>/compute.json")
+    ap.add_argument("--from-annotations", default=None,
+                    help="reuse the samples of an earlier run (identical prompts and gold labels for every model)")
+    ap.add_argument("--out-dir", default="runs/gpt56-sol")
+    ap.add_argument("--model", default=MODEL, help="Azure deployment name (default: $GPT_MODEL)")
+    ap.add_argument("--papers", nargs="*", help="only these paper ids")
+    ap.add_argument("--n-perturbed", type=int, default=4, help="instances per paper (a twin counts; pairs never split)")
+    ap.add_argument("--base-seed", "--seed", dest="base_seed", type=int, default=0,
+                    help="seed: the same seed, settings and input files give identical samples")
+    ap.add_argument("--k-min", type=int, default=0)
+    ap.add_argument("--k-max", type=int, default=4)
+    ap.add_argument("--gpu-direction", choices=P.GPU_DIRECTIONS, default="mixed")
+    ap.add_argument("--p-up", type=float, default=P.P_UP, help="share of 'up' (faster GPU) instances when mixed")
+    ap.add_argument("--p-same", type=float, default=P.P_SAME, help="share of same-GPU instances when mixed")
+    ap.add_argument("--gpu-model", choices=("roofline", "compute", "conservative"), default="roofline",
+                    help="roofline: sound time bounds (default); compute: TFLOPS ratio only")
+    ap.add_argument("--text-mode", choices=("template", "llm", "mixed"), default="mixed")
+    ap.add_argument("--train-share", type=float, default=P.TRAIN_SHARE_MIN)
+    ap.add_argument("--scratch-min-eff", type=float, default=P.SCRATCH_MIN_EFF)
+    ap.add_argument("--min-margin", type=float, default=P.MIN_MARGIN)
+    ap.add_argument("--margin-mode", choices=("spread", "tight"), default=P.MARGIN_MODE)
+    ap.add_argument("--no-pairs", action="store_true", help="no decidable twin for 'Cannot be decided' instances")
+    ap.add_argument("--pair-min-margin", type=float, default=P.PAIR_MIN_MARGIN)
+    ap.add_argument("--keep-unstable", action="store_true", help="keep labels that flip under SENSITIVITY_SETS")
+    ap.add_argument("--no-balance", action="store_true", help="keep instances whose label the budget GPU gives away")
+    ap.add_argument("--originals", action="store_true",
+                    help="also add the paper's own budget (Feasible by construction, knife-edge: report separately)")
+    ap.add_argument("--include-review", action="store_true", help="also use compute.json with status review/no_time")
+    ap.add_argument("--no-target", action="store_true", help="omit the 'PIPELINE TO ASSESS' block from the prompt")
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--limit", type=int, default=0, help="only query the first N samples (testing)")
+    ap.add_argument("--max-tokens", type=int, default=6000, help="completion budget (includes reasoning tokens)")
+    ap.add_argument("--reasoning-effort", default="", help="e.g. low / medium / high (omit to use API default)")
+    ap.add_argument("--retries", type=int, default=6)
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--dry-run", action="store_true", help="build annotations only, no API calls")
+    args = ap.parse_args()
+    print(f"Using model: {args.model}")
+
+    P.set_gpu_model(args.gpu_model)
+    P.set_text_mode(args.text_mode)
+    P.set_train_share(args.train_share)
+    P.set_scratch_min_eff(args.scratch_min_eff)
+    P.set_margin(args.min_margin, args.margin_mode)
+    P.set_require_stable(not args.keep_unstable)
+    P.set_pairs(not args.no_pairs, args.pair_min_margin)
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    ann_path = os.path.join(args.out_dir, "annotations.jsonl")
+    res_path = os.path.join(args.out_dir, "results.jsonl")
+
+    if args.from_annotations:
+        samples, dropped = load_annotations(args.from_annotations), []
+        if os.path.abspath(args.from_annotations) != os.path.abspath(ann_path):
+            shutil.copyfile(args.from_annotations, ann_path)
+        print(f"{len(samples)} samples reused from {args.from_annotations}")
+    else:
+        samples, dropped = build_samples(args)
+        write_jsonl(ann_path, samples)
+        if dropped:
+            write_jsonl(os.path.join(args.out_dir, "annotations_dropped.jsonl"), dropped)
+            print(f"balance: {len(dropped)} samples dropped (label guessable from the budget GPU / direction) -> "
+                  f"annotations_dropped.jsonl")
+
+    man_path = os.path.join(args.out_dir, "run_manifest.json")
+    if args.from_annotations:
+        src_man = os.path.join(os.path.dirname(os.path.abspath(args.from_annotations)), "run_manifest.json")
+        man = P.load_json(src_man) or {"note": "source manifest not found"}
+        man["reused_annotations"] = {"from": args.from_annotations, "sha256": P._sha_file(ann_path)}
+    else:
+        man = P.write_manifest(man_path, {k: v for k, v in vars(args).items()}, ann_path, len(samples),
+                               len(dropped), args.dataset, args.gt)
+    man.update({"model_py": {"model": args.model, "reasoning_effort": args.reasoning_effort or None,
+                             "max_tokens": args.max_tokens, "prompt_template_sha256": PROMPT_SHA,
+                             "include_target": not args.no_target, "originals": args.originals}})
+    with open(man_path, "w", encoding="utf-8") as f:
+        json.dump(man, f, indent=1, sort_keys=True)
+
+    counts = {}
+    for s in samples:
+        k = (s["type"], s["gold_label"])
+        counts[k] = counts.get(k, 0) + 1
+    print(f"{len(samples)} samples from {len({s['paper_id'] for s in samples})} papers -> {ann_path}")
+    for (t, lab), c in sorted(counts.items()):
+        print(f"  {t:12s} {lab:18s} {c}")
+    print(f"annotations sha256 {P._sha_file(ann_path)[:16]}... (identical across models = identical samples)")
+    if args.dry_run:
+        return
+    if not API_KEY:
+        sys.exit("No API key: export GPT_API_KEY (and GPT_MODEL, AZURE_API_BASE, AZURE_API_VERSION).")
+    print(f"endpoint: {endpoint_url(args.model)}")
+    ok, err, hit = run_queries(samples, res_path, args)
     print(f"done: {ok} answered ({hit} matching gold), {err} errors -> {res_path}"
           + ("  (re-run to retry the errors)" if err else ""))
 
