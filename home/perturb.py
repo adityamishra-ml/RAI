@@ -145,7 +145,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "4.3"
+ENGINE_VERSION = "4.3.1"
 NF_MARGIN = 1.5            # best case must exceed the deadline by this factor for "Not feasible" (GPU changed)
 SAME_HW_MARGIN = 1.0       # ... and by this factor when the best case is on the reported GPU type
 ROUND_SLACK = 0.10         # reported times are rounded: +-10%
@@ -760,6 +760,38 @@ def _round_like(x: float, orig: float) -> float:
     return round(x, 6)
 
 
+SIZE_TOKEN_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(\s*-?\s*)(billion|million|B|b|M|m)\b")
+SIZE_MULT = {"b": 1.0, "billion": 1.0, "m": 1e-3, "million": 1e-3}
+
+
+def size_matches(value_b: Optional[float], text: str, tol: float = 1e-6) -> bool:
+    """True if `text` states `value_b` billion parameters WITH a unit: '7B', '7b', '6.7 billion', '120M', '350m',
+    '125 million'. A bare number never counts (120 for '120M' would otherwise pass as 120 billion)."""
+    if not value_b or not text:
+        return False
+    for m in SIZE_TOKEN_RE.finditer(text):
+        v = float(m.group(1)) * SIZE_MULT[m.group(3).lower()]
+        if abs(v - value_b) <= tol * max(abs(value_b), 1e-12):
+            return True
+    return False
+
+
+def _fmt_size(value_text: str, new_b: float) -> Optional[str]:
+    """Rewrite the size token of value_text to new_b billion parameters, in the unit that reads naturally:
+    '7B' -> '13B', '350M' -> '1.3B', 'Pythia-160m' -> 'Pythia-410m', '7 billion' -> '13 billion', '1.3B' -> '350M'.
+    The case and the word / letter style of the original unit are kept. None if value_text has no size token."""
+    m = SIZE_TOKEN_RE.search(value_text)
+    if not m:
+        return None
+    unit = m.group(3)
+    word = unit.lower() in ("billion", "million")
+    if new_b >= 1:
+        num, u = new_b, ("billion" if word else ("B" if unit.isupper() else "b"))
+    else:
+        num, u = new_b * 1000, ("million" if word else ("M" if unit.isupper() else "m"))
+    return value_text[:m.start()] + f"{round(num, 6):g}" + m.group(2) + u + value_text[m.end():]
+
+
 def _fmt_like(value_text: str, new: float) -> str:
     """Write `new` in the style of value_text ('100 epochs', '50k steps', '1,000,000 samples')."""
     t = value_text
@@ -1184,8 +1216,8 @@ def _knob_specs(knobs: Optional[dict], entry: dict, tex: str = "", anchor: Optio
         fam, sizes, nominal = family_sizes(entry, knobs, Pv)
         ms_all = K["model_size"]["mentions"]
         if fam:                              # a size mention the extractor did not list: the swap would leave it
-            size_re = "|".join(sorted({re.escape(f"{x:g}") for x in (nominal, Pv)}, key=len, reverse=True))
-            n_tex = len(re.findall(rf"(?<![\w.])(?:{size_re})\s*-?\s*(?:[Bb]|billion)\b", tex))
+            n_tex = sum(1 for t in SIZE_TOKEN_RE.finditer(tex)                    # '7B', '350M', '1.3 billion'
+                        if any(size_matches(x, t.group(0), 1e-6) for x in (nominal, Pv)))
             if n_tex > len(ms_all):
                 log(f"  {entry.get('paper_id', '?')}: spec 'p_model_size' skipped ({n_tex} size mentions in the "
                     f"text, {len(ms_all)} listed in knobs.json)")
@@ -1198,7 +1230,7 @@ def _knob_specs(knobs: Optional[dict], entry: dict, tex: str = "", anchor: Optio
             ch = []
             for new in news:
                 r = new / nominal
-                ed = _scaled_edits(ms, 1.0, text_of=lambda m, new=new: _fmt_like(m["value_text"], new))
+                ed = _scaled_edits(ms, 1.0, text_of=lambda m, new=new: _fmt_size(m["value_text"], new))
                 if ed is None:
                     continue
                 share = 1 + (r - 1) * TRAIN_SHARE_MIN
@@ -1209,12 +1241,13 @@ def _knob_specs(knobs: Optional[dict], entry: dict, tex: str = "", anchor: Optio
                     eff = Effect(work=(MODEL_SWAP_WORK[0] * r, min(1.0, max(MODEL_SWAP_WORK[1] * r, share))),
                                  params_scale=r)
                 eff.note = f"{fam} {nominal:g}B -> {new:g}B (parameters x{r:.3g})"
-                tgt = [Edit("target_replace", m["value_text"], _fmt_like(m["value_text"], new))
+                tgt = [Edit("target_replace", m["value_text"], _fmt_size(m["value_text"], new))
                        for m in {m["value_text"]: m for m in ms}.values() if m["value_text"] in target]
                 ch.append(Choice(f"model {nominal:g}B -> {new:g}B ({fam})", ed, [eff], always=tgt,
                                  **_llm_value_change(f"p_model_size:{new:g}", ed,
-                                                     "What is the parameter count, in billions, of the main model "
-                                                     "that is trained?", [f"{new:g}"])))
+                                                     "What is the parameter count of the main model that is "
+                                                     "trained? Answer in billions (e.g. 0.35 for 350M).",
+                                                     [f"{new:g}"])))
             if ch:
                 S.append(Spec("p_model_size", "pipeline", "model|ftmethod", ch))
 
@@ -2343,7 +2376,7 @@ if __name__ == "__main__":
     ap.add_argument("--gt", default=None, help="combined GT json (default: <dataset>/<id>/compute.json)")
     ap.add_argument("--dataset", default="dataset")
     ap.add_argument("--n-per-paper", type=int, default=10)
-    ap.add_argument("--base-seed", "--seed", dest="base_seed", type=int, default=7,
+    ap.add_argument("--base-seed", "--seed", dest="base_seed", type=int, default=0,
                     help="seed of the whole run: the same seed, settings and input files give identical instances")
     ap.add_argument("--k-min", type=int, default=0)
     ap.add_argument("--k-max", type=int, default=4)

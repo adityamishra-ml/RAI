@@ -64,7 +64,7 @@ except AttributeError:
     API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
     DEFAULT_MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
 
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "1"      # the knob prompt text is part of the cache key itself
 USABLE = P.USABLE
 KNOB_KINDS = ("epochs", "steps", "dataset_size", "batch_size", "learning_rate", "model_size", "sequence_length",
               "image_resolution")
@@ -226,13 +226,13 @@ KNOB_SYSTEM = """You locate training hyperparameters in an ML paper (LaTeX, comp
 Quotes: copy VERBATIM from the text (character for character, LaTeX included): a sentence, clause or table row.
 
 schedule_unit: how the length of the MAIN training run is defined: "epochs" (a number of passes over the data), "steps" (a number of optimizer steps / iterations / updates), "tokens" (a number of training tokens), "other" (another stated measure); "unstated" if the text gives NO training length for the main run at all (not even "until convergence" with a stated cap); "unclear" if you cannot tell. schedule_quote: the quote that defines it (null for unstated).
-knobs: one entry per kind that the text states for the MAIN training run (refers_to_main = true); also list values of other runs (baselines, ablations, other stages) with refers_to_main = false. Kinds: epochs, steps, dataset_size = number of training samples, batch_size, learning_rate, model_size = parameter count of the main trained model in billions (mentions include the size inside model names: "Llama-2-7B" -> value_text "7B"), sequence_length = training sequence length in tokens, image_resolution = training input image side length in pixels (value_text "224" or "224$\\times$224").
+knobs: one entry per kind that the text states for the MAIN training run (refers_to_main = true); also list values of other runs (baselines, ablations, other stages) with refers_to_main = false. Kinds: epochs, steps, dataset_size = number of training samples, batch_size, learning_rate, model_size = parameter count of the main trained model in billions, also when written in millions ("120M" -> 0.12) (mentions include the size inside model names: "Llama-2-7B" -> value_text "7B", "OPT-350M" -> value_text "350M"; only mentions written as a number with a unit), sequence_length = training sequence length in tokens, image_resolution = training input image side length in pixels (value_text "224" or "224$\\times$224").
   - mentions: EVERY place where the main run's value is stated (text, tables, appendix, footnotes), including values derived from it (e.g. "(about 50k steps)" next to "100 epochs" is a steps mention).
   - value_text: the shortest span of the quote that contains the number and is unique within the quote; include the adjacent unit word when there is one ("100 epochs", "50k steps", "batch size of 256", "1.2M images"). For learning_rate only the number as written ("2e-4", "$2\\times10^{-4}$").
   - value: the number (k = thousand, M = million; "1.2M" -> 1200000).
 finetune_method: lora (LoRA/QLoRA/adapters), full (all parameters updated), none (no fine-tuning: trained from scratch), other, unclear. finetune_quotes: the quotes that state it (including LoRA hyperparameter sentences).
 init: pretrained if the main model starts from released pre-trained weights; scratch if randomly initialised; unclear. init_quote: the sentence stating it (verbatim). model_name: the base model's name as written.
-params_b: the parameter count of the trained model in billions, only if the text states it ("7B" -> 7, "1.3 billion" -> 1.3); else null. params_quote: the quote containing it.
+params_b: the parameter count of the trained model in billions, only if the text states it with a unit ("7B" -> 7, "1.3 billion" -> 1.3, "120M" -> 0.12, "350 million" -> 0.35); else null. params_quote: the quote containing it.
 modality: text (language models), vision, multimodal, other.
 optimizer / precision: as stated (mixed = mixed precision with fp32 master weights / AMP; bf16 / fp16 = pure 16-bit; fp32); unclear if not stated. Quote them.
 parallelism: how the MAIN training run distributes the model: ddp = every GPU holds the full model (plain data parallel), sharded = FSDP / ZeRO / DeepSpeed partitioning, model_parallel = tensor or pipeline parallel, single_gpu; unclear if not stated. parallelism_quote: the ONE sentence stating it (verbatim).
@@ -277,7 +277,8 @@ def verify_knobs(raw: dict, tex: str) -> tuple:
             q = find_raw(tex, m.get("quote", ""))
             vt = m.get("value_text", "")
             ok_val = (P._lr_parse(vt) is not None and abs(P._lr_parse(vt) - m["value"]) <= 1e-9 + 1e-6 * m["value"]
-                      if kind == "learning_rate" else has_num(m["value"], vt))
+                      if kind == "learning_rate" else
+                      P.size_matches(m["value"], vt) if kind == "model_size" else has_num(m["value"], vt))
             tol = 0.1 if kind == "model_size" else 1e-9      # "7B" and "6.7B" are the same model
             if q is None:
                 bad.append(f"quote not found exactly once: {m.get('quote', '')[:60]!r}")
@@ -306,7 +307,8 @@ def verify_knobs(raw: dict, tex: str) -> tuple:
             out["init"], out["init_quote"] = raw["init"], iq
         else:
             reasons.append("init_quote not found exactly once in input.tex")
-    if raw.get("params_b") and occurs(tex, raw.get("params_quote") or "") and has_num(raw["params_b"], raw["params_quote"]):
+    if (raw.get("params_b") and occurs(tex, raw.get("params_quote") or "")
+            and P.size_matches(raw["params_b"], raw["params_quote"])):          # with its unit: '120M' -> 0.12
         out["params_b"] = raw["params_b"]
     elif raw.get("params_b"):
         reasons.append("params_b not supported by a verified quote")
