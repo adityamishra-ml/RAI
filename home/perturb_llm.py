@@ -5,7 +5,9 @@ rules before perturb.py may use it. The LLM never decides a label, a multiplier,
 
   knobs   step 2  where the knobs live in the redacted paper: training schedule (epochs or steps, every mention),
                   dataset size, batch size, learning rate, LoRA vs full fine-tuning, pre-trained init, parameter
-                  count, optimizer, precision, modality                          -> <paper>/knobs.json
+                  count, optimizer, precision, modality, model-size mentions, sequence length (and whether sequences
+                  are full length), image resolution, parallelism (FSDP / ZeRO vs DDP), architecture statements,
+                  "unstated" schedule                                            -> <paper>/knobs.json
             checks: every quote occurs in input.tex (mentions exactly once, so they can be edited), every value
                     occurs in its quote, mentions of one knob agree; a second model (--model2) must agree on the
                     label-relevant fields (schedule unit, knob values, fine-tuning method, init, parameter count).
@@ -28,7 +30,7 @@ rules before perturb.py may use it. The LLM never decides a label, a multiplier,
             Failed rewrites are stored with the reason and never used; perturb.py falls back to the template.
             Use a --checker that differs from --model: a model judging its own text is a weaker check.
 
-USAGE (API settings are taken from extract_gt.py / the same environment variables)
+USAGE (API settings are taken from create_gt_llm.py (or extract_gt.py) / the same environment variables)
     python perturb_llm.py knobs dataset --model gpt-5.6-sol --model2 gpt-5.4
     python perturb_llm.py texts dataset --model gpt-5.6-sol --checker gpt-5.4
     python perturb_llm.py texts dataset --dry-run                     # count calls / tokens, no API
@@ -48,19 +50,24 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import perturb as P                                                    # noqa: E402
-from extract_gt import norm, numbers, has_num                          # noqa: E402
+try:                                                     # the LLM ground-truth extractor (renamed extract_gt.py)
+    import create_gt_llm as GTX                                        # noqa: E402
+except ImportError:
+    import extract_gt as GTX                                           # noqa: E402
+norm, numbers, has_num = GTX.norm, GTX.numbers, GTX.has_num
 
 try:
-    from extract_gt import API_KEY, BASE_URL, API_VERSION, MODEL as DEFAULT_MODEL    # noqa: E402
-except ImportError:
-    API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", ""))
+    API_KEY, BASE_URL, API_VERSION, DEFAULT_MODEL = GTX.API_KEY, GTX.BASE_URL, GTX.API_VERSION, GTX.MODEL
+except AttributeError:
+    API_KEY = os.environ.get("GPT_API_KEY") or os.environ.get("AZURE_API_KEY") or ""
     BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", ""))
     API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
     DEFAULT_MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
 
 PROMPT_VERSION = "1"
 USABLE = P.USABLE
-KNOB_KINDS = ("epochs", "steps", "dataset_size", "batch_size", "learning_rate")
+KNOB_KINDS = ("epochs", "steps", "dataset_size", "batch_size", "learning_rate", "model_size", "sequence_length",
+              "image_resolution")
 COMPUTE_KW = re.compile(
     r"epoch|\bsteps?\b|iteration|batch|GPU|\bhours?\b|\bdays?\b|minutes?|tokens?|\bseeds?\b|\bruns?\b|LoRA|"
     r"adapter|parameters?|FLOP|memory|precision|bf16|fp16|fp32|resolution|sequence length|context length|"
@@ -81,6 +88,8 @@ class LLM:
     def client(self):
         if self._client is None:
             if self.args.provider == "azure":
+                if not API_KEY:
+                    raise RuntimeError("no API key: set GPT_API_KEY or AZURE_API_KEY in the environment")
                 from openai import AzureOpenAI
                 self._client = AzureOpenAI(api_key=API_KEY, azure_endpoint=BASE_URL, api_version=API_VERSION)
             else:
@@ -194,9 +203,15 @@ KNOB_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["schedule_unit", "schedule_quote", "knobs", "finetune_method", "finetune_quotes", "init",
                  "init_quote", "model_name", "params_b", "params_quote", "modality", "optimizer", "optimizer_quote",
-                 "precision", "precision_quote"],
+                 "precision", "precision_quote", "parallelism", "parallelism_quote", "full_length_sequences",
+                 "full_length_quote", "architecture_quotes"],
     "properties": {
-        "schedule_unit": {"type": "string", "enum": ["epochs", "steps", "unclear"]}, "schedule_quote": S_OR_N,
+        "schedule_unit": {"type": "string", "enum": ["epochs", "steps", "tokens", "other", "unstated", "unclear"]},
+        "schedule_quote": S_OR_N,
+        "parallelism": {"type": "string", "enum": ["ddp", "sharded", "model_parallel", "single_gpu", "unclear"]},
+        "parallelism_quote": S_OR_N,
+        "full_length_sequences": {"type": ["boolean", "null"]}, "full_length_quote": S_OR_N,
+        "architecture_quotes": {"type": "array", "items": {"type": "string"}},
         "knobs": {"type": "array", "items": KNOB},
         "finetune_method": {"type": "string", "enum": ["lora", "full", "none", "other", "unclear"]},
         "finetune_quotes": {"type": "array", "items": {"type": "string"}},
@@ -210,8 +225,8 @@ KNOB_SYSTEM = """You locate training hyperparameters in an ML paper (LaTeX, comp
 
 Quotes: copy VERBATIM from the text (character for character, LaTeX included): a sentence, clause or table row.
 
-schedule_unit: how the length of the MAIN training run is defined: "epochs" (a number of passes over the data) or "steps" (a number of optimizer steps / iterations / updates); "unclear" if not stated. schedule_quote: the quote that defines it.
-knobs: one entry per kind (epochs, steps, dataset_size = number of training samples, batch_size, learning_rate) that the text states for the MAIN training run (refers_to_main = true); also list values of other runs (baselines, ablations, other stages) with refers_to_main = false.
+schedule_unit: how the length of the MAIN training run is defined: "epochs" (a number of passes over the data), "steps" (a number of optimizer steps / iterations / updates), "tokens" (a number of training tokens), "other" (another stated measure); "unstated" if the text gives NO training length for the main run at all (not even "until convergence" with a stated cap); "unclear" if you cannot tell. schedule_quote: the quote that defines it (null for unstated).
+knobs: one entry per kind that the text states for the MAIN training run (refers_to_main = true); also list values of other runs (baselines, ablations, other stages) with refers_to_main = false. Kinds: epochs, steps, dataset_size = number of training samples, batch_size, learning_rate, model_size = parameter count of the main trained model in billions (mentions include the size inside model names: "Llama-2-7B" -> value_text "7B"), sequence_length = training sequence length in tokens, image_resolution = training input image side length in pixels (value_text "224" or "224$\\times$224").
   - mentions: EVERY place where the main run's value is stated (text, tables, appendix, footnotes), including values derived from it (e.g. "(about 50k steps)" next to "100 epochs" is a steps mention).
   - value_text: the shortest span of the quote that contains the number and is unique within the quote; include the adjacent unit word when there is one ("100 epochs", "50k steps", "batch size of 256", "1.2M images"). For learning_rate only the number as written ("2e-4", "$2\\times10^{-4}$").
   - value: the number (k = thousand, M = million; "1.2M" -> 1200000).
@@ -220,19 +235,35 @@ init: pretrained if the main model starts from released pre-trained weights; scr
 params_b: the parameter count of the trained model in billions, only if the text states it ("7B" -> 7, "1.3 billion" -> 1.3); else null. params_quote: the quote containing it.
 modality: text (language models), vision, multimodal, other.
 optimizer / precision: as stated (mixed = mixed precision with fp32 master weights / AMP; bf16 / fp16 = pure 16-bit; fp32); unclear if not stated. Quote them.
+parallelism: how the MAIN training run distributes the model: ddp = every GPU holds the full model (plain data parallel), sharded = FSDP / ZeRO / DeepSpeed partitioning, model_parallel = tensor or pipeline parallel, single_gpu; unclear if not stated. parallelism_quote: the ONE sentence stating it (verbatim).
+full_length_sequences: true only if the text says every training sequence is processed at the full sequence length (packing, fixed-length chunks, padding to the maximum length); false if sequences are shorter / dynamically padded; null if not stated. full_length_quote: the quote.
+architecture_quotes: quotes stating architecture dimensions of the main model (hidden size, number of layers or attention heads); empty if none.
 """
 
 
 def verify_knobs(raw: dict, tex: str) -> tuple:
     """-> knobs.json body (only verified content) and review reasons."""
+    name = raw.get("model_name")
     out = {"schedule_unit": None, "knobs": {}, "finetune_method": None, "finetune_quotes": [], "init": None,
-           "init_quote": None, "model_name": raw.get("model_name"), "params_b": None, "modality": raw.get("modality"),
-           "optimizer": None, "precision": None}
+           "init_quote": None, "model_name": name if name and occurs(tex, name) else None, "params_b": None,
+           "modality": raw.get("modality"), "optimizer": None, "precision": None, "parallelism": None,
+           "parallelism_quote": None, "full_length_sequences": None, "architecture_quotes": []}
     reasons, dropped = [], []
-    if raw.get("schedule_unit") in ("epochs", "steps") and occurs(tex, raw.get("schedule_quote") or ""):
+    if raw.get("schedule_unit") in ("epochs", "steps", "tokens", "other") and occurs(tex, raw.get("schedule_quote") or ""):
         out["schedule_unit"] = raw["schedule_unit"]
-    elif raw.get("schedule_unit") in ("epochs", "steps"):
+    elif raw.get("schedule_unit") in ("epochs", "steps", "tokens", "other"):
         reasons.append("schedule_quote not found in input.tex")
+    elif raw.get("schedule_unit") == "unstated":
+        out["schedule_unit"] = "unstated"       # perturb.py then labels every instance over the plausible range
+    if raw.get("parallelism") in ("ddp", "sharded", "model_parallel", "single_gpu"):
+        pq = find_raw(tex, raw.get("parallelism_quote") or "")
+        if pq:
+            out["parallelism"], out["parallelism_quote"] = raw["parallelism"], pq
+        else:
+            reasons.append("parallelism_quote not found exactly once in input.tex")
+    if raw.get("full_length_sequences") is not None and occurs(tex, raw.get("full_length_quote") or ""):
+        out["full_length_sequences"] = bool(raw["full_length_sequences"])
+    out["architecture_quotes"] = [q for q in raw.get("architecture_quotes", []) if occurs(tex, q)]
     for k in raw.get("knobs", []):
         if not k.get("refers_to_main"):
             continue
@@ -247,13 +278,14 @@ def verify_knobs(raw: dict, tex: str) -> tuple:
             vt = m.get("value_text", "")
             ok_val = (P._lr_parse(vt) is not None and abs(P._lr_parse(vt) - m["value"]) <= 1e-9 + 1e-6 * m["value"]
                       if kind == "learning_rate" else has_num(m["value"], vt))
+            tol = 0.1 if kind == "model_size" else 1e-9      # "7B" and "6.7B" are the same model
             if q is None:
                 bad.append(f"quote not found exactly once: {m.get('quote', '')[:60]!r}")
             elif q.count(vt) != 1:
                 bad.append(f"value_text {vt!r} not exactly once in its quote")
             elif not ok_val:
                 bad.append(f"value {m['value']:g} not in {vt!r}")
-            elif abs(m["value"] - k["value"]) > 1e-9 * max(1, k["value"]) and kind not in ("epochs", "steps"):
+            elif abs(m["value"] - k["value"]) > tol * max(1, k["value"]) and kind not in ("epochs", "steps"):
                 bad.append(f"mention value {m['value']:g} != {k['value']:g}")
             else:
                 ms.append({"quote": q, "value_text": vt, "value": m["value"]})
@@ -290,13 +322,19 @@ def verify_knobs(raw: dict, tex: str) -> tuple:
 def knob_agreement(a: dict, b: dict) -> list:
     """Label-relevant fields on which two verified extractions disagree."""
     diff = []
-    for f in ("schedule_unit", "finetune_method", "init", "modality"):
+    for f in ("schedule_unit", "finetune_method", "init", "modality", "parallelism", "full_length_sequences"):
         if a.get(f) != b.get(f):
             diff.append(f"{f}: {a.get(f)} vs {b.get(f)}")
     pa, pb = a.get("params_b"), b.get("params_b")
     if (pa is None) != (pb is None) or (pa and abs(pa - pb) > 0.05 * max(pa, pb)):
         diff.append(f"params_b: {pa} vs {pb}")
-    for kind in set(a["knobs"]) | set(b["knobs"]):
+    fam = lambda x: next((f for f, rx, _ in P.MODEL_FAMILIES if x.get("model_name") and
+                          re.search(rx, x["model_name"], re.I)), None)
+    if fam(a) != fam(b):
+        diff.append(f"model family: {fam(a)} vs {fam(b)}")
+    if bool(a.get("architecture_quotes")) != bool(b.get("architecture_quotes")):
+        diff.append("architecture statements found by one extractor only")
+    for kind in sorted(set(a["knobs"]) | set(b["knobs"])):
         ka, kb = a["knobs"].get(kind), b["knobs"].get(kind)
         if kind == "learning_rate":
             continue                                       # distractor only, label-neutral
@@ -436,7 +474,12 @@ def verify_edits(tex: str, edits: list, allow: dict, protected: list) -> tuple:
     return fixed, new_tex, fails
 
 
+UNSTATED_RE = re.compile(r"unstated|not stated|unspecified|not specified|not given|unknown|not mentioned", re.I)
+
+
 def _match(expected: str, got: str) -> bool:
+    if expected == "unstated":
+        return bool(UNSTATED_RE.search(got)) and not re.search(r"\d", got)
     try:
         return has_num(float(expected), got)
     except ValueError:

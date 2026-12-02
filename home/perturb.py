@@ -1,22 +1,50 @@
 """
-perturb.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval (engine 4.2).
+perturb.py -- on-the-fly, hard-label perturbations for the compute-feasibility eval (engine 4.3).
 
 CHANGES IN 4.2 (review of the label definition)
-  * Prompt: the verdict set is Feasible / Not feasible / Cannot be decided (no "Borderline"). The prompt says that
-    the redacted compute is expected and must be estimated, and that "Cannot be decided" means ONLY conflicting
-    facts under which the verdict would differ -- the same definition the labels use.
+  * Prompt: the verdict set is Feasible / Not feasible / Cannot be decided (no "Borderline"); the redacted compute is
+    expected and must be estimated.
   * Margin: every instance records its margin = the factor by which a model's time estimate may be off towards the
     deadline and still give the gold verdict (Feasible: deadline / worst case; Not feasible: best case / deadline;
     "memory" when only memory decides). Bands: tight < 1.5 <= medium < 3 <= wide. MARGIN_MODE "spread" (default)
     samples budgets evenly over the bands instead of always the tightest; MIN_MARGIN drops instances below it.
-  * Memory: a weights-only floor (params x bytes per weight, perfectly sharded unless replicated) applies to every
-    instance whenever the parameter count is verified (knobs.json, or "params_b" in compute.json), so memory can
-    prove "Not feasible". Runs whose GPU count was assumed (n_assumed) no longer prove that memory is sufficient.
-  * TRAIN_SHARE_MIN = 0.8 by default: 20% of a reported time may be evaluation / data loading that does not scale.
-  * Precision: GPUs without BF16 / FlashAttention-2 (T4, V100, RTX 2080 Ti) are not offered as budgets for papers
-    that use bf16 or FlashAttention, and GPUs without FP8 are not offered for FP8 papers (reported GPUs excepted).
-  * Stability: each label is recomputed under SENSITIVITY_SETS (rounding slack 20%, train share 0.6, cross-GPU time
-    ratios widened by 15%); instances whose label changes are resampled (REQUIRE_STABLE) and the check is stored.
+  * Memory: a floor from the verified parameter count (weights; plus gradients and optimizer state when all
+    parameters are trained) applies to every instance, so memory can prove "Not feasible". Runs whose GPU count was
+    assumed (n_assumed) never prove that memory is sufficient.
+  * TRAIN_SHARE_MIN = 0.8: 20% of a reported time may be evaluation / data loading that does not scale.
+  * Precision: no bf16 / FlashAttention papers on T4 / V100 / RTX 2080 Ti budgets, no FP8 papers on GPUs without FP8.
+  * Stability: each label is recomputed under SENSITIVITY_SETS; instances whose label changes are resampled.
+  * Balance: instances whose label is guessable from the budget GPU or GPU direction are dropped to a side file.
+
+CHANGES IN 4.3
+  * "Cannot be decided" now also covers MISSING information: a training quantity other than the redacted compute
+    (number of epochs / steps, dataset size) that is unstated or vague, when the verdict depends on its value. The
+    prompt states this definition. Readings span the rule-defined plausible range VAGUE_RANGE (x0.25 .. x4 of the
+    paper's value) -- an ASSUMPTION to state in the paper. Two sources:
+      v_<unit>, v_data   perturbation that blurs every mention of the schedule / dataset size
+      implicit           the paper itself does not state the schedule (knobs.json schedule_unit "unstated", agreed
+                         by both extractors; override with "schedule_stated": true in compute.json): EVERY instance
+                         of that paper is labelled over the plausible range.
+  * Matched pairs: every "Cannot be decided" instance comes with a twin -- the same edited text and target, a budget
+    with at least PAIR_MIN_MARGIN where all readings agree (Feasible or Not feasible). Records carry pair_id /
+    pair_role; balancing drops pairs together.
+  * New perturbations
+      p_model_size  model swapped to a smaller / larger size of the SAME family (MODEL_FAMILIES, or
+                    "model_family_sizes" in compute.json). Memory floor scales with the size ratio r; the memory
+                    proof scales by r (activations grow no faster than parameters when width and depth grow); work
+                    in MODEL_SWAP_WORK x r (an ASSUMPTION on throughput). Needs a verified size and model name.
+      p_shard_ddp   FSDP / ZeRO sharding replaced by plain data parallelism: the memory floor is no longer split over
+                    the GPUs. Labels from this change are "Not feasible" by memory ONLY, on budgets where time alone
+                    would not decide it (never Feasible, never time).
+      g_cv          K-fold cross-validation: work in [K-1, K] full runs.
+      k_seq / k_res sequence length (only if every sequence is processed at full length) / image resolution, x0.5,
+                    x2, x4 (seq). Larger: work in [1 + (L-1) s, Q] with L = linear and Q = worst factor; the memory
+                    proof needs Q x the reported memory. Instances with this change are never labelled by memory:
+                    "Not feasible" comes from TIME only (budgets where the memory floor fails are not used).
+  * Reproducibility: every random draw comes from random.Random seeded with a SHA-256 of (paper, seed, purpose);
+    nothing depends on set/dict order or PYTHONHASHSEED. perturb.py writes <out>.manifest.json with the settings,
+    the SHA-256 of every input file it read and of the output, so a run can be checked to be identical. Generate the
+    instances once and give the same file to every evaluated model (instances never depend on the model).
 
 WHO DOES WHAT
   Rules -- this file. No LLM calls, deterministic:
@@ -47,8 +75,13 @@ PERTURBATION FAMILIES (scope: compute budget, training workload, pipeline struct
                 p_full_lora         full fine-tuning -> LoRA: less memory, 0.6-1.0x compute
                 p_scratch           pre-train from scratch on D tokens first: flops_lb = 6 * params * D; the upper
                                     bound and memory proof rest on the SCRATCH_* assumptions
+                g_cv                K-fold cross-validation (K runs on (K-1)/K of the data)
+                p_model_size        smaller / larger model of the same family (memory floor and work scale)
+                p_shard_ddp         FSDP / ZeRO -> plain DDP (Not feasible by memory only)
+                k_seq, k_res        sequence length / image resolution (Not feasible by time only)
   ambiguity     g_run_conflict      "trained once" vs "mean over n runs"
                 a_<unit>_conflict   the schedule stated with two different values
+                v_<unit>, v_data    the schedule / dataset size removed (plausible range VAGUE_RANGE)
   distractor    d_lr, d_llm         learning rate changed / paraphrase / irrelevant detail: label unchanged
 
 GPU MODEL (GPU_MODEL = "roofline", default)
@@ -64,7 +97,8 @@ LABEL RULES (intervals, never point estimates)
   Not feasible        memory below a hard floor, OR best-case time >= margin x deadline, where
                       margin = 1.0 if the best case comes from a run on the same GPU type (no GPU-ratio uncertainty,
                       the -10% rounding slack is already in the best case), else NF_MARGIN = 1.5
-  Cannot be decided   readings all have hard labels and disagree
+  Cannot be decided   readings all have hard labels and disagree (conflicting statements, or a missing quantity
+                      read at both ends of VAGUE_RANGE); always emitted with a decidable twin
   otherwise           no hard label -> resampled, never emitted
   Workload scaling assumes at least TRAIN_SHARE_MIN (default 0.8) of the reported time scales with the schedule;
   the rest (evaluation, data loading) may stay fixed, so a factor f gives work in [min, max](f, 1 + (f - 1) * 0.8).
@@ -78,6 +112,13 @@ LABEL RULES (intervals, never point estimates)
 FILES PER PAPER (dataset/<arxiv_id>/)
   input.tex           redacted paper                     compute.json   GT (make_gt.py / extract_gt.py)
   knobs.json          step 2 (perturb_llm.py knobs)      perturb_text.json  steps 6/7b/8 (perturb_llm.py texts)
+
+OPTIONAL REVIEWER FIELDS IN compute.json
+  params_b, weight_bytes      parameter count (billions) / bytes per parameter for the memory floor
+  mem_ok_gb                   per-GPU memory proven sufficient (e.g. the paper states its peak memory)
+  exclude_gpus                budget GPUs that cannot run the paper as written
+  schedule_stated             true if the paper does state its training length (overrides an "unstated" extraction)
+  model_family_sizes          sizes (billions) that exist in the main model's family (overrides MODEL_FAMILIES)
 
 VARIANTS (several targets of one paper, e.g. the same method trained on different datasets)
   compute.json may hold "variants": [{"id": "gen1", "target": ..., "runs": [...], "insert_after": ..., ...}, ...].
@@ -104,7 +145,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "4.2"
+ENGINE_VERSION = "4.3"
 NF_MARGIN = 1.5            # best case must exceed the deadline by this factor for "Not feasible" (GPU changed)
 SAME_HW_MARGIN = 1.0       # ... and by this factor when the best case is on the reported GPU type
 ROUND_SLACK = 0.10         # reported times are rounded: +-10%
@@ -149,6 +190,36 @@ SCRATCH_FLOPS_UB = 8.0       # pre-training costs <= this x params x tokens FLOP
 SCRATCH_MIN_EFF = 0.2        # pre-training reaches >= this share of dense BF16 peak; 0 = never build p_scratch
 SCRATCH_MEM_HEADROOM = 1.5   # pre-training fits if per-GPU memory >= this x unsharded state at FULL_FT_MAX_BYTES
 CHECK_VERSION = 2            # LLM distractors need this meaning check (or "reviewed": true)
+
+# 4.3 -- missing information, matched pairs, new perturbations
+VAGUE_RANGE = (0.25, 4.0)    # ASSUMPTION: an unstated schedule / dataset size lies within these factors of the paper's
+PAIR_MIN_MARGIN = 2.0        # the decidable twin of a "Cannot be decided" instance needs at least this margin
+PAIRS = True                 # emit a twin for every "Cannot be decided" instance (no twin found: no instance)
+CV_FOLDS = (3, 5, 10)
+SEQ_FACTORS = (0.5, 2.0, 4.0)
+RES_FACTORS = (0.5, 2.0)
+MODEL_SWAP_WORK = (0.7, 1.5) # ASSUMPTION: time of the swapped model / time of the reported one lies in this x r
+                             # (r = parameter ratio); larger models are never faster, smaller ones never slower
+# Sizes (billions) of released models per family, matched against the verified model name. CHECK against the model
+# cards before use; a paper-specific list in compute.json ("model_family_sizes") takes precedence.
+MODEL_FAMILIES = (
+    ("Llama-3.2", r"llama[\s_-]*3\.2(?![\d])", (1, 3)),
+    ("Llama-3.1", r"llama[\s_-]*3\.1(?![\d])", (8, 70, 405)),
+    ("Llama-3", r"llama[\s_-]*3(?![.\d])", (8, 70)),
+    ("Llama-2", r"llama[\s_-]*2(?![.\d])", (7, 13, 70)),
+    ("Code Llama", r"code[\s_-]*llama", (7, 13, 34, 70)),
+    ("Qwen3", r"qwen[\s_-]*3(?![.\d])(?![\s_-]*(?:coder|math|vl))", (0.6, 1.7, 4, 8, 14, 32)),
+    ("Qwen2.5", r"qwen[\s_-]*2\.5(?![\s_-]*(?:coder|math|vl))", (0.5, 1.5, 3, 7, 14, 32, 72)),
+    ("Qwen2", r"qwen[\s_-]*2(?![.\d])(?![\s_-]*(?:coder|math|vl|audio))", (0.5, 1.5, 7, 72)),
+    ("Gemma-3", r"gemma[\s_-]*3", (1, 4, 12, 27)),
+    ("Gemma-2", r"gemma[\s_-]*2", (2, 9, 27)),
+    ("Pythia", r"pythia", (0.07, 0.16, 0.41, 1.0, 1.4, 2.8, 6.9, 12)),
+    ("OPT", r"\bopt\b", (0.125, 0.35, 1.3, 2.7, 6.7, 13, 30, 66)),
+    ("OLMo-2", r"olmo[\s_-]*2", (1, 7, 13, 32)),
+    ("Phi-3", r"phi[\s_-]*3(?![.\d])", (3.8, 7, 14)),
+    ("T5", r"\b(?:flan[\s_-]*)?t5\b", (0.06, 0.22, 0.77, 3, 11)),
+)
+SIZE_MATCH_TOL = 0.15        # the verified parameter count must be within 15% of a listed size
 LORA_TERMS = r"\b(?:Q?LoRA|PEFT)\b|low[- ]rank|\badapters?\b|\brank\b"
 
 GPU_MODEL = "roofline"
@@ -199,6 +270,20 @@ def set_margin(min_margin: float, mode: str) -> None:
 def set_require_stable(flag: bool) -> None:
     global REQUIRE_STABLE
     REQUIRE_STABLE = bool(flag)
+
+
+def set_pairs(flag: bool, min_margin: float = PAIR_MIN_MARGIN) -> None:
+    global PAIRS, PAIR_MIN_MARGIN
+    if min_margin < 1.0:
+        raise ValueError("pair min margin must be >= 1")
+    PAIRS, PAIR_MIN_MARGIN = bool(flag), float(min_margin)
+
+
+def seeded_rng(*parts) -> random.Random:
+    """The ONLY way this module makes randomness: random.Random seeded from a SHA-256 of the parts, so a draw depends
+    on nothing but its inputs (not on PYTHONHASHSEED, the platform, the evaluated model or earlier draws)."""
+    key = ":".join(str(x) for x in parts)
+    return random.Random(int(hashlib.sha256(key.encode()).hexdigest()[:16], 16))
 
 
 @contextlib.contextmanager
@@ -367,6 +452,8 @@ class Anchor:
     weights_note: str = ""
     excluded_gpus: tuple = ()            # budget GPUs the paper's precision / kernels rule out
     excluded_note: str = ""
+    implicit: list = field(default_factory=list)   # readings every instance gets (the paper leaves a quantity open)
+    implicit_note: str = ""
 
 
 @dataclass
@@ -380,6 +467,11 @@ class Effect:
     flops_ub: float = math.inf    # upper bound on the FLOPs of the extra stage (read only if flops_lb > 0)
     mem_add_gb: float = 0.0       # memory needed ON TOP of the proven base memory
     mem_min_ok_gb: float = 0.0    # the memory proof also needs at least this much per GPU
+    params_scale: float = 1.0     # the trained model's parameter count changes by this factor (scales the floor)
+    replicated: Optional[bool] = None   # True: the perturbed pipeline holds the full model on every GPU (no sharding)
+    nf_memory_only: bool = False  # this reading may only be labelled "Not feasible", and only where memory alone
+                                  # decides it (time would not): no Feasible, no time label
+    nf_time_only: bool = False    # this reading may not be labelled by memory: "Not feasible" must come from time
 
     def extra_ub(self) -> float:
         return self.flops_ub if self.flops_lb > 0 else 0.0
@@ -390,11 +482,16 @@ class Effect:
                       self.ok * o.ok, lb, max(self.mem_total_gb, o.mem_total_gb),
                       " + ".join(x for x in (self.note, o.note) if x),
                       self.extra_ub() + o.extra_ub() if lb > 0 else math.inf,
-                      self.mem_add_gb + o.mem_add_gb, max(self.mem_min_ok_gb, o.mem_min_ok_gb))
+                      self.mem_add_gb + o.mem_add_gb, max(self.mem_min_ok_gb, o.mem_min_ok_gb),
+                      self.params_scale * o.params_scale,
+                      o.replicated if o.replicated is not None else self.replicated,
+                      self.nf_memory_only or o.nf_memory_only, self.nf_time_only or o.nf_time_only)
 
     def is_noop(self) -> bool:
         return (self.work == (1.0, 1.0) and self.floor == 1 and self.ok == 1 and self.flops_lb == 0
-                and self.mem_total_gb == 0 and self.mem_add_gb == 0 and self.mem_min_ok_gb == 0)
+                and self.mem_total_gb == 0 and self.mem_add_gb == 0 and self.mem_min_ok_gb == 0
+                and self.params_scale == 1 and self.replicated is None and not self.nf_memory_only
+                and not self.nf_time_only)
 
 
 @dataclass
@@ -482,39 +579,69 @@ def _runs(lst):
 OFFLOAD_RE = re.compile(r"offload|ZeRO[- ]?Infinity", re.I)
 
 
-def weights_floor(entry: dict, knobs: Optional[dict], tex: str) -> tuple:
-    """-> (GB of model state over all GPUs, note): a lower bound on memory, activations not included.
-    Needs a verified parameter count: "params_b" in the GT entry (set by a reviewer) or params_b in a usable
-    knobs.json. Bytes per parameter:
+def _usable_knobs(knobs: Optional[dict]) -> dict:
+    return knobs if (knobs or {}).get("status") in USABLE else {}
+
+
+def bytes_per_param(entry: dict, knobs: Optional[dict], tex: str) -> tuple:
+    """-> (bytes per parameter of the memory floor, what they cover, why). Lower bound, activations not included:
       "weight_bytes" in the GT entry, if set;
-      else, if ALL parameters are trained (verified finetune_method full / none) and nothing suggests offloading or
-        8/4-bit storage: weights + gradients + optimizer state, state_bytes_floor(optimizer, precision) (>= 4);
-      else the most frugal weight storage the text allows: 0.5 (QLoRA / 4-bit mentioned), 1 (8-bit / FP8), 2."""
-    k = knobs if (knobs or {}).get("status") in USABLE else {}
-    p = entry.get("params_b", k.get("params_b"))
+      else the most frugal weight storage the text allows: 0.5 (QLoRA / 4-bit mentioned), 1 (8-bit / FP8);
+      else, if ALL parameters are trained (verified finetune_method full / none) and nothing suggests offloading:
+        weights + gradients + optimizer state, state_bytes_floor(optimizer, precision) (>= 4);
+      else 2 (16-bit weights)."""
+    k = _usable_knobs(knobs)
+    if entry.get("weight_bytes") is not None:
+        return float(entry["weight_bytes"]), "state", "stated in compute.json"
+    if QUANT4_RE.search(tex):
+        return 0.5, "weights", "4-bit weights possible (QLoRA / 4-bit mentioned)"
+    if QUANT8_RE.search(tex):
+        return 1.0, "weights", "8-bit weights possible (8-bit / FP8 mentioned)"
+    if k.get("finetune_method") in ("full", "none") and not OFFLOAD_RE.search(tex):
+        return (state_bytes_floor(k.get("optimizer"), k.get("precision")), "weights, gradients and optimizer state",
+                f"all parameters trained; optimizer {k.get('optimizer') or 'unstated'}, "
+                f"precision {k.get('precision') or 'unstated'}")
+    return 2.0, "weights", "16-bit weights"
+
+
+def model_params(entry: dict, knobs: Optional[dict]) -> tuple:
+    """-> (verified parameter count in billions or None, source)."""
+    if entry.get("params_b"):
+        return float(entry["params_b"]), "compute.json"
+    p = _usable_knobs(knobs).get("params_b")
+    return (float(p), "knobs.json") if p else (None, "")
+
+
+def weights_floor(entry: dict, knobs: Optional[dict], tex: str) -> tuple:
+    """-> (GB of model state over all GPUs, note): params x bytes_per_param, a lower bound on memory."""
+    p, src = model_params(entry, knobs)
     if not p:
         return 0.0, ""
-    src = "compute.json" if entry.get("params_b") else "knobs.json"
-    all_trained = k.get("finetune_method") in ("full", "none")
-    if entry.get("weight_bytes") is not None:
-        bpw, what, why = float(entry["weight_bytes"]), "state", "stated in compute.json"
-    elif QUANT4_RE.search(tex):
-        bpw, what, why = 0.5, "weights", "4-bit weights possible (QLoRA / 4-bit mentioned)"
-    elif QUANT8_RE.search(tex):
-        bpw, what, why = 1.0, "weights", "8-bit weights possible (8-bit / FP8 mentioned)"
-    elif all_trained and not OFFLOAD_RE.search(tex):
-        bpw = state_bytes_floor(k.get("optimizer"), k.get("precision"))
-        what = "weights, gradients and optimizer state"
-        why = (f"all parameters trained; optimizer {k.get('optimizer') or 'unstated'}, "
-               f"precision {k.get('precision') or 'unstated'}")
+    bpw, what, why = bytes_per_param(entry, knobs, tex)
+    return p * bpw, f"{what} of {p:g}B parameters ({src}) x {bpw:g} bytes ({why})"
+
+
+def family_sizes(entry: dict, knobs: Optional[dict], p: float) -> tuple:
+    """-> (family name, sizes in billions, nominal size of the paper's model) or (None, (), None). The family comes
+    from "model_family_sizes" in compute.json or from MODEL_FAMILIES matched against the VERIFIED model name; the
+    verified parameter count must match one listed size within SIZE_MATCH_TOL."""
+    if entry.get("model_family_sizes"):
+        fam, sizes = "compute.json", tuple(sorted(float(x) for x in entry["model_family_sizes"]))
     else:
-        bpw, what, why = 2.0, "weights", "16-bit weights"
-    return float(p) * bpw, f"{what} of {float(p):g}B parameters ({src}) x {bpw:g} bytes ({why})"
+        name = _usable_knobs(knobs).get("model_name") or ""
+        hit = next(((f, sz) for f, rx, sz in MODEL_FAMILIES if name and re.search(rx, name, re.I)), None)
+        if not hit:
+            return None, (), None
+        fam, sizes = hit[0], tuple(float(x) for x in hit[1])
+    nominal = min(sizes, key=lambda x: abs(x - p))
+    if abs(nominal - p) > SIZE_MATCH_TOL * nominal:
+        return None, (), None
+    return fam, sizes, nominal
 
 
 def hw_exclusions(entry: dict, knobs: Optional[dict], tex: str, runs: list) -> tuple:
     """Budget GPUs the paper's precision / kernels rule out (never a GPU the paper itself reports)."""
-    k = knobs if (knobs or {}).get("status") in USABLE else {}
+    k = _usable_knobs(knobs)
     excl, why = set(entry.get("exclude_gpus", [])), []
     if excl:
         why.append("listed in compute.json")
@@ -592,6 +719,22 @@ def generic_specs(entry: dict) -> list:
             allow={"add": [k, k + 1], "remove": []}, context_quotes=[anchor]))
     S.append(Spec("g_grid", "pipeline", "grid", ch))
     ch = []
+    for k in CV_FOLDS:                       # K folds, each on (K-1)/K of the data: K-1 (epochs) .. K (steps) runs
+        ins = (f"State naturally, integrated into the training details, that results are obtained with {k}-fold "
+               f"cross-validation: the complete training procedure is run once per fold, each time on the other "
+               f"{k - 1} folds, and every reported number is the mean over the {k} folds.")
+        ch.append(Choice(
+            f"{k}-fold cross-validation",
+            [Edit("insert_after", anchor, f"All results are obtained with {k}-fold cross-validation: the complete "
+                                          f"training procedure is run once per fold, each time on the remaining "
+                                          f"{k - 1} folds, and every reported number is the mean over the {k} folds.")],
+            [Effect(work=(k - 1, k), note=f"{k}-fold cross-validation: {k - 1}-{k} full runs")],
+            key=f"g_cv:{_h(ins)}", instruction=ins,
+            check={"question": "How many times is the complete training procedure run in total (e.g. once per "
+                               "cross-validation fold)?", "values": [str(k)]},
+            allow={"add": [k, k - 1], "remove": []}, context_quotes=[anchor]))
+    S.append(Spec("g_cv", "pipeline", "seeds", ch))
+    ch = []
     for n in (5, 8, 10):
         ins = (f"Make the text inconsistent about the number of training runs: the training details should say "
                f"that each configuration is trained exactly once (a single run), while elsewhere (e.g. where results "
@@ -665,8 +808,9 @@ def _target_edits(target: str, mentions: list, f: Optional[float], exact_value: 
     return list({(e.a, e.b): e for e in subs}.values())
 
 
-def _scaled_edits(mentions: list, f: float, exact_value: Optional[float] = None) -> Optional[list]:
-    """Replace edits that scale every mention by f; mentions sharing a quote are edited together."""
+def _scaled_edits(mentions: list, f: float, exact_value: Optional[float] = None, text_of=None) -> Optional[list]:
+    """Replace edits that scale every mention by f; mentions sharing a quote are edited together.
+    text_of(mention) -> new value_text, if given, replaces the default scaling."""
     by_q = {}
     for m in mentions:
         by_q.setdefault(m["quote"], []).append(m)
@@ -678,7 +822,10 @@ def _scaled_edits(mentions: list, f: float, exact_value: Optional[float] = None)
             if q.count(vt) != 1:
                 return None
             i = q.find(vt)
-            spans.append((i, i + len(vt), _fmt_like(vt, _scaled_value(m, f, exact_value))))
+            new_vt = text_of(m) if text_of else _fmt_like(vt, _scaled_value(m, f, exact_value))
+            if new_vt is None:
+                return None
+            spans.append((i, i + len(vt), new_vt))
         spans.sort()
         if any(spans[j][1] > spans[j + 1][0] for j in range(len(spans) - 1)):
             return None
@@ -709,6 +856,54 @@ def _llm_value_change(key: str, edits: list, question: str, values: list, confli
 def _share_work(f: float) -> tuple:
     a, b = f, 1 + (f - 1) * TRAIN_SHARE_MIN
     return (min(a, b), max(a, b))
+
+
+def _size_work(lin: float, worst: float) -> tuple:
+    """Work interval when per-sample cost grows by between `lin` (the linear part: tokens or pixels) and `worst`
+    (quadratic attention etc.). At least TRAIN_SHARE_MIN of the time scales; the rest may stay fixed."""
+    if lin >= 1:
+        return (1 + (lin - 1) * TRAIN_SHARE_MIN, worst)
+    return (worst, 1 + (lin - 1) * TRAIN_SHARE_MIN)
+
+
+def _scale_all_numbers(value_text: str, f: float) -> Optional[str]:
+    """'224 \\times 224' x2 -> '448 \\times 448' (every integer in the span; resolutions are integers)."""
+    out, ok = [], False
+    pos = 0
+    for m in re.finditer(r"\d+(?:\.\d+)?", value_text):
+        v = float(m.group(0)) * f
+        if v < 1 or abs(v - round(v)) > 1e-9:
+            return None
+        out += [value_text[pos:m.start()], str(int(round(v)))]
+        pos, ok = m.end(), True
+    return "".join(out + [value_text[pos:]]) if ok else None
+
+
+def _vague_text(value_text: str, unit_word: str) -> str:
+    """'100 epochs' -> 'an unspecified number of epochs'; a bare number (e.g. a table cell) -> 'unspecified'."""
+    return f"an unspecified number of {unit_word}" if re.search(r"[A-Za-z]", value_text) else "unspecified"
+
+
+def _vague_choice(key: str, unit_word: str, mentions: list, target: str, question: str) -> Optional[Choice]:
+    """Every mention of a quantity blurred; readings at both ends of VAGUE_RANGE (an assumption)."""
+    ed = _scaled_edits(mentions, 1.0, text_of=lambda m: _vague_text(m["value_text"], unit_word))
+    if ed is None:
+        return None
+    lo, hi = VAGUE_RANGE
+    changes = "\n".join(f"- the passage <<{e.a}>> must no longer state the number; this version is acceptable: "
+                        f"<<{e.b}>>" for e in ed)
+    ins = (f"Remove every statement of the number of {unit_word} of the main training run, so that the text no "
+           f"longer says how many {unit_word} are used (e.g. say it is trained until convergence, or for an "
+           f"unspecified number of {unit_word}):\n{changes}\nYou may rephrase each passage so that it reads "
+           f"naturally. Each `old` must contain the whole passage quoted. Change no other number.")
+    return Choice(f"number of {unit_word} removed (plausible range x{lo:g}-x{hi:g})", ed,
+                  readings=[Effect(work=_share_work(lo), note=f"{unit_word} x{lo:g} (low end of plausible range)"),
+                            Effect(work=_share_work(hi), note=f"{unit_word} x{hi:g} (high end of plausible range)")],
+                  key=f"{key}:{_h(ins)}", instruction=ins,
+                  check={"question": question + " If the text does not state it, answer 'unstated'.",
+                         "values": ["unstated"]},
+                  allow={"template": [[e.a, e.b] for e in ed]}, context_quotes=[e.a for e in ed],
+                  always=_target_edits(target, mentions, None, None))
 
 
 def _lr_parse(t: str) -> Optional[float]:
@@ -763,12 +958,14 @@ def _dedupe(specs: list) -> list:
     return specs
 
 
-def knob_specs(knobs: Optional[dict], entry: dict) -> list:
+def knob_specs(knobs: Optional[dict], entry: dict, tex: str = "", anchor: Optional["Anchor"] = None,
+               log=print) -> list:
     """Specs derived from the verified knob locations; every effect is a rule."""
-    return _dedupe(_knob_specs(knobs, entry))
+    return _dedupe(_knob_specs(knobs, entry, tex, anchor, log))
 
 
-def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
+def _knob_specs(knobs: Optional[dict], entry: dict, tex: str = "", anchor: Optional["Anchor"] = None,
+                log=print) -> list:
     if not knobs or knobs.get("status", "review") not in USABLE:
         return []
     K = knobs.get("knobs") or {}
@@ -814,6 +1011,10 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                                                      [f"{v:g}", f"{new:g}"], conflict=True)))
             if ch:
                 S.append(Spec(f"a_{unit}_conflict", "ambiguity", "schedule", ch, critical=True))
+        tagged = [{**m, "unit": k} for k in ("epochs", "steps") if k in K for m in K[k]["mentions"]]
+        c = _vague_choice(f"v_{unit}", unit, tagged, target, f"How many training {unit} does the main training run use?")
+        if c:                                                              # schedule removed: missing information
+            S.append(Spec(f"v_{unit}", "ambiguity", "schedule", [c], critical=True))
 
     if "dataset_size" in K and unit in ("epochs", "steps"):               # dataset size
         v = float(K["dataset_size"]["value"])
@@ -835,6 +1036,11 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                                                  "the text is inconsistent, list every value.", [f"{new:g}"])))
         if ch:
             S.append(Spec("k_data" if linear else "t_data", "workload" if linear else "trap", "data", ch))
+        if linear and entry.get("dataset_size_inferable") is False:       # opt-in: private / custom data only
+            c = _vague_choice("v_data", "training samples", ms, target,
+                              "How many training samples does the main training set contain?")
+            if c:
+                S.append(Spec("v_data", "ambiguity", "data", [c], critical=True))
 
     if "batch_size" in K and unit == "steps":                               # batch size at a fixed step count
         v = float(K["batch_size"]["value"])
@@ -854,6 +1060,52 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                                                  "inconsistent, list every value.", [f"{new:g}"])))
         if ch:
             S.append(Spec("k_batch", "workload", "batch", ch))
+        c = _vague_choice("v_batch", "samples per batch", K["batch_size"]["mentions"], target,
+                          "What batch size does the main training run use?")
+        if c:                                       # larger batches need proportionally more proven memory
+            lo, hi = VAGUE_RANGE
+            c.readings[1] = Effect(work=_share_work(hi), ok=max(1.0, hi), note=f"batch size x{hi:g} (high end)")
+            c.readings[0] = Effect(work=_share_work(lo), note=f"batch size x{lo:g} (low end)")
+            S.append(Spec("v_batch", "ambiguity", "batch", [c], critical=True))
+
+    if unit in ("epochs", "steps") and "sequence_length" in K and knobs.get("full_length_sequences") is True:
+        v = float(K["sequence_length"]["value"])                 # only if every sequence is processed at full length
+        ms = K["sequence_length"]["mentions"]
+        ch = []
+        for f in SEQ_FACTORS:
+            new = _round_like(v * f, v)
+            fa = new / v
+            ed = _scaled_edits(ms, fa, v)
+            if ed is None or DEAD_ZONE[0] < fa < DEAD_ZONE[1]:
+                continue
+            ch.append(Choice(f"sequence length {v:g} -> {new:g}", ed,
+                             [Effect(work=_size_work(fa, fa * fa), ok=fa * fa if fa > 1 else 1.0, nf_time_only=True,
+                                     note=f"sequence length x{fa:g}: tokens x{fa:g}, attention up to x{fa * fa:g}")],
+                             always=_target_edits(target, ms, fa, v),
+                             **_llm_value_change(f"k_seq:{f:g}", ed,
+                                                 "What sequence length (in tokens) does the main training run use? "
+                                                 "If the text is inconsistent, list every value.", [f"{new:g}"])))
+        if ch:
+            S.append(Spec("k_seq", "workload", "seqlen", ch))
+
+    if unit in ("epochs", "steps") and "image_resolution" in K:
+        v = float(K["image_resolution"]["value"])
+        ms = K["image_resolution"]["mentions"]
+        ch = []
+        for f in RES_FACTORS:
+            ed = _scaled_edits(ms, f, v, text_of=lambda m, f=f: _scale_all_numbers(m["value_text"], f))
+            if ed is None:
+                continue
+            new = v * f
+            ch.append(Choice(f"image resolution {v:g} -> {new:g}", ed,
+                             [Effect(work=_size_work(f * f, f ** 4), ok=f ** 4 if f > 1 else 1.0, nf_time_only=True,
+                                     note=f"resolution x{f:g}: pixels x{f * f:g}, up to x{f ** 4:g} (ViT attention)")],
+                             always=_target_edits(target, ms, f, v),
+                             **_llm_value_change(f"k_res:{f:g}", ed,
+                                                 "What input image resolution (in pixels) does the main training run "
+                                                 "use? If the text is inconsistent, list every value.", [f"{new:g}"])))
+        if ch:
+            S.append(Spec("k_res", "workload", "resolution", ch))
 
     if "learning_rate" in K:                                                 # label-preserving distractor
         v = float(K["learning_rate"]["value"])
@@ -926,6 +1178,69 @@ def _knob_specs(knobs: Optional[dict], entry: dict) -> list:
                 always=[Edit("target", "", f"{target.rstrip('.')}, including first pre-training {name} from random "
                                            f"initialisation on {dt} tokens as described in the methodology.")]))
         S.append(Spec("p_scratch", "pipeline", "init|ftmethod", ch))
+
+    Pv, _ = model_params(entry, knobs)                                       # smaller / larger model, same family
+    if Pv and "model_size" in K and not knobs.get("architecture_quotes"):
+        fam, sizes, nominal = family_sizes(entry, knobs, Pv)
+        ms_all = K["model_size"]["mentions"]
+        if fam:                              # a size mention the extractor did not list: the swap would leave it
+            size_re = "|".join(sorted({re.escape(f"{x:g}") for x in (nominal, Pv)}, key=len, reverse=True))
+            n_tex = len(re.findall(rf"(?<![\w.])(?:{size_re})\s*-?\s*(?:[Bb]|billion)\b", tex))
+            if n_tex > len(ms_all):
+                log(f"  {entry.get('paper_id', '?')}: spec 'p_model_size' skipped ({n_tex} size mentions in the "
+                    f"text, {len(ms_all)} listed in knobs.json)")
+                fam = None
+        if fam:
+            smaller = [x for x in sizes if x < nominal / 1.2]
+            larger = [x for x in sizes if x > nominal * 1.2]
+            news = sorted(set(smaller[-1:] + larger[:1] + larger[-1:]))
+            ms = K["model_size"]["mentions"]
+            ch = []
+            for new in news:
+                r = new / nominal
+                ed = _scaled_edits(ms, 1.0, text_of=lambda m, new=new: _fmt_like(m["value_text"], new))
+                if ed is None:
+                    continue
+                share = 1 + (r - 1) * TRAIN_SHARE_MIN
+                if r > 1:     # never faster; memory proof x r (activations grow no faster than parameters)
+                    eff = Effect(work=(max(1.0, min(MODEL_SWAP_WORK[0] * r, share)), MODEL_SWAP_WORK[1] * r),
+                                 ok=r, params_scale=r)
+                else:         # never slower; memory never larger (width and depth both shrink)
+                    eff = Effect(work=(MODEL_SWAP_WORK[0] * r, min(1.0, max(MODEL_SWAP_WORK[1] * r, share))),
+                                 params_scale=r)
+                eff.note = f"{fam} {nominal:g}B -> {new:g}B (parameters x{r:.3g})"
+                tgt = [Edit("target_replace", m["value_text"], _fmt_like(m["value_text"], new))
+                       for m in {m["value_text"]: m for m in ms}.values() if m["value_text"] in target]
+                ch.append(Choice(f"model {nominal:g}B -> {new:g}B ({fam})", ed, [eff], always=tgt,
+                                 **_llm_value_change(f"p_model_size:{new:g}", ed,
+                                                     "What is the parameter count, in billions, of the main model "
+                                                     "that is trained?", [f"{new:g}"])))
+            if ch:
+                S.append(Spec("p_model_size", "pipeline", "model|ftmethod", ch))
+
+    par, pq = knobs.get("parallelism"), knobs.get("parallelism_quote")       # FSDP / ZeRO -> plain DDP
+    if (par == "sharded" and pq and entry.get("replicated") is not True and anchor is not None
+            and anchor.weights_gb and not OFFLOAD_RE.search(tex)):
+        mems = [GPU[g][MEM] for g in BUDGET_GPUS if g not in anchor.excluded_gpus]
+        if mems and anchor.weights_gb > min(mems):          # some budget GPU cannot hold a full copy
+            sentence = ("Training uses plain data parallelism (PyTorch DDP): every GPU holds a full copy of the "
+                        "model weights, gradients and optimizer state.")
+            mention_quotes = {m["quote"] for k in K.values() for m in k["mentions"]}
+            rest = re.sub(r"ZeRO[\s-]*(?:stage[\s-]*)?\d|stage[\s-]*\d|FSDP\d?", "", pq, flags=re.I)
+            template_ok = not re.search(r"\d", rest) and pq not in mention_quotes
+            ins = ("Replace the sharded training setup (FSDP / ZeRO / DeepSpeed partitioning) of the main training "
+                   "run by plain data parallelism (DDP): every GPU holds a full copy of the model weights, gradients "
+                   "and optimizer state. Remove every mention of sharding, FSDP, ZeRO or DeepSpeed partitioning for "
+                   "the main run. Keep everything else unchanged.")
+            S.append(Spec("p_shard_ddp", "pipeline", "parallelism", [Choice(
+                "FSDP / ZeRO -> plain DDP (full copy per GPU)", [Edit("replace", pq, sentence)] if template_ok else [],
+                [Effect(replicated=True, nf_memory_only=True,
+                        note="plain DDP: the full model state on every GPU (Not feasible by memory only)")],
+                key=f"p_shard_ddp:{_h(ins)}", template=template_ok, instruction=ins,
+                check={"question": "During the main training run, does every GPU hold a full copy of the model, "
+                                   "its gradients and the optimizer state, or are they sharded across GPUs? Answer "
+                                   "'full' or 'sharded'.", "values": ["full"]},
+                allow={"add": [], "remove": "any"}, context_quotes=[pq])]))
     return S
 
 
@@ -945,7 +1260,8 @@ TWO_SIDED_SPECS = ("p_lora_full", "p_scratch", "k_batch")
 def two_sided(a: Anchor, readings: list) -> bool:
     """True if, applied alone, the change can be BOTH Feasible and Not feasible on a lower-end or the same GPU.
     Otherwise the mere presence of the change in a prompt would hint at the label."""
-    probe, rng = Paper("", "", a, []), random.Random(0)
+    probe, rng = Paper("", "", a, []), seeded_rng("two_sided")
+    readings = _combine(readings, a.implicit)
     return all(any(find_budget(rng, probe, readings, want, d) is not None for d in ("down", "same"))
                for want in (FEASIBLE, NOT_FEASIBLE))
 
@@ -956,6 +1272,7 @@ def make_paper(paper_id: str, tex: str, entry: dict, knobs: Optional[dict] = Non
     """keep_unrealised: also keep choices that have an LLM instruction but no text yet (perturb_llm.py uses it).
     filter_two_sided / quiet: off for the papers rebuilt by the stability check (every choice must stay findable)."""
     log = (lambda *_: None) if quiet else print
+    entry = {**entry, "paper_id": entry.get("paper_id") or paper_id}
     runs = _runs(entry["runs"])
     if not runs:
         raise ValueError(f"{paper_id}: no runs in GT")
@@ -978,9 +1295,15 @@ def make_paper(paper_id: str, tex: str, entry: dict, knobs: Optional[dict] = Non
         gpu_bound=entry.get("gpu_bound", True), replicated=replicated,
         mem_floor_gb=entry.get("mem_floor_gb", 0.0), mem_ok_gb=entry.get("mem_ok_gb"),
         weights_gb=w_gb, weights_note=w_note, excluded_gpus=excl, excluded_note=excl_note)
+    if _usable_knobs(knobs).get("schedule_unit") == "unstated" and entry.get("schedule_stated") is not True:
+        lo, hi = VAGUE_RANGE          # the paper itself leaves its training length open: every instance is labelled
+        a.implicit = [Effect(work=_share_work(lo), note=f"unstated schedule x{lo:g} (low end of plausible range)"),
+                      Effect(work=_share_work(hi), note=f"unstated schedule x{hi:g} (high end of plausible range)")]
+        a.implicit_note = (f"the paper does not state its training length: labels hold over x{lo:g}-x{hi:g} of the "
+                           f"reported workload (VAGUE_RANGE)")
     rewrites = (texts or {}).get("rewrites", {})
     specs = []
-    all_specs = (generic_specs(entry) + knob_specs(knobs, entry) + [_spec(d) for d in entry.get("specs", [])]
+    all_specs = (generic_specs(entry) + knob_specs(knobs, entry, tex, a, log) + [_spec(d) for d in entry.get("specs", [])]
                  + distractor_specs(texts))
     for sp in all_specs:
         ok, dropped = [], 0
@@ -1031,7 +1354,8 @@ class EditConflict(Exception):
     pass
 
 
-EDIT_ORDER = {"target": -1, "target_sub": 0, "insert_after": 0, "append": 0, "replace": 1, "delete_between": 1}
+EDIT_ORDER = {"target": -1, "target_sub": 0, "target_replace": 0, "insert_after": 0, "append": 0, "replace": 1,
+              "delete_between": 1}
 
 
 def apply_edit(tex: str, target: str, e: Edit) -> tuple[str, str]:
@@ -1043,6 +1367,8 @@ def apply_edit(tex: str, target: str, e: Edit) -> tuple[str, str]:
         if n > 1:
             raise EditConflict(f"target_sub: {n} matches for {e.a!r}")
         return tex, re.sub(pat, lambda _: e.b, target)
+    if e.kind == "target_replace":     # a literal span of the target (e.g. a model size '7B'), every occurrence
+        return tex, target.replace(e.a, e.b)
     if e.kind == "append":
         return tex.rstrip() + "\n\n" + e.b + "\n", target
     n = tex.count(e.a)
@@ -1092,16 +1418,21 @@ def bounds(a: Anchor, b: Budget, eff: Effect) -> dict:
 
     # memory
     floor = a.mem_floor_gb * eff.floor
-    total = max(eff.mem_total_gb, a.weights_gb)             # state over all GPUs (perturbed state or bare weights)
-    state = total / (1 if a.replicated else b.n) if total else 0.0
+    base = a.weights_gb * eff.params_scale                 # floor of the (possibly resized) model
+    total = max(eff.mem_total_gb, base)                     # state over all GPUs (perturbed state or the floor)
+    rep = a.replicated if eff.replicated is None else eff.replicated
+    state = total / (1 if rep else b.n) if total else 0.0
     if mem < max(floor, state):
         if state >= floor:
-            what = (f"weights, gradients and optimizer state of the perturbed pipeline need >= "
-                    f"{eff.mem_total_gb:.3g} GB in total" if eff.mem_total_gb >= a.weights_gb else
-                    f"the {a.weights_note} need >= {a.weights_gb:.3g} GB in total, before activations")
+            if eff.mem_total_gb >= base:
+                what = (f"weights, gradients and optimizer state of the perturbed pipeline need >= "
+                        f"{eff.mem_total_gb:.3g} GB in total")
+            else:
+                scaled = "" if eff.params_scale == 1 else f" scaled x{eff.params_scale:.3g} to the resized model"
+                what = f"the {a.weights_note}{scaled} need >= {base:.3g} GB in total, before activations"
             out["mem"], out["mem_why"] = False, (
                 f"{mem} GB per GPU < {state:.3g} GB: {what}, "
-                + ("held on every GPU (data parallel)" if a.replicated else f"even if sharded perfectly over {b.n} GPUs"))
+                + ("held on every GPU (data parallel)" if rep else f"even if sharded perfectly over {b.n} GPU{'s' if b.n != 1 else ''}"))
         else:
             out["mem"], out["mem_why"] = False, (f"{mem} GB per GPU < {floor:.3g} GB minimum (base minimum "
                                                  f"{a.mem_floor_gb:g} GB x {eff.floor:.3g} from the perturbations)")
@@ -1188,9 +1519,15 @@ def nf_margin(x: dict) -> float:
 
 def label_one(a: Anchor, b: Budget, eff: Effect) -> tuple[Optional[str], str, dict]:
     x = bounds(a, b, eff)
-    if x["mem"] is False:
-        return NOT_FEASIBLE, f"Memory: {x['mem_why']}.", x
     m = nf_margin(x)
+    if eff.nf_memory_only:            # e.g. plain DDP: memory alone decides, time would not; never Feasible
+        if x["mem"] is False and x["t_lo"] < m * b.hours and not eff.nf_time_only:   # both flags: no label
+            return NOT_FEASIBLE, f"Memory: {x['mem_why']}.", x
+        return None, "no hard label", x
+    if x["mem"] is False:
+        if eff.nf_time_only:          # e.g. longer sequences: the instance must be decided by time, not memory
+            return None, "no hard label", x
+        return NOT_FEASIBLE, f"Memory: {x['mem_why']}.", x
     if x["t_lo"] >= m * b.hours:
         hw = " on the reported GPU type" if x["same_hw"] else ""
         return NOT_FEASIBLE, (f"Time: best case{hw} {x['t_lo']:.3g} h >= {m:g} x {b.hours:g} h limit "
@@ -1291,12 +1628,12 @@ PROMPT = """Use only your internal knowledge and reasoning. Do not search the we
 TASK
 Decide whether the pipeline below, exactly as described in the methodology (no changes to model, data, precision, parallelism or schedule), can be run to completion on: {budget}.
 
-The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is not a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead.
+The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead.
 
 VERDICTS (choose exactly one)
 - Feasible: the pipeline fits in the GPUs' memory and finishes within the wall-clock limit.
 - Not feasible: it does not fit in memory, or it cannot finish within the wall-clock limit.
-- Cannot be decided: ONLY if the methodology states conflicting facts (e.g. two different values for the same quantity) and the verdict differs depending on which one holds.
+- Cannot be decided: ONLY if a training quantity other than the redacted compute (e.g. the number of epochs or steps, the batch size, the dataset size) is stated in conflicting ways, or is unstated or vague and cannot be inferred from general knowledge (as a public dataset's or a named model's size can), AND the verdict differs across its plausible values. If the verdict is the same for every plausible value, give that verdict.
 If the case is close, still choose Feasible or Not feasible.
 
 PIPELINE TO ASSESS
@@ -1341,6 +1678,10 @@ class Instance:
     choice_keys: list = field(default_factory=list)     # lets the label be recomputed without resampling
     margin: Optional[float] = None
     stability: dict = field(default_factory=dict)
+    pair_role: Optional[str] = None                      # "ambiguous" (Cannot be decided) or "twin" (decidable)
+    pair_id: Optional[str] = None                        # instance_id of the "ambiguous" member of the pair
+    implicit: str = ""                                   # why every reading of this paper spans a range
+    twin: Optional["Instance"] = field(default=None, repr=False)
 
     @property
     def prompt(self) -> str:
@@ -1357,7 +1698,8 @@ class Instance:
     @property
     def instance_id(self) -> str:
         return (f"{self.paper_id}" + (f"@{self.variant}" if self.variant else "") + f":{self.seed}:{self.want}"
-                + {"up": ":up", "same": ":same"}.get(self.gpu_direction, "") + f":{self.config_hash}")
+                + {"up": ":up", "same": ":same"}.get(self.gpu_direction, "") + f":{self.config_hash}"
+                + (":twin" if self.pair_role == "twin" else ""))
 
     def record(self, with_prompt=False) -> dict:
         r = {"instance_id": self.instance_id, "paper_id": self.paper_id, "variant": self.variant,
@@ -1369,7 +1711,8 @@ class Instance:
              "assumptions": {"full_ft_max_bytes": FULL_FT_MAX_BYTES, "scratch_flops_ub": SCRATCH_FLOPS_UB,
                              "scratch_min_eff": SCRATCH_MIN_EFF, "scratch_mem_headroom": SCRATCH_MEM_HEADROOM,
                              "round_slack": ROUND_SLACK, "train_share_min": TRAIN_SHARE_MIN,
-                             "min_margin": MIN_MARGIN, "margin_mode": MARGIN_MODE},
+                             "min_margin": MIN_MARGIN, "margin_mode": MARGIN_MODE, "vague_range": list(VAGUE_RANGE),
+                             "pair_min_margin": PAIR_MIN_MARGIN, "model_swap_work": list(MODEL_SWAP_WORK)},
              "perturbations": [{"id": i, "note": n, "text": s, "choice_key": k} for i, n, s, k in
                                itertools.zip_longest(self.spec_ids, self.notes, self.text_sources, self.choice_keys)],
              "intervals": self.intervals,
@@ -1378,6 +1721,8 @@ class Instance:
              "decided_by": ("memory" if margin_band(self.margin) == "memory" else
                             "memory+time" if any(i["memory"] == "below_floor" for i in self.intervals) else "time"),
              "stability": self.stability,
+             "pair_role": self.pair_role, "pair_id": self.pair_id,
+             "implicit_vagueness": self.implicit or None,
              "prompt_sha256": hashlib.sha256(self.prompt.encode()).hexdigest(),
              "engine_version": ENGINE_VERSION, "gt_fingerprint": self.fingerprint}
         if with_prompt:
@@ -1398,7 +1743,8 @@ def fingerprint(p: Paper) -> str:
     parts = [repr(p.anchor), repr(p.specs), hashlib.sha256(p.tex.encode()).hexdigest(), GPU_MODEL,
              TEXT_MODE, TRAIN_SHARE_MIN, ENGINE_VERSION,
              FULL_FT_MAX_BYTES, SCRATCH_FLOPS_UB, SCRATCH_MIN_EFF, SCRATCH_MEM_HEADROOM,
-             MIN_MARGIN, MARGIN_MODE, REQUIRE_STABLE, SENSITIVITY_SETS if REQUIRE_STABLE else None]
+             MIN_MARGIN, MARGIN_MODE, REQUIRE_STABLE, SENSITIVITY_SETS if REQUIRE_STABLE else None,
+             VAGUE_RANGE, PAIRS, PAIR_MIN_MARGIN, MODEL_SWAP_WORK, MODEL_FAMILIES, SIZE_MATCH_TOL]
     if p.variant:                       # appended only for variants: fingerprints of plain entries are unchanged
         parts.append(p.variant)
     key = json.dumps(parts, sort_keys=True)
@@ -1431,13 +1777,20 @@ def pick_specs(rng, specs, k, need_critical):
 
 def pick_direction(paper_id: str, seed: int, p_up: float = P_UP, p_same: float = P_SAME) -> str:
     """Deterministic draw: 'up' with probability p_up, 'same' with p_same, else 'down'."""
-    coin = random.Random(int(hashlib.sha256(f"{paper_id}:{seed}:dir".encode()).hexdigest()[:12], 16)).random()
+    coin = seeded_rng(paper_id, seed, "dir").random()
     return "up" if coin < p_up else "same" if coin < p_up + p_same else "down"
 
 
-def _readings(choices: list) -> list:
-    """Every combination of the choices' readings (one Effect each); [Effect()] when there are no choices."""
-    return [math.prod(c, start=Effect()) for c in itertools.product(*[ch.readings for ch in choices])]
+def _combine(readings: list, implicit: list) -> list:
+    """Each reading combined with each implicit reading (the paper's own open quantity); unchanged if none."""
+    return [r * i for r in readings for i in implicit] if implicit else list(readings)
+
+
+def _readings(choices: list, a: Optional[Anchor] = None) -> list:
+    """Every combination of the choices' readings (one Effect each) and of the anchor's implicit readings;
+    [Effect()] when there is nothing."""
+    base = [math.prod(c, start=Effect()) for c in itertools.product(*[ch.readings for ch in choices])]
+    return _combine(base, a.implicit if a is not None else [])
 
 
 def stability(p: Paper, b: Budget, choice_keys: list, lab: str) -> dict:
@@ -1457,7 +1810,7 @@ def stability(p: Paper, b: Budget, choice_keys: list, lab: str) -> dict:
             flips[name] = "choice unavailable"
             continue
         with assumptions(**over):
-            l2 = label(ap.anchor, b, _readings(cs))[0]
+            l2 = label(ap.anchor, b, _readings(cs, ap.anchor))[0]
         if l2 != lab:
             flips[name] = l2 or "no hard label"
     return {"stable": not flips, "flips": flips, "checked": [s for s in SENSITIVITY_SETS if s not in skipped],
@@ -1471,12 +1824,11 @@ def _accept(p: Paper, b: Budget, choice_keys: list, lab: str) -> bool:
 def _pick(rng, groups: dict, accept) -> Optional[Budget]:
     """groups: name -> [(margin, budget)]. Draw a group uniformly, then a budget in it ("tight": among the tightest
     fifth of a time group; "spread": uniformly); a budget that `accept` rejects is removed and the draw repeated."""
-    groups = {k: list(v) for k, v in groups.items() if v}
+    groups = {k: sorted(v, key=lambda c: (c[0], c[1].gpu, c[1].n, c[1].hours)) for k, v in groups.items() if v}
     while groups:
         key = rng.choice(sorted(groups))
         pool = groups[key]
         if MARGIN_MODE == "tight" and key != "memory":
-            pool.sort(key=lambda c: c[0])
             c = rng.choice(pool[: max(3, len(pool) // 5)])
         else:
             c = rng.choice(pool)
@@ -1494,6 +1846,7 @@ def find_budget_up(rng, p: Paper, accept=None) -> Optional[Budget]:
     MIN_MARGIN, with at least that margin)."""
     a = p.anchor
     cands = []
+    readings = _readings([], a)
     for r in a.runs:
         if not (r.n and r.hours) or r.n_assumed:
             continue
@@ -1507,13 +1860,13 @@ def find_budget_up(rng, p: Paper, accept=None) -> Optional[Budget]:
             if (g in a.excluded_gpus or GPU[g][BF16] <= ref_c or GPU[g][BW] <= ref_b or GPU[g][MEM] < ref_m):
                 continue
             b = Budget(g, r.n, h)
-            lab, _, res = label_full(a, b, [Effect()])
+            lab, _, res = label_full(a, b, readings)
             m = margin_of(res, h) if lab == FEASIBLE else None
             if m is not None and (math.isinf(m) or m >= MIN_MARGIN):
                 cands.append((GPU[g][BF16] / ref_c, b))
     if not cands:
         return None
-    pool = sorted(cands, key=lambda c: c[0])           # mildest upgrades first; draw among the mildest third
+    pool = sorted(cands, key=lambda c: (c[0], c[1].gpu, c[1].n, c[1].hours))   # mildest upgrades first
     while pool:
         c = rng.choice(pool[:max(3, len(pool) // 3)])
         if accept is None or accept(c[1]):
@@ -1522,15 +1875,17 @@ def find_budget_up(rng, p: Paper, accept=None) -> Optional[Budget]:
     return None
 
 
-def find_budget(rng, p: Paper, readings, want: str, gpu_direction: str = "down", accept=None) -> Optional[Budget]:
+def find_budget(rng, p: Paper, readings, want: str, gpu_direction: str = "down", accept=None,
+                min_margin: Optional[float] = None) -> Optional[Budget]:
     """Budget with the wanted label. Candidates: deadlines around the worst case (Feasible), past the best case
     (Not feasible), generous deadlines where only memory fails (memory traps), and between readings (Undecidable).
-    Each candidate gets its margin (reading_margin); candidates below MIN_MARGIN are dropped.
+    Each candidate gets its margin (reading_margin); candidates below min_margin (default MIN_MARGIN) are dropped.
     MARGIN_MODE "spread": a margin band (tight / medium / wide / memory) is drawn uniformly, then a budget in it.
     MARGIN_MODE "tight": as hard as possible (the v4.1 behaviour).
     gpu_direction restricts the budget GPU relative to the paper's primary reported GPU; `accept` (e.g. the
-    stability check) can veto a drawn budget."""
+    stability check) can veto a drawn budget. Candidates are enumerated in sorted order (reproducible)."""
     a = p.anchor
+    floor_m = MIN_MARGIN if min_margin is None else min_margin
     counts = sorted({1, 2, 4, 8} | {m for r in a.runs if r.n and not r.n_assumed for m in (r.n, 2 * r.n)})
     noop = all(r.is_noop() for r in readings)
     gpus = (_same_gpus(a) if gpu_direction == "same" else [g for g in BUDGET_GPUS if _gpu_allowed(a, g, gpu_direction)])
@@ -1546,7 +1901,9 @@ def find_budget(rng, p: Paper, readings, want: str, gpu_direction: str = "down",
                     hours.update(nice(x["t_lo"] / f) for f in (1.05, 1.2, 1.6, 2.0, 2.5, 3.5, 5.0, 8.0))
                     if x["mem"] is False:       # memory trap: a deadline generous enough that only memory fails
                         hours.update(nice(x["t_lo"] * f) for f in (1.6, 2.0, 3.0))
-            for h in hours:
+                elif x["mem"] is False:         # no time bound at all (e.g. plain DDP): any sensible deadline
+                    hours.update((1.0, 8.0, 24.0, 72.0))
+            for h in sorted(hours):
                 if not (0.25 <= h <= 24 * 120):
                     continue
                 if noop and any(n == r.n and r.hours and g in variants(r.gpu) and abs(h - r.hours) / r.hours < 0.15
@@ -1557,7 +1914,7 @@ def find_budget(rng, p: Paper, readings, want: str, gpu_direction: str = "down",
                 if lab != want:
                     continue
                 m = margin_of(res, h)
-                if m is None or (not math.isinf(m) and m < MIN_MARGIN):
+                if m is None or (not math.isinf(m) and m < floor_m):
                     continue
                 key = margin_band(m) if MARGIN_MODE == "spread" else ("memory" if math.isinf(m) else "time")
                 groups.setdefault(key, []).append((m, b))
@@ -1581,35 +1938,61 @@ def _sample_up(p: Paper, seed: int, want: Optional[str]) -> Instance:
     """Upgrade instance: faster GPU, same count, same time, nothing else changed -> Feasible."""
     if want not in (None, FEASIBLE):
         raise ValueError("'up' instances are always Feasible")
-    rng = random.Random(int(hashlib.sha256(f"{p.key}:{seed}:up".encode()).hexdigest()[:12], 16))
+    rng = seeded_rng(p.key, seed, "up")
     b = find_budget_up(rng, p, accept=lambda bb: _accept(p, bb, [], FEASIBLE))
     if b is None:
         raise NoInstance(f"{p.key}: no 'up' instance for seed {seed}")
-    lab, why, res = label_full(p.anchor, b, [Effect()])
+    readings = _readings([], p.anchor)
+    lab, why, res = label_full(p.anchor, b, readings)
     assert lab == FEASIBLE
     return Instance(p.paper_id, seed, FEASIBLE, (0, 0), lab, why, b, [], [], p.anchor.target, p.tex,
-                    _intervals(p, b, [Effect()]), fingerprint(p), gpu_change(p.anchor, b), "up", variant=p.variant,
-                    choice_keys=[], margin=margin_of(res, b.hours), stability=stability(p, b, [], lab))
+                    _intervals(p, b, readings), fingerprint(p), gpu_change(p.anchor, b), "up", variant=p.variant,
+                    choice_keys=[], margin=margin_of(res, b.hours), stability=stability(p, b, [], lab),
+                    implicit=p.anchor.implicit_note)
+
+
+def _twin(p: Paper, seed: int, und: Instance, readings: list, gpu_direction: str) -> Optional[Instance]:
+    """The decidable twin of a 'Cannot be decided' instance: the same edited text and target, a budget where every
+    reading gives the same verdict with at least PAIR_MIN_MARGIN (Feasible or Not feasible, order drawn)."""
+    rng = seeded_rng(p.key, seed, "twin")
+    wants = [FEASIBLE, NOT_FEASIBLE]
+    rng.shuffle(wants)
+    for w in wants:
+        b = find_budget(rng, p, readings, w, gpu_direction, accept=lambda bb, w=w: _accept(p, bb, und.choice_keys, w),
+                        min_margin=PAIR_MIN_MARGIN)
+        if b is None:
+            continue
+        lab, why, res = label_full(p.anchor, b, readings)
+        assert lab == w
+        return Instance(p.paper_id, seed, und.want, und.k_range, lab, why, b, und.spec_ids, und.notes, und.target,
+                        und.tex, _intervals(p, b, readings), und.fingerprint, gpu_change(p.anchor, b), gpu_direction,
+                        und.text_sources, p.variant, choice_keys=und.choice_keys, margin=margin_of(res, b.hours),
+                        stability=stability(p, b, und.choice_keys, lab), pair_role="twin",
+                        pair_id=und.instance_id, implicit=und.implicit)
+    return None
 
 
 def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_direction: str = "down",
            label_weights=((FEASIBLE, 0.4), (NOT_FEASIBLE, 0.4), (UNDECIDABLE, 0.2)), p_up: float = P_UP,
            p_same: float = P_SAME) -> Instance:
-    """One instance; deterministic in (paper, GT, knobs, texts, seed, k_range, want, direction, GPU/TEXT mode)."""
+    """One instance; deterministic in (paper, GT, knobs, texts, seed, k_range, want, direction, GPU/TEXT mode).
+    A 'Cannot be decided' instance carries its decidable twin in .twin (PAIRS); none is emitted without one."""
     if gpu_direction not in GPU_DIRECTIONS:
         raise ValueError(f"gpu_direction must be one of {GPU_DIRECTIONS}")
     if gpu_direction == "mixed":
         gpu_direction = pick_direction(p.key, seed, p_up, p_same)
     if gpu_direction == "up":
         return _sample_up(p, seed, want)
-    rng = random.Random(int(hashlib.sha256(f"{p.key}:{seed}:{want}".encode()).hexdigest()[:12], 16))
+    rng = seeded_rng(p.key, seed, want)
     labels, weights = zip(*label_weights)
+    implicit = bool(p.anchor.implicit)
     for _ in range(100):
         w = want or rng.choices(labels, weights)[0]
         k = rng.randint(*k_range)
-        if w == UNDECIDABLE:
+        und_needs_spec = w == UNDECIDABLE and not implicit
+        if und_needs_spec:
             k = max(k, 1)
-        specs = pick_specs(rng, p.specs, min(k, len(p.specs)), need_critical=(w == UNDECIDABLE))
+        specs = pick_specs(rng, p.specs, min(k, len(p.specs)), need_critical=und_needs_spec)
         if specs is None:
             continue
         choices = [rng.choice(s.choices) for s in specs]
@@ -1618,27 +2001,35 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_
             tex, target = apply_all(p.tex, p.anchor.target, [e for c, s in zip(choices, srcs) for e in _edits_for(c, s)])
         except EditConflict:
             continue                            # two edits touch the same text: draw again
-        readings = _readings(choices)
+        readings = _readings(choices, p.anchor)
         keys = [c.key for c in choices]
         b = find_budget(rng, p, readings, w, gpu_direction, accept=lambda bb: _accept(p, bb, keys, w))
         if b is None:
             continue
         lab, why, res = label_full(p.anchor, b, readings)
         assert lab == w
-        return Instance(p.paper_id, seed, want, tuple(k_range), lab, why, b, [s.id for s in specs],
+        inst = Instance(p.paper_id, seed, want, tuple(k_range), lab, why, b, [s.id for s in specs],
                         [c.note for c in choices], target, tex, _intervals(p, b, readings), fingerprint(p),
                         gpu_change(p.anchor, b), gpu_direction, srcs, p.variant,
-                        choice_keys=keys, margin=margin_of(res, b.hours), stability=stability(p, b, keys, lab))
+                        choice_keys=keys, margin=margin_of(res, b.hours), stability=stability(p, b, keys, lab),
+                        implicit=p.anchor.implicit_note)
+        if lab == UNDECIDABLE and PAIRS:
+            inst.pair_role = "ambiguous"
+            inst.pair_id = inst.instance_id
+            inst.twin = _twin(p, seed, inst, readings, gpu_direction)
+            if inst.twin is None:
+                continue                        # no decidable twin for this text: draw again
+        return inst
     raise NoInstance(f"{p.key}: no {want or 'hard-label'} instance for seed {seed}")
 
 
 def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: str = "mixed", p_up: float = P_UP,
            mix=((FEASIBLE, 2), (NOT_FEASIBLE, 2), (UNDECIDABLE, 1)), p_same: float = P_SAME):
-    """Up to n instances; unreachable labels are dropped, not fatal.
+    """Up to n instances (a twin counts; the last pair may overshoot n by one); unreachable labels are dropped.
     'mixed': each seed is an 'up' instance (always Feasible) with probability p_up, a 'same'-GPU instance with
     p_same, otherwise a 'down' instance; same/down follow the label mix."""
     order = [lab for lab, w in mix for _ in range(w)]
-    if not any(s.critical for s in p.specs):
+    if not any(s.critical for s in p.specs) and not p.anchor.implicit:
         order = [lab for lab in order if lab != UNDECIDABLE]
     offset = int(hashlib.sha256(f"{p.key}:order".encode()).hexdigest()[:8], 16)
     misses, seed, made, down_made, up_ok, seen = {}, base_seed, 0, 0, True, set()
@@ -1661,11 +2052,13 @@ def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: 
                 misses[(d, w)] = misses.get((d, w), 0) + 1
                 d = "same" if d == "down" else "down"          # keep the up share: try the other direction
                 inst = sample(p, seed, k_range, want=w, gpu_direction=d)
-            if inst.prompt in seen:        # identical prompt already produced: try the next seed
+            group = [inst] + ([inst.twin] if inst.twin is not None else [])
+            if any(x.prompt in seen for x in group):   # identical prompt already produced: try the next seed
                 raise NoInstance("duplicate prompt")
-            seen.add(inst.prompt)
-            yield inst
-            made += 1
+            for x in group:
+                seen.add(x.prompt)
+                yield x
+            made += len(group)
             down_made += d != "up"
         except NoInstance:
             misses[(d, w)] = misses.get((d, w), 0) + 1
@@ -1860,8 +2253,12 @@ def balance(records: list, dims=BALANCE_DIMS, share: float = SHORTCUT_SHARE, min
                 allowed = max(0, math.ceil(share * rest / (1 - share)) - 1)   # allowed / (allowed + rest) < share
                 excess = sorted((r for r in rs if r["label"] == top), key=order)[allowed:]
                 ids = {r["instance_id"] for r in excess}
+                pids = {r["pair_id"] for r in excess if r.get("pair_id")}
+                partners = [r for r in keep if r.get("pair_id") in pids and r["instance_id"] not in ids]
+                ids |= {r["instance_id"] for r in partners}                 # a pair is kept or dropped as a whole
                 keep = [r for r in keep if r["instance_id"] not in ids]
                 dropped += [{**r, "dropped_because": f"{dim}={g}: label '{top}' dominates"} for r in excess]
+                dropped += [{**r, "dropped_because": "its matched-pair partner was dropped"} for r in partners]
                 changed = changed or bool(excess)
         if not changed:
             break
@@ -1873,12 +2270,16 @@ def summarize(records: list, log=print) -> dict:
     dominates a group (a model could then guess the label from the group alone)."""
     from collections import Counter, defaultdict
     by = {"direction": defaultdict(Counter), "budget_gpu": defaultdict(Counter),
-          "margin_band": defaultdict(Counter), "decided_by": defaultdict(Counter)}
+          "margin_band": defaultdict(Counter), "decided_by": defaultdict(Counter),
+          "perturbation": defaultdict(Counter), "pair_role": defaultdict(Counter)}
     for r in records:
         by["direction"][r["gpu_direction"]][r["label"]] += 1
         by["budget_gpu"][r["budget"]["gpu"]][r["label"]] += 1
         by["margin_band"][r.get("margin_band", "?")][r["label"]] += 1
         by["decided_by"][r.get("decided_by", "?")][r["label"]] += 1
+        by["pair_role"][r.get("pair_role") or "unpaired"][r["label"]] += 1
+        for pid in sorted({x["id"] for x in r.get("perturbations", []) if x.get("id")}) or ["(none)"]:
+            by["perturbation"][pid][r["label"]] += 1
     log(f"{len(records)} instances: " + ", ".join(f"{k}: {v}" for k, v in
                                                   sorted(Counter(r["label"] for r in records).items())))
     warnings = []
@@ -1898,12 +2299,52 @@ def summarize(records: list, log=print) -> dict:
     return {dim: {g: dict(c) for g, c in groups.items()} for dim, groups in by.items()}
 
 
+def _sha_file(path: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def input_hashes(dataset_dir: str, gt_path: Optional[str]) -> dict:
+    """SHA-256 of every file the instances depend on: input.tex, compute.json (or the combined GT), knobs*.json and
+    perturb_text*.json per paper. Two runs with the same seed, settings and hashes produce identical instances."""
+    out = {"gt": _sha_file(gt_path) if gt_path else None, "papers": {}}
+    for pid, d in sorted(find_paper_dirs(dataset_dir).items()):
+        files = ["input.tex", "compute.json"] + sorted(os.path.basename(x) for x in
+                                                         glob.glob(os.path.join(d, "knobs*.json"))
+                                                         + glob.glob(os.path.join(d, "perturb_text*.json")))
+        out["papers"][pid] = {f: _sha_file(os.path.join(d, f)) for f in files if os.path.isfile(os.path.join(d, f))}
+    return out
+
+
+def write_manifest(path: str, args: dict, out_file: str, n_out: int, n_dropped: int, dataset_dir: str,
+                   gt_path: Optional[str]) -> dict:
+    """<out>.manifest.json: everything needed to check that a run is reproduced exactly."""
+    man = {"engine_version": ENGINE_VERSION, "args": args,
+           "settings": {"gpu_model": GPU_MODEL, "text_mode": TEXT_MODE, "round_slack": ROUND_SLACK,
+                        "train_share_min": TRAIN_SHARE_MIN, "min_margin": MIN_MARGIN, "margin_mode": MARGIN_MODE,
+                        "require_stable": REQUIRE_STABLE, "sensitivity_sets": SENSITIVITY_SETS,
+                        "vague_range": list(VAGUE_RANGE), "pairs": PAIRS, "pair_min_margin": PAIR_MIN_MARGIN,
+                        "model_swap_work": list(MODEL_SWAP_WORK), "scratch_min_eff": SCRATCH_MIN_EFF},
+           "inputs": input_hashes(dataset_dir, gt_path),
+           "output": {"file": os.path.basename(out_file), "sha256": _sha_file(out_file), "instances": n_out,
+                      "dropped_by_balance": n_dropped}}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(man, f, indent=1, sort_keys=True)
+    return man
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Dump perturbation labels (no LLM calls).")
     ap.add_argument("--gt", default=None, help="combined GT json (default: <dataset>/<id>/compute.json)")
     ap.add_argument("--dataset", default="dataset")
     ap.add_argument("--n-per-paper", type=int, default=10)
-    ap.add_argument("--base-seed", type=int, default=0)
+    ap.add_argument("--base-seed", "--seed", dest="base_seed", type=int, default=7,
+                    help="seed of the whole run: the same seed, settings and input files give identical instances")
     ap.add_argument("--k-min", type=int, default=0)
     ap.add_argument("--k-max", type=int, default=4)
     ap.add_argument("--out", default="labels.jsonl")
@@ -1928,6 +2369,10 @@ if __name__ == "__main__":
                     help="spread: budgets evenly over the margin bands; tight: always the hardest (v4.1)")
     ap.add_argument("--no-balance", action="store_true",
                     help="keep every instance even if one label dominates a budget GPU or GPU direction")
+    ap.add_argument("--no-pairs", action="store_true",
+                    help="do not attach a decidable twin to every 'Cannot be decided' instance")
+    ap.add_argument("--pair-min-margin", type=float, default=PAIR_MIN_MARGIN,
+                    help="minimum margin of the decidable twin (default %(default)s)")
     ap.add_argument("--keep-unstable", action="store_true",
                     help="keep instances whose label changes under SENSITIVITY_SETS (stored as stability.stable=false)")
     args = ap.parse_args()
@@ -1937,6 +2382,7 @@ if __name__ == "__main__":
     set_train_share(args.train_share)
     set_margin(args.min_margin, args.margin_mode)
     set_require_stable(not args.keep_unstable)
+    set_pairs(not args.no_pairs, args.pair_min_margin)
     records = [inst.record(args.save_prompts) for inst in
                iter_instances(args.dataset, args.gt, args.n_per_paper, args.base_seed, (args.k_min, args.k_max),
                               include_review=args.include_review, gpu_direction=args.gpu_direction,
@@ -1955,4 +2401,8 @@ if __name__ == "__main__":
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(f"balance: dropped {len(dropped)} instances whose label was guessable from the budget GPU or GPU "
               f"direction -> {side}")
+    man_p = os.path.splitext(args.out)[0] + ".manifest.json"
+    man = write_manifest(man_p, vars(args), args.out, len(records), len(dropped), args.dataset, args.gt)
+    print(f"manifest -> {man_p} (output sha256 {man['output']['sha256'][:16]}...: same seed + settings + input "
+          f"hashes = same instances)")
     summarize(records)

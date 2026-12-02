@@ -28,7 +28,7 @@ Without --orig-dir the LLM sees the redacted paper, so times/GPUs can only be qu
 USAGE
     python create_gt_llm.py dataset --orig-dir originals --dry-run                # token estimate, no API calls
     python create_gt_llm.py dataset --orig-dir originals --only 2510.15678        # one paper
-    python create_gt_llm.pydataset --orig-dir originals --model gpt-5.6 --model2 gpt-5.4 --gt gt.json
+    python create_gt_llm.py dataset --orig-dir originals --model gpt-5.6 --model2 gpt-5.4 --gt gt.json
     python create_gt_llm.py dataset --orig-dir originals --offline                # re-process cached answers only
 Raw answers are cached in <arxiv_id>/extraction.<model>.json and reused unless --refresh.
 Re-running never overwrites a compute.json marked "reviewed" (unless --force).
@@ -55,11 +55,12 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
+# The key is read ONLY from the environment (never a default in code): export GPT_API_KEY or AZURE_API_KEY.
+API_KEY = os.environ.get("GPT_API_KEY") or os.environ.get("AZURE_API_KEY") or ""
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
-MODEL2 = os.environ.get("GPT_MODEL2", "gpt-5.4")     
+MODEL2 = os.environ.get("GPT_MODEL2", "gpt-5.4")     # its own variable: GPT_MODEL must not set both extractors
 
 # ---------------------------------------------------------------------------
 
