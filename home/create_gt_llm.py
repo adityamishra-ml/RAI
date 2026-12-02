@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-extract_gt.py -- LLM-assisted, quote-verified ground truth -> <dataset>/<arxiv_id>/compute.json
+create_gt_llm.py -- LLM-assisted, quote-verified ground truth -> <dataset>/<arxiv_id>/compute.json
 (same format as create_gt.py, so perturb.py reads it unchanged).
 
 THE LLM ONLY EXTRACTS what the paper (or the CSV note) states: GPU type, GPU count and time of each run, what
@@ -26,10 +26,10 @@ Keep the unredacted files OUTSIDE dataset/: perturb.find_papers() loads every *.
 Without --orig-dir the LLM sees the redacted paper, so times/GPUs can only be quoted from the CSV note.
 
 USAGE
-    python extract_gt.py dataset --orig-dir originals --dry-run                # token estimate, no API calls
-    python extract_gt.py dataset --orig-dir originals --only 2510.15678        # one paper
-    python extract_gt.py dataset --orig-dir originals --model gpt-5.6 --model2 gpt-5.4 --gt gt.json
-    python extract_gt.py dataset --orig-dir originals --offline                # re-process cached answers only
+    python create_gt_llm.py dataset --orig-dir originals --dry-run                # token estimate, no API calls
+    python create_gt_llm.py dataset --orig-dir originals --only 2510.15678        # one paper
+    python create_gt_llm.pydataset --orig-dir originals --model gpt-5.6 --model2 gpt-5.4 --gt gt.json
+    python create_gt_llm.py dataset --orig-dir originals --offline                # re-process cached answers only
 Raw answers are cached in <arxiv_id>/extraction.<model>.json and reused unless --refresh.
 Re-running never overwrites a compute.json marked "reviewed" (unless --force).
 """
@@ -55,11 +55,11 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)  -- prefer environment variables; do not commit keys
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))   
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
-MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")   
-MODEL2 = os.environ.get("GPT_MODEL", "gpt-5.4") 
+MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
+MODEL2 = os.environ.get("GPT_MODEL2", "gpt-5.4")     
 
 # ---------------------------------------------------------------------------
 
@@ -605,6 +605,9 @@ def main():
     ap.add_argument("--out-name", default="compute.json", help="file name per paper (e.g. compute_llm.json to compare)")
     ap.add_argument("--gt", default=None, help="also write one combined json for perturb.py --gt")
     args = ap.parse_args()
+    if args.model2 and args.model2 == args.model:
+        sys.exit(f"--model2 equals --model ({args.model}): the cross-check would compare the model with itself. "
+                 f"Set GPT_MODEL2 / --model2 to a different model, or pass --model2 '' to run without it.")
 
     root = args.dataset
     csv_path = args.csv or os.path.join(root, "output.csv")
@@ -618,6 +621,8 @@ def main():
 
     def get_client():
         if not _client:
+            if not API_KEY:
+                raise RuntimeError("no API key: set GPT_API_KEY or AZURE_API_KEY in the environment")
             from openai import AzureOpenAI
             _client.append(AzureOpenAI(api_key=API_KEY, azure_endpoint=BASE_URL, api_version=API_VERSION))
         return _client[0]
