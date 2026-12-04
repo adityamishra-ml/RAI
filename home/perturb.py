@@ -145,7 +145,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-ENGINE_VERSION = "4.3.1"
+ENGINE_VERSION = "4.3.2"
 NF_MARGIN = 1.5            # best case must exceed the deadline by this factor for "Not feasible" (GPU changed)
 SAME_HW_MARGIN = 1.0       # ... and by this factor when the best case is on the reported GPU type
 ROUND_SLACK = 0.10         # reported times are rounded: +-10%
@@ -938,12 +938,25 @@ def _vague_choice(key: str, unit_word: str, mentions: list, target: str, questio
                   always=_target_edits(target, mentions, None, None))
 
 
+def _lr_clean(t: str) -> str:
+    """Strip LaTeX wrapping from a learning-rate token: '$10^{-5}$' -> '10^-5', '1\\mathrm{e}{-5}' -> '1e-5'."""
+    s = (t or "").replace("\u2212", "-").replace("\u2013", "-")                 # unicode minus / en dash
+    s = re.sub(r"\\(?:mathrm|text|textrm|rm|mathit|operatorname)\b", "", s)
+    s = re.sub(r"\\[,;:! ]", "", s)                                             # LaTeX spacing
+    return re.sub(r"[\s${}]", "", s)
+
+
 def _lr_parse(t: str) -> Optional[float]:
-    s = re.sub(r"[\s${}]", "", t or "")
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)(?:\\times|\\cdot|x|×)10\^(-?\d+)", s)
+    """Learning rate as written: '2e-4', '2E-4', '1e^{-5}', '$2\\times10^{-4}$', '2 \\cdot 10^{-4}', '$10^{-5}$'
+    (a bare power of ten), '1\\mathrm{e}{-5}', '0.0002'. None if it is none of these."""
+    s = _lr_clean(t)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(?:\\times|\\cdot|x|×|\*)10\^(-?\d+)", s)
     if m:
         return float(m.group(1)) * 10 ** int(m.group(2))
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)[eE](-?\d+)", s)
+    m = re.fullmatch(r"10\^(-?\d+)", s)                                         # bare power of ten
+    if m:
+        return 10.0 ** int(m.group(1))
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)[eE]\^?(-?\d+)", s)
     if m:
         return float(m.group(1)) * 10 ** int(m.group(2))
     m = re.fullmatch(r"\d*\.\d+|\d+", s)
@@ -951,16 +964,19 @@ def _lr_parse(t: str) -> Optional[float]:
 
 
 def _lr_format(t: str, new: float) -> Optional[str]:
+    """Write `new` in the style of the original token (power-of-ten / e-notation / decimal)."""
     if _lr_parse(t) is None or new <= 0:
         return None
     e = math.floor(math.log10(new))
     mant = round(new / 10 ** e, 3)
-    s = re.sub(r"\s", "", t)
-    if re.search(r"\\times|\\cdot|×", s):
-        out = f"{mant:g}\\times 10^{{{e}}}"
+    if mant >= 10:                                   # rounding pushed the mantissa to 10
+        mant, e = mant / 10, e + 1
+    s = _lr_clean(t)
+    if re.search(r"\\times|\\cdot|×", s) or re.fullmatch(r"10\^-?\d+", s):
+        out = f"10^{{{e}}}" if mant == 1 else f"{mant:g}\\times 10^{{{e}}}"
         return f"${out}$" if t.strip().startswith("$") else out
-    if re.search(r"\d[eE]-?\d", s):
-        return f"{mant:g}e{e}"
+    if re.search(r"\d[eE]\^?-?\d", s):
+        return f"{mant:g}{'E' if 'E' in s else 'e'}{e}"
     return f"{new:.12f}".rstrip("0").rstrip(".")
 
 

@@ -68,6 +68,7 @@ PROMPT_VERSION = "1"      # the knob prompt text is part of the cache key itself
 USABLE = P.USABLE
 KNOB_KINDS = ("epochs", "steps", "dataset_size", "batch_size", "learning_rate", "model_size", "sequence_length",
               "image_resolution")
+LABEL_NEUTRAL = ("learning_rate",)   # only used for label-preserving distractors: never a reason for review
 COMPUTE_KW = re.compile(
     r"epoch|\bsteps?\b|iteration|batch|GPU|\bhours?\b|\bdays?\b|minutes?|tokens?|\bseeds?\b|\bruns?\b|LoRA|"
     r"adapter|parameters?|FLOP|memory|precision|bf16|fp16|fp32|resolution|sequence length|context length|"
@@ -315,9 +316,10 @@ def verify_knobs(raw: dict, tex: str) -> tuple:
     for f in ("optimizer", "precision"):
         if raw.get(f) not in (None, "unclear", "other") and occurs(tex, raw.get(f + "_quote") or ""):
             out[f] = raw[f]
-    if dropped:
-        reasons.append(f"{len(dropped)} knob(s) dropped by verification: " + "; ".join(
-            f"{d['kind']}: {d['why'][0]}" for d in dropped))
+    relevant = [d for d in dropped if d["kind"] not in LABEL_NEUTRAL]      # a dropped learning rate only means no
+    if relevant:                                                           # learning-rate distractor for this paper
+        reasons.append(f"{len(relevant)} knob(s) dropped by verification: " + "; ".join(
+            f"{d['kind']}: {d['why'][0]}" for d in relevant))
     return out, reasons, dropped
 
 
