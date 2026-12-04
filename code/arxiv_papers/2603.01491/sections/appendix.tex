@@ -1,0 +1,496 @@
+
+\section*{The Use of LLMs}
+The author(s) used ChatGPT for minor grammatical adjustments, and all resulting edits were carefully reviewed and finalized by the author(s).
+
+\section{Implementation Details} \label{appx:impl_details}
+In this section, we discuss additional details of the implementation of our work.
+
+\subsection{Depth interpolation}
+Depth maps of our Gaussian surfels are rendered by interpolation of the Gaussian primitives:
+\begin{equation}
+    \mathcal{D} = \sum_{i=1}^{N}{ \frac{\alpha_i T_i}{\sum_{j=1}^{N}{\alpha_j T_j}} d_i},
+\end{equation}
+where $d_i$ is the depth of $i$-th primitive.
+This formulation ensures the depth map reflects the visibility-weighted contribution of all overlapping primitives.
+
+\subsection{Loss functions} \label{appx:losses}
+\subsubsection{Reconstruction loss}
+The reconstruction loss is composed of a weighted sum of $l_1$-loss and SSIM~\citep{wangzhou2004ssim}. Following our baseline~\citep{huang20242dgs}, we assign a weight of 0.8 to the $l_1$-loss and 0.2 to SSIM.
+
+\subsubsection{Distortion loss} 
+The depth distortion loss enforces geometric consistency along rays by minimizing the weighted pairwise depth differences between Gaussian primitives:
+\begin{equation}
+    \mathcal{L}_{dist}=\sum_{i,j}{\alpha_i T_i \alpha_j T_j\left|z_i-z_j\right|},
+\end{equation}
+where $z_i$ denotes the depth value of the $i$-th primitive.
+The loss drives Gaussian primitives to collapse into tight clusters aligned with surface geometry and enhances depth coherence.
+
+\subsubsection{Normal-Depth Consistency Loss}
+This loss enforces geometric coherence by aligning Gaussian primitive normals with surface geometry derived from depth gradients:
+\begin{equation}
+    \mathcal{L}_n = \sum_{i}{\alpha_i T_i (1 - n_i^T N)}
+\end{equation} 
+where $n_i$ is the normal vector of $i$-th primitive and $N$ is the surface normal at the median of intersection $p_s$ estimated from gradient of depth map:
+\begin{equation}
+    N = \frac{\nabla_x p_s \times \nabla_y p_s}{\lVert\nabla_x p_s \times \nabla_y p_s\rVert}.
+\end{equation}
+
+\subsubsection{First-order edge aware smoothing loss}
+We use edge-aware smoothing constraints to enhance spatial coherence while preserving structural edges for surface normal, albedo, and roughness predictions. These losses minimize the gradient of each feature and relax smoothing constraints at image edges:
+\begin{equation}
+    \mathcal{L}_{\{n,a,r\}s} = \lVert \nabla\mathcal{\{N,A,R\}} \rVert \exp(-\lVert \nabla \mathcal{C}_{gt} \rVert),
+\end{equation}
+where $\mathcal{N}$, $\mathcal{A}$, and $\mathcal{R}$ are rendered normal, albedo, and roughness map, respectively and $\mathcal{C}_{gt}$ is the ground truth training image.
+
+\subsubsection{Sparsity loss} 
+The sparsity loss drives Gaussian's opacity towards $0$ or $1$:
+\begin{equation}
+    \mathcal{L}_s = \frac{1}{\left|\alpha\right|} \sum_{\alpha_i}{\left[\log(\alpha_i) + \log(1 - \alpha_i)\right]}
+\end{equation}
+It collapses the spatial distribution of Gaussian primitives into thin surface-aligned layers and accelerates ray tracing by reducing hits and sorting via early termination.
+
+\subsubsection{Light prior loss}
+The light prior loss enforces neutral white illumination in diffuse rendering.
+It constrains the per-channel average intensities $\bar{c}_i$ of estimated lighting:
+\begin{equation}
+    \mathcal{L}_{light} = \frac{1}{3} \sum_{i=1}{3}{\left| \bar{c}_i - \frac{1}{3} \sum_{j=1}{3} \bar{c}_j \right|}
+\end{equation}
+
+\subsection{2D Gaussian Ray Tracer} \label{appx:2dgrt}
+We implemented 2D Gaussian ray tracer using Pytorch CUDA extensions and OptiX~\citep{parker2010optix} following ~\citet{moenne20243dgrt} and ~\citet{gu2024irgs}. We adopt a simpler BVH construction with two triangles encapsulating the 2D Gaussian primitives from ~\citet{xie2024envgs}, reducing the BVH update on each training iteration from 3ms to 2ms.
+The Gaussian response is achieved by analytically calculating the intersection point $p$ between the flat 2D Gaussian primitive with the center $\mu$ and normal $n$ and the ray with origin $o$ and direction $d$ as below:
+\begin{equation}
+    p = \left(  \frac{n\cdot (\mu- d)}{n\cdot d}  \right)d + o.
+\end{equation}
+Such formulation is identical to the one that of the 2DGS~\cite{huang20242dgs} rasterizer, ensuring consistent Gaussian response between the rasterizer and the ray tracer.
+
+To reduce the computation of depth-sorting ray-traced Gaussians, we utilize any-hit program to gather $k$ Gaussians within the buffer. Once the buffer is full, we sort the gathered Gaussians by depth, and accumulate the radiance and trasmittance based on Eq.~\ref{eq:2dgs-raster}. The process repeats to gather the next $k$ Gaussians until all ray-traced Gaussians are accumulated or the transmittance reaches the threshold. We use buffer of K=16 for sorting Gaussians per ray, and terminate the tracing when with the transmittance threshold of 0.03. For differentiability, we re-cast the rays to gather the same set of Gaussians, and analytically calculate the gradients.
+
+
+\subsection {Additional Training Details} \label{appx:train_details}
+We use learning rates of 0.005, 0.005, 0.01 for albedo, roughness, and cubemap, respectively, and other hyperparameters following the configuration of 2DGS~\citep{huang20242dgs}.
+We represent the optimizable environment map as cubemap with a resolution of 32.
+The first initailize stage is trained for 40K iterations, with loss weight hyperparameters $\lambda_d,~\lambda_n,~\lambda_{ns},~\lambda_{s}$ as 1000, 0.05, 0.02, and 0.05, respectively. 
+The inverse rendering stage is trained for 20K iterations, with loss weight hyperparameters $\lambda_{as},~\lambda_{rs},~\lambda_{light}$ as 0.2, 0.1, and 0.01, respectively. 
+After the initialization stage, we reinitialize the albedo, roughness, and cubemap. Then, we start the inverse rendering stage with the same learning rate depicted above. For the finetuning stage, we set the same learning rate only for the spherical harmonics coefficients.
+
+\subsection{Rendering and Relighting with Split-sum Approximation}
+Split-sum approximation is a technique for efficiently computing indirect illumination in physically based rendering.
+By decomposing the complex specular BRDF integral into two separable terms on Eq.~\ref{eq:rend_eq}, it avoids the computational burden of Monte Carlo sampling while preserving visual fidelity. We divide the light transport into diffuse $L_d$ and specular $L_s$ components each and approximate the specular light transport as below:
+\begin{equation}
+    L_s(\omega_o)\approx \int_{\Omega}{f_s(\omega_i, \omega_o)(\omega_i \cdot N)d\omega_i}\cdot \int_{\Omega}{L_i(\omega_i)D(\omega_i, \omega_o)(\omega_i \cdot N)d\omega_i}.
+\end{equation}
+This precomputation allows the specular contribution to be efficiently estimated at runtime by sampling the pre-filtered environment map (using the reflection vector and roughness) and the BRDF LUT.
+
+Diffuse radiance $L_d$ is computed more directly as the product of the surface's diffuse reflectance (albedo) and the total incoming diffuse light. The latter is also precomputed by convolving the environment map with a cosine lobe to create an irradiance map.
+
+We apply the split-sum approximation for the initialization stage to easily approximate the estimate of physically-rendered outgoing radiance $L_{pbr}$ on each Gaussian primitive. For relighting, we apply the split-sum approximation to calculate the incident indirect illumination $L_{ind}$ from the traced secondary ray using the ray-traced surface position, normal, albedo, and roughness values. The achieved $L_{ind}$ is used for relighting integrated with the traced visibility $V$ and the queried direct light $L_{dir}$.
+
+\section{Comaparison on Relighting Performance and Rendering Cost}
+
+\noindent
+On table~\ref{tab:relighting_cost}, we report relighting performance using three configurations:
+(1) Gaussian ray tracing that estimates indirect radiance using the PBR split-sum approximation (PBR split-sum),
+(2) Gaussian ray tracing that uses indirect radiance predicted by fine-tuned surfels (PBR fine-tuned), and
+(3) direct rasterization with fine-tuned surfel radiances (Surfel fine-tuned).
+While fine-tuning introduces a slight quality drop, it enables the surfel radiances to adapt to new lighting conditions and act as physically consistent indirect illumination sources, all while achieving substantially faster rendering speeds than competing approaches. We also provide qualitative comparisons between the three configurations in Figure~\ref{fig:finetune_res}.
+
+\begin{table}[h!]
+\centering
+\caption{Relighting Performance and Rendering cost during relighting on TensoIR dataset.}
+\label{tab:relighting_cost}
+\resizebox{0.5\linewidth}{!}{
+\begin{tabular}{l|ccc|c}
+\hline
+Method & \multicolumn{3}{c|}{Relight} & Rendering \\
+ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & ms \\
+\hline
+IRGS & 29.91 & 0.935 & 0.076 & 1090 \\
+SVG-IR & 31.10 & 0.946 & 0.056 & 82.48 \\
+\hline
+PBR split-sum & 32.09 & 0.953 & 0.048 & 38.64 \\
+PBR finetuned & 31.59 & 0.952 & 0.049 & 38.29 \\
+Surfel finetuned & 31.41 & 0.948 & 0.052 & 5.902\\
+\hline
+\end{tabular}
+}
+\end{table}
+
+\section{Visual Comparison on Illumination Components}
+We provide additional visual comparisons on ``hotdog" and the ``lego" scene from the TensoIR dataset~\citep{jin2023tensoir} in Figure~\ref{fig:supp1} and Figure~\ref{fig:supp2}. 
+We visualize illumination components including incident direct and indirect radiances, and their rendered results on the datasets along with Gaussian-based methods IRGS~\citep{gu2024irgs} and SVG-IR~\citep{sun2025svgir} to compare our realistic indirect illumination. The components are the mean value of the samples during the Monte Carlo rendering. Our method provides realistic indirect illumination that maintains the fine details of inter-reflecting surfaces, while the IRGS~\citep{gu2024irgs} often overestimates the intensity of the indirect radiance and SVG-IR~\citep{sun2025svgir} often underestimates the intensity of indirect radiance due to the lack of physical guidance for indirect radiances on unobserved views.
+
+\begin{figure}[h]
+\centering
+\includegraphics[trim=0cm 0cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_tir_hotdog_illumination.pdf}
+\caption{
+Qualitative comparison on illumination components on the ``hotdog" scene of TensoIR dataset. Best viewed in zoom.
+}\label{fig:supp1}
+\end{figure}
+
+\begin{figure*}[h]
+\centering
+\includegraphics[trim=0cm 0cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_tir_lego_illumination.pdf}
+\caption{
+Qualitative comparison on illumination components on the``lego" scene of TensoIR dataset. Best viewed in zoom.
+}\label{fig:supp2}
+\end{figure*}
+
+\clearpage
+
+\section{Additional Visual Comparison on Benchmark Datasets} \label{appx:additional_results}
+We provide additional visual comparisons on ``armadillo" scene from the TensoIR~\citep{jin2023tensoir} dataset, and all the scenes from the Synthetic4Relight dataset from Figure~\ref{fig:supp3} to ~\ref{fig:supp7}. 
+For the TensoIR dataset, we deliver comparison on novel-view synthesis (NVS), normal reconstruction, albedo reconstruction and relighting with Gaussian-based methods IRGS~\citep{gu2024irgs} and SVG-IR~\citep{sun2025svgir}, and NeRF-based method TensoIR~\citep{jin2023tensoir}.
+For the Synthetic4Relight dataset, we deliver comparison on novel-view synthesis (NVS), albedo reconstruction, roughness reconstruction, and relighting with Gaussian-based methods R3DG~\citep{gao2024r3dg}, IRGS~\citep{gu2024irgs} and SVG-IR~\citep{sun2025svgir}. 
+
+
+\begin{figure*}[ht!]
+\centering
+\includegraphics[trim=0cm 0cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_tir_armadillo_qualitative.pdf}
+\caption{
+Qualitative comparison on NVS, albedo reconstruction, normal reconstruction,  and relighting on the ``armadillo" scene of the TensoIR dataset. Best viewed in zoom.
+}\label{fig:supp3}
+\end{figure*}
+
+\begin{figure*}[ht!]
+\centering
+\includegraphics[trim=0cm 0cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_s4r_jugs_qualitative.pdf}
+\caption{
+Qualitative comparison on NVS, albedo reconstruction, roughness reconstruction,  and relighting on the ``jugs" scene of the Synthetic4Relight dataset. Best viewed in zoom.
+}\label{fig:supp4}
+\end{figure*}
+
+\begin{figure*}[ht!]
+\centering
+\includegraphics[trim=0cm 0cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_s4r_airbaloons_qualitative.pdf}
+\caption{
+Qualitative comparison on NVS, albedo reconstruction, roughness reconstruction,  and relighting on the ``air baloons" scene of the Synthetic4Relight dataset. 
+Best viewed in zoom.
+}\label{fig:supp6}
+\end{figure*}
+
+
+\begin{figure*}[ht!]
+\centering
+\includegraphics[trim=0cm 0cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_s4r_chair_qualitative.pdf}
+\caption{
+Qualitative comparison on NVS, albedo reconstruction, roughness reconstruction,  and relighting on the ``chair" scene of the Synthetic4Relight dataset. Best viewed in zoom.
+}\label{fig:supp7}
+\end{figure*}
+
+\clearpage
+
+\section{Evaluation of Indirect Illumination}
+\label{sec:our_dataset}
+
+
+Current inverse rendering benchmarks, including TensoIR~\cite{jin2023tensoir}, Synthetic4Relight~\cite{zhang2022invrender}, and Stanford-ORB~\cite{kuang2023stanfordorb}, do not provide ground truth (GT) for indirect illumination for quantitative and qualitative evaluation. To address this limitation, we generated a new evaluation dataset with explicit GT Indirect Illumination. We utilized the original Blender files from the TensoIR dataset to generate high-fidelity ground truth. We used Blender Cycles path tracing engine to render the indirect illumination pass along with the original render pass. To ensure noise-free references, especially for indirect illumination, we set the sampling rate to 256 spp and applied the OIDN denoiser [3]. This allows direct quantitative evaluation of the indirect illumination components. We trained our model and the ablation model discarding the radiometric consistency loss (Ours w/o $\mathcal{L}_{rad}$) using the same hyperparameters described in the paper. We also trained two baselines, IRGS and SVG-IR, for comparison. 
+
+Table \ref{tab:indirect_eval} presents the quantitative comparison against baselines (IRGS, SVG-IR) and our ablation model on our new dataset. Our method significantly outperforms all baselines in indirect illumination reconstruction, confirming that our method accurately models the physical transport of indirect light. Our accurate indirect illumination leads to superior performance in most other metrics. When radiometric consistency is removed (Ours w/o $\mathcal{L}_{rad}$), the indirect PSNR drops significantly, showing that the performance gain comes from our proposed framework utilizing radiometric consistency, which effectively supervises indirect radiance from unobserved views.
+
+We also provide qualitative comparisons in Figure~\ref{fig:ind_all}. As shown, our method faithfully reconstructs indirect illumination compared to baseline models and our ablation model. Overall, our method produces indirect illumination closest to the ground truth, while IRGS produces overestimated intensity, and SVG-IR tends to underestimate the intensity of the indirect radiances. Similar phenomena can also be observed in the qualitative results in Figures~\ref{fig:supp1} and \ref{fig:supp2} of our paper. Our ablation model (Ours w/o $\mathcal{L}_{rad}$) tends to produce white blurs on inter-reflecting regions compared to our method due to the lack of supervision on unseen views. Finally, we provide additional qualitative comparisons of indirect illumination during relighting in Figure~\ref{fig:ind_hotdog_relight}, where our method produces more realistic, accurate indirect illumination than the baseline models.
+
+\begin{table}[h]
+\centering
+\caption{Quantitative comparison against baselines (IRGS, SVG-IR) and our ablation model on our new dataset. Our method significantly outperforms all baselines in indirect illumination reconstruction.}
+\label{tab:indirect_eval}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|ccc|ccc|c|ccc}
+\toprule
+\multirow{2}{*}{\textbf{Method}} & \multicolumn{3}{c|}{\textbf{NVS}} & \multicolumn{3}{c|}{\textbf{Indirect Illumination}} & \textbf{Geometry} & \multicolumn{3}{c}{\textbf{Albedo}} \\ \cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-8} \cmidrule(lr){9-11} 
+ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & Normal MAE $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ \\ \midrule
+IRGS & 35.0982 & 0.9660 & 0.0436 & 24.2219 & 0.8792 & 0.1092 & 4.1835 & 30.0931 & \textbf{0.9521} & 0.0752 \\
+SVG-IR & 36.9634 & 0.9786 & 0.0266 & 30.9747 & 0.9134 & 0.0843 & 4.2624 & 29.7354 & 0.9309 & 0.0822 \\ \midrule
+Ours w/o $\mathcal{L}_{rad}$ & 36.3471 & 0.9764 & 0.0276 & 30.0954 & 0.9161 & 0.0752 & 3.8332 & 30.3425 & 0.9470 & 0.0760 \\
+\textbf{Ours} & \textbf{37.8519} & \textbf{0.9822} & \textbf{0.0212} & \textbf{32.8832} & \textbf{0.9266} & \textbf{0.0726} & \textbf{3.6048} & \textbf{30.6224} & 0.9502 & \textbf{0.0744} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 0cm 8cm 0cm,clip,width=\textwidth]{figures_cam/appx_ours_all_indirect.pdf}
+\caption{
+Qualitative comparison on novel-view synthesis and indirect illumination on our dataset. Best viewed in zoom.
+}\label{fig:ind_all}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 3.5cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_ours_hotdog_relight.pdf}
+\caption{
+Qualitative comparison on indirect illumination for four different lighting conditions on the ``hotdog" scene of our dataset. Best viewed in zoom.
+}\label{fig:ind_hotdog_relight}
+\end{figure}
+
+
+\clearpage
+
+\section{Ablation Studies on Radiometric Consistency}
+
+
+In this section, we discuss the contributions of the two main components of our framework, differentiable Gaussian ray tracing and supervision on unobserved (\ie~unseen) direction.
+
+\subsection{Radiometric Consistency and Differentiable Gaussian Ray Tracing}
+
+The primary challenge in applying radiometric consistency to existing GS-based inverse rendering is that existing pipelines cannot dynamically query surfel radiances as indirect radiances during optimization. Existing pipelines employ point-based ray tracing or baked volumes, which precompute indirect radiance from NVS-pretrained Gaussian primitives in a non-differentiable manner. These precomputed values remain fixed during the optimization. When these values do not reflect updated Gaussian attributes, the supervision signal from radiometric consistency may become inconsistent. Our framework addresses this issue by employing differentiable Gaussian ray tracing to query indirect radiance for sampled surfels at every iteration. 
+
+We further conducted ablation studies to show how our framework enhances the contribution of radiometric consistency in Gaussian-based inverse rendering. Starting from the model initialized with our method, we trained three ablation models using different methods for querying indirect radiances and rendering, while utilizing our radiometric consistency loss during inverse rendering optimization.
+\begin{itemize}
+\item ``Split-sum": Applies split-sum approximation to calculate physically-based radiance 
+ during the inverse rendering optimization, which does not involve indirect illumination.
+ 
+\item ``RT precompute": Applies Monte Carlo estimate (Eq.(8)) to calculate 
+ and precomputes indirect radiances via ray tracing, freezing the indirect illumination estimate during the optimization.
+ 
+\item ``RT w/o diff.": Dynamically updates indirect radiances via ray tracing during optimization, but without updating through ray-traced surfels by detaching the gradient on the ray-traced results.
+\end{itemize}
+
+The quantitative results of the three ablation models and our method are depicted in Table~\ref{tab:ablation_rc}. ``Split-sum" shows severe degradation in normal, albedo, and relighting accuracy due to the lack of illumination effects from surfels. ``RT Precompute" shows enhanced normal, albedo, and relighting accuracy by utilizing precomputed indirect illumination, but yields the lowest novel-view synthesis performance among all methods. While ``RT w/o Diff" improves overall performance through dynamic updates to these values, it still falls short of our method across all metrics. Ours method achieves the best performance across all metrics, demonstrating that the fully differentiable self-correcting feedback loop is essential for robust disentanglement.
+
+\begin{table}[h]
+    \centering
+    \caption{\textbf{Ablation study on radiometric consistency strategies.} We compare our method with baselines using different indirect illumination handling. Best results are highlighted in \textbf{bold}.}
+    \label{tab:ablation_rc}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{l|ccc|c|ccc|ccc}
+    \toprule
+    \multirow{2}{*}{\textbf{Method}} & \multicolumn{3}{c|}{\textbf{NVS}} & \textbf{Geometry} & \multicolumn{3}{c|}{\textbf{Albedo}} & \multicolumn{3}{c}{\textbf{Relighting}} \\
+     & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & Normal MAE $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ \\
+    \midrule
+    Split-sum & 36.659 & 0.9800 & \textbf{0.0254} & 4.0066 & 27.471 & 0.9339 & 0.0828 & 28.816 & 0.9371 & 0.0575 \\
+    RT Precompute & 35.547 & 0.9728 & 0.0332 & 3.7138 & 30.523 & 0.9481 & 0.0750 & 31.965 & 0.9516 & 0.0496 \\
+    RT w/o Diff. & 37.252 & 0.9789 & 0.0275 & 3.6946 & 30.673 & 0.9507 & 0.0732 & 32.050 & 0.9524 & 0.0484 \\
+    \midrule
+    \textbf{Ours} & \textbf{37.858} & \textbf{0.9801} & 0.0266 & \textbf{3.6889} & \textbf{31.048} & \textbf{0.9523} & \textbf{0.0719} & \textbf{32.092} & \textbf{0.9533} & \textbf{0.0478} \\
+    \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\subsection{Supervision on Unobserved Direction}
+
+To further support our interpretation that the radiometric consistency supervises unseen directions, we conducted an additional ablation where we train both “Ours” and “Ours w/o $\mathcal{L}_{rad}$
+” on only 50\% and 25\% of the randomly subsampled training views of our new dataset on Appendix~\ref{sec:our_dataset}. The numerical results on NVS and indirect illumination reconstruction performance are in Table~\ref{tab:ablation_view}. We have denoted the performance drop relative to the full training view (100\%) on the right side of the metrics. NVS metrics degrade for both methods when fewer views are used. However, when using 25\% of the training views, indirect illumination reconstruction with our model remains nearly unchanged (-0.17dB), whereas the ablation shows a significant drop in indirect PSNR (-2.21dB). This indicates that when the camera viewpoint is limited, radiometric consistency still provides effective supervision that cannot be provided by NVS alone.
+
+\begin{table}[h]
+    \centering
+    \caption{\textbf{Ablation study on training view scarcity.} We report NVS and Indirect PSNR metrics across different subsets of training views. Values in parentheses denote the performance drop relative to the 100\% setting.}
+    \label{tab:ablation_view}
+    \resizebox{0.6\linewidth}{!}{%
+    \begin{tabular}{l|cc|cc}
+    \toprule
+    \multirow{2}{*}{\textbf{Train views}} & \multicolumn{2}{c|}{\textbf{NVS PSNR}} & \multicolumn{2}{c}{\textbf{Indirect PSNR}} \\
+    \cmidrule(lr){2-3} \cmidrule(lr){4-5}
+     & \textbf{Ours} & \textbf{Ours w/o $\mathcal{L}_{rad}$} & \textbf{Ours} & \textbf{Ours w/o $\mathcal{L}_{rad}$} \\
+    \midrule
+    100\% & 37.85 & 36.35 & 32.88 & 30.10 \\
+    50\%  & 37.54 \small{(-0.31)} & 35.81 \small{(-0.54)} & 32.79 \small{(-0.09)} & 29.15 \small{(-0.95)} \\
+    25\%  & 36.79 \small{(-1.06)} & 34.65 \small{(-1.70)} & 32.71 \small{(-0.17)} & 27.89 \small{(-2.21)} \\
+    \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\clearpage
+
+\section{Ablation Study on Hyperparameters $N_g$ and $N_s$}
+
+\subsection{Analysis on TensoIR dataset}
+
+We evaluated the performance impact of two key hyperparameters on the TensoIR dataset: the number of surfels sampled for radiometric consistency ($N_g$) and the number of incident ray samples ($N_s$) per surfel.
+
+First, we varied $N_g$ from $1024$ to $8192$ while keeping $N_s$ fixed at 64. As shown in Table \ref{tab:ablation_ng}, increasing $N_g$ generally improves reconstruction quality across all tasks and metrics. This improvement is attributed to the radiometric consistency loss supervising a larger number of surfels per iteration. Notably, $N_g$ does not impact the rendering cost during inference, as it strictly controls the number of surfels supervised during the optimization step.
+
+\begin{table}[h]
+\centering
+\caption{Ablation study on the number of surfels ($N_g$) for radiometric consistency. We vary $N_g$ while fixing $N_s=64$. Increasing $N_g$ improves quality without affecting rendering cost.}
+\label{tab:ablation_ng}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|ccc|c|ccc|ccc|c}
+\toprule
+\multirow{2}{*}{$N_g$} & \multicolumn{3}{c|}{\textbf{NVS}} & \textbf{Geometry} & \multicolumn{3}{c|}{\textbf{Albedo}} & \multicolumn{3}{c|}{\textbf{Relight}} & \textbf{Render} \\ \cmidrule(lr){2-4} \cmidrule(lr){5-5} \cmidrule(lr){6-8} \cmidrule(lr){9-11} \cmidrule(lr){12-12}
+ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & Normal MAE $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & (ms) \\ \midrule
+1024 & 37.8206 & 0.9799 & 0.0268 & 3.6900 & 30.9137 & 0.9518 & 0.0730 & 32.0569 & 0.9529 & 0.0481 & 38.5 \\
+2048 (Ours) & 37.8580 & 0.9801 & 0.0266 & 3.6889 & 31.0479 & 0.9521 & 0.0721 & 32.0920 & 0.9533 & 0.0478 & 38.6 \\
+4096 & 37.8707 & 0.9802 & 0.0264 & 3.6852 & 31.0495 & 0.9522 & 0.0721 & 32.1112 & 0.9532 & 0.0478 & 38.7 \\
+8192 & 37.8799 & 0.9802 & 0.0263 & 3.6834 & 31.0507 & 0.9523 & 0.0720 & 32.1294 & 0.9533 & 0.0477 & 38.5 \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Next, we analyzed the effect of $N_s$ ranging from $16$ to $128$ with $N_g$ fixed at $2048$. Table \ref{tab:ablation_ns} demonstrates that reconstruction quality improves as $N_s$ increases up to $64$. However, increasing $N_s$ further to $128$ yields diminishing returns, and in some tasks (e.g., NVS and Relighting), performance slightly drops. This suggests that the additional ray samples beyond this point do not significantly resolve the variance in Monte Carlo integration for the given capacity. regarding efficiency, the rendering cost scales with $N_s$ due to the additional computation required for the Monte Carlo estimate of $L_G^{PBR}$. However, the rendering cost remains manageable even at $N_s=128$, achieving 58.3 ms per frame ($\sim$17.2 fps).
+
+\begin{table}[h]
+\centering
+\caption{Ablation study on the number of secondary ray samples ($N_s$). We vary $N_s$ while fixing $N_g=2048$. Performance saturates around $N_s=64$.}
+\label{tab:ablation_ns}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|ccc|c|ccc|ccc|c}
+\toprule
+\multirow{2}{*}{$N_s$} & \multicolumn{3}{c|}{\textbf{NVS}} & \textbf{Geometry} & \multicolumn{3}{c|}{\textbf{Albedo}} & \multicolumn{3}{c|}{\textbf{Relight}} & \textbf{Render} \\ \cmidrule(lr){2-4} \cmidrule(lr){5-5} \cmidrule(lr){6-8} \cmidrule(lr){9-11} \cmidrule(lr){12-12}
+ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & Normal MAE $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & (ms) \\ \midrule
+16 & 37.4199 & 0.9792 & 0.0275 & 3.7174 & 30.8656 & 0.9505 & 0.0735 & 32.1684 & 0.9518 & 0.0494 & 16.2 \\
+32 & 37.8125 & 0.9799 & 0.0268 & 3.6979 & 30.9014 & 0.9510 & 0.0730 & 32.1537 & 0.9528 & 0.0483 & 22.6 \\
+64 (Ours) & 37.8707 & 0.9802 & 0.0264 & 3.6852 & 31.0479 & 0.9521 & 0.0721 & 32.1112 & 0.9532 & 0.0478 & 38.6 \\
+128 & 37.6548 & 0.9798 & 0.0268 & 3.6821 & 30.9563 & 0.9512 & 0.0728 & 31.9768 & 0.9526 & 0.0480 & 58.3 \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Rendering Efficiency on Large-Scale Scenes (MipNeRF360)}
+
+
+We further provide analysis on MipNeRF360~\citep{barron2022mipnerf360} dataset to evaluate the rendering cost in complex, scene-level environments. Qualitative results corresponding to this analysis are provided in Figure~\ref{fig:mipnerf_res}. 
+
+We further investigated the computational cost by varying $N_g$ from $1024$ to $16384$ while keeping $N_s$ fixed at 64 (Table \ref{tab:mipnerf_ng}). Consistent with the analysis on the TensoIR dataset, varying $N_g$ has a negligible impact on the rendering cost.
+
+\begin{table}[h]
+\centering
+\caption{Rendering cost analysis on MipNeRF360 with varying $N_g$. We fix $N_s=64$. Consistent with TensoIR, $N_g$ does not significantly affect rendering speed.}
+\label{tab:mipnerf_ng}
+\resizebox{0.75\textwidth}{!}{%
+\begin{tabular}{l|c|cccc}
+\toprule
+\textbf{$N_g$} & \textbf{Average (ms)} & \textbf{Bonsai (ms)} & \textbf{Counter (ms)} & \textbf{Kitchen (ms)} & \textbf{Room (ms)} \\ \midrule
+1024 & 81.23 & 77.37 & 72.38 & 86.81 & 88.43 \\
+2048 (Ours) & 81.40 & 77.78 & 72.95 & 84.29 & 90.56 \\
+4096 & 81.69 & 78.87 & 72.19 & 85.28 & 90.41 \\
+8192 & 81.53 & 77.75 & 73.34 & 85.22 & 89.82 \\
+16384 & 81.86 & 77.75 & 73.24 & 86.08 & 90.38 \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Finally, we analyzed the effect of the number of incident ray samples ($N_s$) on rendering time, varying $N_s$ from 16 to 64 with $N_g$ fixed at 2048 (Table \ref{tab:mipnerf_ns}). As shown, the rendering cost scales with $N_s$. This indicates that while larger scenes increase the baseline computational load, the rendering speed can be effectively controlled by adjusting $N_s$. Although reducing $N_s$ improves speed, it may trade off rendering quality. However, given that increasing $N_g$ improves quality without computational overhead, our method can scale to larger scenes while maintaining efficiency by strategically balancing $N_g$ and $N_s$.
+
+\begin{table}[h]
+\centering
+\caption{Rendering cost analysis on MipNeRF360 with varying $N_s$. We fix $N_g=2048$. Reducing $N_s$ significantly decreases rendering time, allowing for trade-offs between speed and quality.}
+\label{tab:mipnerf_ns}
+\resizebox{0.73\textwidth}{!}{%
+\begin{tabular}{l|c|cccc}
+\toprule
+\textbf{$N_s$} & \textbf{Average (ms)} & \textbf{Bonsai (ms)} & \textbf{Counter (ms)} & \textbf{Kitchen (ms)} & \textbf{Room (ms)} \\ \midrule
+16 & 24.57 & 23.49 & 23.86 & 26.07 & 24.85 \\
+32 & 43.43 & 42.00 & 39.32 & 47.31 & 45.10 \\
+64 (Ours) & 81.40 & 77.78 & 72.95 & 84.29 & 90.56 \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 10cm 4cm 0cm,clip,width=\textwidth]{figures_cam/appx_mipnerf_indoor.pdf}
+\caption{
+Qualitative results on the MipNeRF360 dataset. Best viewed in zoom.
+% supp1
+}\label{fig:mipnerf_res}
+\end{figure}
+
+\clearpage
+
+\section{Additional Analysis on the Initialization Strategy}
+
+We compared our initialization strategy against NVS-based initialization methods. We define ``NVS Init." as a model utilizing NVS pre-training for initialization followed by our full inverse rendering optimization. Additionally, we evaluated ``NVS Init. w/o $\mathcal{L}_{rad}$", where the radiometric consistency loss is removed throughout both the initialization and the subsequent optimization stages.
+
+Table \ref{tab:init_ablation} summarizes the quantitative results. The ``NVS Init. w/o $\mathcal{L}_{rad}$" baseline exhibits the lowest performance across all tasks, highlighting the necessity of radiometric supervision. While introducing radiometric consistency after NVS pre-training (``NVS Init.") improves albedo and relighting quality, it still falls short of our method. Notably, even when our method is trained without radiometric consistency during the main optimization phase (``Ours w/o $\mathcal{L}_{rad}$"), it outperforms the full NVS-initialized model in albedo reconstruction. This suggests that enforcing physical constraints from the start is crucial for robust disentanglement.
+
+\begin{table}[h]
+\centering
+\caption{Ablation study on initialization strategies. We compare our initialization (Ours) against NVS-based initialization baselines. ``NVS init." denotes NVS pre-training followed by our standard optimization. ``during IR" refers to the inverse rendering optimization stage.}
+\label{tab:init_ablation}
+\resizebox{0.7\textwidth}{!}{%
+\begin{tabular}{l|ccc}
+\toprule
+\textbf{Method} & \textbf{NVS PSNR} $\uparrow$ & \textbf{Albedo PSNR} $\uparrow$ & \textbf{Relight PSNR} $\uparrow$ \\ \midrule
+NVS init. + $\lambda_{\text{rad}}=0$ during IR & 35.70 & 30.31 & 31.51 \\
+NVS init. & 37.43 & 30.34 & 31.66 \\
+Ours w/o $\mathcal{L}_{rad}$ ($\lambda_{\text{rad}}=0$ during IR) & 35.82 & 30.82 & 31.69 \\
+\textbf{Ours} & \textbf{37.86} & \textbf{31.05} & \textbf{32.09} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+We further analyze the convergence behavior and qualitative results in Figure~\ref{fig:ablation_init}. As shown in the convergence plot (left of Figure~\ref{fig:ablation_init}), our initialization leads to substantially faster and more stable convergence of the radiometric consistency loss $\mathcal{L}_{rad}$, whereas standard NVS initialization results in higher and noisier residuals. This demonstrates that conventional NVS initialization places the surfels into a suboptimal orientation that is misaligned with the physical decomposition required for inverse rendering with radiometric consistency. Qualitatively (right of Figure~\ref{fig:ablation_init}), NVS pre-training causes the model to misinterpret geometric cues, leading to shadows baked into the geometry (red arrows) and inter-reflections merged into the albedo (blue arrows). In contrast, our initialization preserves physical priors from the beginning, enabling enhanced geometry reconstruction and a cleaner separation of inter-reflection effects.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 2cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_ablation_init.pdf}
+\caption{
+Ablation study of our initialization method on the ``hotdog" scene of TensoIR dataset.
+% supp1
+}\label{fig:ablation_init}
+\end{figure}
+
+\clearpage
+
+\section{Environment Map Reconstruction on Benchmark Datasets}
+
+We visualized the optimized environment maps from the TensoIR~\citep{jin2023tensoir} and Synthetic4Relight~\citep{zhang2022invrender} datasets and compared them with baseline methods and the Ground Truth (GT) in Figures~\ref{fig:env_tensoir} and \ref{fig:env_s4r}. Our method consistently recovers environment maps that are visually closest to the ground truth environment map, reflecting the benefit of our radiometric consistency, leading to robust disentanglement of illumination for inverse rendering. In contrast, GI-GS and GS-IR show unnatural environment maps compared to other baseline methods. Baselines relying on point-based ray tracing (R3DG and SVG-IR) often fail to disentangle base color from the environment map, such as for the scenes “hotdog” and “lego” from TensoIR, and “air balloons” from the Synthetic4Relight dataset. While IRGS uses differentiable Gaussian ray tracing, it tends to overestimate the intensity in regions that should be dark, such as the ground of the GT environment map.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 1cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_env_tir.pdf}
+\caption{
+Qualitative comparison on reconstructed environment map on TensoIR dataset. Best viewed in zoom.
+% supp1
+}\label{fig:env_tensoir}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 1cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_env_s4r.pdf}
+\caption{
+Qualitative comparison on reconstructed environment map on Synthetic4Relight dataset. Best viewed in zoom.
+% supp1
+}\label{fig:env_s4r}
+\end{figure}
+
+\clearpage
+
+\section{Additional Analysis on Finetuning-based Relighting Strategy} \label{appx:additional_finetuning}
+
+We visualize the convergence and visual progression in Figure~\ref{fig:finetune_illust}. As finetuning progresses, the image rendered by surfel radiances quickly converges towards the PBR reference (orange line, left plot). However, the quality of the PBR reference itself slightly degrades over time (blue line, left plot), due to the errors accumulated by the finetune surfel radiances that contribute as indirect illumination for physically-based rendering. Nevertheless, our method quickly adapts surfel radiances to new lighting conditions, allowing us to directly use learned surfel radiances to rasterize relighted frames. We additionally provide the corresponding visual comparisons in Figure~\ref{fig:finetune_res} of the revised paper, which demonstrates that our finetuning-based relighting method shows similar relighting quality compared to ray-traced results.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 1.5cm 0cm 0cm,clip,width=\textwidth]{figures_cam/appx_finetune.pdf}
+\caption{
+Illustrative figure on how our finetuning-based relighting adapts surfel radiances for new lighting conditions.
+% supp1
+}\label{fig:finetune_illust}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[trim=0cm 20cm 2cm 0cm,clip,width=\textwidth]{figures_cam/appx_finetune_res.pdf}
+\caption{
+Qualitative ablation study on three relighting method: 1) Gaussian ray tracing that queries indirect radiance via split-sum approximation``PBR render (Split-sum)", 2) Gaussian ray tracing that queries indirect radiance from finetuned surfels ``PBR render (Finetuned)", and 3) direct rasterization with finetuned surfel radiances ``Surfel render (Finetuned)".
+% supp1
+}\label{fig:finetune_res}
+\end{figure}
+
+While our proposed finetuning-based relighting introduces a pre-computation step compared to existing relighting pipelines, it offers advantages in terms of rendering cost and memory efficiency. We analyze the trade-off between additional finetuning cost and real-time capabilities by comparing average rendering speed and VRAM consumption on the TensoIR dataset. We compare our finetuned model against a baseline relighting method that utilizes Gaussian ray tracing for shading with varying sample counts $N_s \in \{64, 128, 256\}$. 
+
+As reported in Table~\ref{tab:efficiency}, although finetuning incurs an upfront computational cost, it eliminates the necessity of storing incident radiance for every surfel during inference. This results in significantly reduced memory usage and faster inference speeds ($\sim$5.90 ms). In contrast, baseline relighting methods demonstrate increasing rendering time and memory consumption proportional to the sample count $N$, as they require storing dense incident ray information for shading each surfel. These results suggest that our method is particularly suitable for memory-constrained environments, such as consumer-grade GPUs or edge devices, where storing dense lighting data becomes prohibitive. 
+
+\begin{table}[h]
+    \centering
+    \caption{Comparison of rendering speed and memory usage. We compare our finetuned model against the baseline relighting method with varying ray tracing sample counts ($N$). Our method achieves significantly lower rendering time and memory footprint.}
+    \label{tab:efficiency}
+    
+    \resizebox{0.8\linewidth}{!}{%
+        \begin{tabular}{l|c|cc}
+        \toprule
+        \textbf{Method} & \textbf{Sample Count ($N$)} & \textbf{Rendering (ms)} $\downarrow$ & \textbf{VRAM (MB)} $\downarrow$ \\
+        \midrule
+        \textbf{Ours (Finetuned)} & - & \textbf{5.90} & \textbf{308.2} \\
+        \midrule
+        \multirow{3}{*}{Baseline (Ray Tracing)} & 64 & 38.64 & 1512.6 \\
+         & 128 & 58.31 & 2523.3 \\
+         & 256 & 86.99 & 4589.5 \\
+        \bottomrule
+        \end{tabular}%
+    }
+\end{table}

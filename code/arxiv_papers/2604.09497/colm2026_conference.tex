@@ -1,0 +1,639 @@
+\documentclass{article}
+\usepackage[final]{colm2026_conference}
+
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage[table]{xcolor}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{arydshln}
+\usepackage{wrapfig}
+\usepackage{amsmath}
+\usepackage{nicematrix}
+\usepackage{lineno}
+
+\def\sectionautorefname{\S\!}
+\def\subsectionautorefname{\S\!}
+\def\subsubsectionautorefname{\S\!}
+
+\newcommand{\hg}[1]{\textbf{\textcolor{purple}{[TODO: #1]}}}
+\newcommand{\nb}[1]{\textbf{\textcolor{red}{#1}}}
+\newcommand{\ema}[1]{\textbf{\textcolor{blue}{#1}}}
+
+\definecolor{darkblue}{rgb}{0, 0, 0.5}
+\hypersetup{colorlinks=true, citecolor=darkblue, linkcolor=darkblue, urlcolor=darkblue}
+
+\title{BERT-as-a-Judge: A Robust Alternative to Lexical Methods for Efficient Reference-Based LLM Evaluation}
+
+\author{Hippolyte Gisserot-Boukhlef\textsuperscript{1,4} \\
+Nicolas Boizard\textsuperscript{2,4} \quad Emmanuel Malherbe\textsuperscript{1} \quad 
+\textmd{Céline Hudelot\textsuperscript{4} \quad
+Pierre Colombo\textsuperscript{3}} \\[0.5em]
+\textsuperscript{1}Artefact Research Center \quad
+\textsuperscript{2}Diabolocom \quad
+\textsuperscript{3}Cohere \\
+\textsuperscript{4}MICS, CentraleSupélec, Université Paris-Saclay
+}
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\begin{document}
+
+\ifcolmsubmission
+\linenumbers
+\fi
+
+\maketitle
+
+\begin{abstract}
+Accurate evaluation is central to the large language model (LLM) ecosystem, guiding model selection and downstream adoption across diverse use cases. In practice, however, evaluating generative outputs typically relies on rigid lexical methods to extract and assess answers, which can conflate a model’s true problem-solving ability with its compliance with predefined formatting guidelines. While recent LLM-as-a-Judge approaches mitigate this issue by assessing semantic correctness rather than strict structural conformity, they also introduce substantial computational overhead, making evaluation costly. In this work, we first systematically investigate the limitations of lexical evaluation through a large-scale empirical study spanning 36 models and 15 downstream tasks, demonstrating that such methods correlate poorly with human judgments. To address this limitation, we introduce BERT-as-a-Judge, an encoder-driven approach for assessing answer correctness in reference-based generative settings, robust to variations in output phrasing, and requiring only lightweight training on synthetically annotated question-candidate-reference triplets. We show that it consistently outperforms the lexical baseline while matching the performance of much larger LLM judges, providing a compelling trade-off between the two and enabling reliable, scalable evaluation. Finally, through extensive experimentation, we provide detailed insights into BERT-as-a-Judge’s performance to offer practical guidance for practitioners, and release all project artifacts to foster downstream adoption.
+\end{abstract}
+
+\section{Introduction}
+
+Evaluation lies at the core of the large language model (LLM) ecosystem. In recent years, considerable effort has been devoted to rigorously and fairly assessing model performance across a wide range of tasks, to guide model selection and downstream adoption \citep{liang2022helm,bommasani2021foundation}. For instruction-tuned models (optimized for human interaction and question answering), evaluation is typically conducted in zero-shot generative settings \citep{wei2022finetuned,ouyang2022training}, in which models are prompted to directly generate an answer without access to task-specific examples. 
+
+While conceptually straightforward, this setup poses two challenges for evaluation: reliably extracting the model’s predicted answer for comparison with a reference, and performing the comparison itself. The former arises from answer formatting variations, such as ``The answer is X'' versus ``Answer: X'', whereas the latter occurs when comparing outputs like ``2.00'' versus ``2\$'', both of which should be treated as equivalent. A common mitigation strategy is to enforce constrained output formats via prompting, enabling answers to be extracted with regular expressions (regex) \citep{liang2023holistic, eval-harness}, and then rely on metrics beyond exact match, such as ROUGE \citep{rouge}, BERTScore \citep{bertscore}, or Math-Verify \citep{mathverify}, thereby avoiding errors caused by formatting inconsistencies or lexical variations. Although more flexible than strict exact match, these metrics can still fail to accurately capture answer correctness, especially since models often do not strictly follow prescribed output formats, making reliable answer parsing difficult. Such deviations may stem from differences in model scale, instruction-tuning data mixtures, or alignment strategies, and can artificially deflate measured downstream performance. While formatting adherence is itself an important capability, particularly for instruction following and structured generation \citep{ouyang2022training}, it should not confound the evaluation of orthogonal competencies such as factual knowledge, mathematical reasoning, or reading comprehension \citep{mmlu,gsm8k}.
+
+Recently, LLM-as-a-Judge frameworks have emerged as a compelling alternative \citep{zheng2023judging,wang2023judgelm}. By delegating answer comparison to a separate language model, these approaches reduce dependence on rigid formatting constraints and can correctly credit semantically valid but structurally unconventional responses. However, they introduce substantial computational overhead and additional sources of variance, including sensitivity to the choice of judge model and prompt design \citep{whendoesreasoning}.
+
+\begin{center}
+\fbox{\parbox{0.95\textwidth}{%
+\textbf{Question.} How can we measure a model’s core problem-solving ability without relying on output formatting or expensive inference?
+}}
+\end{center}
+
+\paragraph{Contributions.} In this work, we make the following three contributions:
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]    
+    \item Through a comprehensive empirical study across a diverse set of models and tasks, we show that lexical evaluation exhibits weak correlation with human judgments (\autoref{sec:regex_limitations}).
+
+    \item To address this limitation, we introduce BERT-as-a-Judge, an encoder-driven approach for evaluating generative models in reference-based settings, leveraging the strength of bidirectional attention for text classification (\autoref{fig:figure_1}). We show that BERT-as-a-Judge consistently outperforms lexical evaluation and even surpasses LLM-as-a-Judge under comparable inference conditions (\autoref{sec:encoder_based_evaluation}).
+
+    \item We provide detailed insights into BERT-as-a-Judge’s performance through an extensive set of experiments, offering practical guidance for downstream applications (\autoref{sec:xp_analysis}). Additionally, we release the packaged code\footnote{\url{https://github.com/artefactory/Bert-as-a-Judge}} along with the full set of generated and annotated data, covering outputs from 36 models across 15 tasks, and open-source all fine-tuned checkpoints used in our experiments.\footnote{\url{https://hf.co/collections/artefactory/bert-as-a-judge}}
+\end{itemize}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.925\textwidth]{figures/figure_1.pdf}
+    \caption{Comparison between regex-based (lexical) evaluation and BERT-as-a-Judge. Top: illustration of both approaches with simple examples. Bottom: model rankings for four similarly sized models from different families, computed via task-wise Borda count.}
+    \label{fig:figure_1}
+\end{figure}
+
+\section{Experimental Protocol}
+
+\subsection{Answer Generation}
+\label{sec:dataset_generation}
+
+\paragraph{Tasks.}
+
+The backbone of LLM evaluation consists of tasks whose outputs can be unambiguously judged as correct or incorrect, providing an objective basis for model assessment \citep{llama3,qwen3,olmo3,eurollm22b,apertus}. In this work, we focus on three families of widely used benchmarks:
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \emph{Multiple-choice}, in which models are given a question along with a set of options: MMLU \citep{mmlu}, MMLU-Pro \citep{mmlupro}, TruthfulQA \citep{truthfulqa}, ARC-Easy/Challenge \citep{arc}, and GPQA \citep{gpqa}.
+    \item \emph{Context extraction}, where models must provide answers grounded in a given passage by citing relevant evidence: SQuAD-v2 \citep{squadv2}, HotpotQA \citep{hotpotqa}, DROP \citep{drop}, and CoQA \citep{coqa}.
+    \item \emph{Open-form mathematics}, in which models generate a final closed-form answer in free text: GSM8K \citep{gsm8k}, MATH \citep{math}, AsDiv \citep{asdiv}, AIME 24 \citep{aime24}, and AIME 25 \citep{aime25}.
+\end{itemize}
+
+\paragraph{Models.}
+We perform inference across a broad range of recent open-weight instruction-tuned model families, spanning from 135M to 70B parameters. Our study includes 36 models in total: Llama-3 (1B, 3B, 8B, 70B) \citep{llama3}, Qwen-3 (600M, 4B, 8B, 14B, 32B) \citep{qwen3}, Gemma-3 (1B, 4B, 12B, 27B) \citep{gemma3}, Falcon-3 (1B, 3B, 7B) \citep{falcon3}, Phi-4 (3.8B, 14B) \citep{phi4,phi4mini}, SmolLM-2 and 3 (135M, 360M, 1.7B, 3B) \citep{smollm2,smollm3}, OLMo-3 (7B, 32B) \citep{olmo3}, Ministral-3 (3B, 8B, 14B) \citep{ministral3}, LFM-2 (350M, 700M, 1.2B, 2.6B) \citep{ministral3}, EuroLLM (1.7B, 9B, 22B) \citep{eurollm,eurollm9b,eurollm22b}, and Apertus (8B, 70B) \citep{apertus}.
+
+\paragraph{Generation parameters.} 
+For each task-model pair, responses are produced in a zero-shot setting using greedy decoding, with a maximum generation length of 2048 tokens. For experimental purposes, models are prompted to conclude their outputs in the format ``Final answer: [answer]'' to facilitate downstream regex parsing and ensure fair comparison between model- and regex-based assessment methods.
+
+% \footnote{A detailed comparison of how different answer generation modes affect downstream performance is provided in \autoref{sec:generation_mode}.}
+
+\subsection{Labeling}
+\label{sec:labeling}
+
+\paragraph{Synthetic labeling.}
+For annotation, we employ Nemotron-Super-v1.5 \citep{nemotron} as an automatic evaluator. The model is provided with the question, the candidate answer, and the reference answer, and is asked to determine whether the candidate response is correct given the available information.\footnote{The full evaluation prompt is provided in \autoref{sec:prompting_details}.} Inference is conducted using greedy decoding in non-reasoning mode.
+
+\paragraph{Human labeling.} To validate the reliability of the synthetic labeling approach, we perform human annotation on a subset of the data. Specifically, we randomly sample instances from the generated dataset and have them independently labeled by a pool of 11 human evaluators, totaling 3,212 annotations, and resulting in an overall average agreement of 97.5\% with the synthetic labels.\footnote{Further details are provided in \autoref{sec:human_labels}.}
+
+\subsection{Evaluation Methods}
+\label{sec:evaluation_methods}
+
+\paragraph{BERT-as-a-Judge.} 
+We propose to train a BERT-style encoder model on labeled question-candidate-reference triplets constructed as described in \autoref{sec:dataset_generation} and \autoref{sec:labeling}, leveraging its bidirectional attention mechanism, which is well suited for structured text classification \citep{zhang2025bert}. We construct the training mixture from the tasks described in \autoref{sec:dataset_generation} that provide an explicit training split, namely MMLU, ARC-Easy, ARC-Challenge, SQuAD-v2, HotpotQA, GSM8K, and Math. The training dataset is constructed to balance the number of samples across task categories and models, resulting in approximately 1M synthetically labeled samples in total. We initialize the encoder from EuroBERT 210M \citep{eurobert} and fine-tune it for one epoch using binary cross-entropy. We employ a learning rate of $2 \times 10^{-5}$, following the authors’ recommendations for sequence classification, along with a 5\% warmup ratio and a linear decay schedule. Training is conducted on 8 MI250x GPUs, yielding an effective batch size of 32, taking approximately 20 GPU hours per run.
+
+\paragraph{Baselines.} 
+We compare BERT-as-a-Judge to the following baselines:
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]   
+    \item \emph{Regex:} Extracts answers using a regular expression based on the pattern ``Final answer: [answer]'' and evaluates multiple-choice tasks with exact match, context extraction with ROUGE-L \citep{rouge}, and open-form math with Math-Verify \citep{mathverify}. For answer parsing, we build on the regex rules provided by the lm-evaluation-harness framework \citep{eval-harness}, adapting them to our prompting format and the range of evaluated models.
+        
+    \item \emph{LLM-as-a-Judge:} Uses a generative language model to determine whether a candidate response matches the reference answer for a given question, following the procedure described in \autoref{sec:dataset_generation}. We evaluate three categories of generative judges: (i)~off-the-shelf instruction-tuned models, including Qwen-3 (0.6B to 14B) and Gemma-3 (1B to 27B); (ii)~a fine-tuned version of Qwen-3 0.6B, trained on the same dataset as BERT-as-a-Judge under an equivalent training FLOP budget; and (iii)~the JudgeLM family (7B, 13B, and 33B) \citep{wang2023judgelm}, a collection of models specifically optimized for generative evaluation. While JudgeLM natively produces a score from 1 to 10,\footnote{A response is considered correct if the score exceeds 5.} Qwen-3 and Gemma-3 are prompted to output either ``True'' or ``False'' to indicate whether the candidate response is correct. We consider two prompting strategies: direct assessment (denoted ``S'' for ``short'') and assessment with an intermediate reasoning step before the final prediction (denoted ``L'' for ``long'').
+        
+    \item \emph{Encoder-based approach:} Relies on a neural encoder metric to assess answer correctness. Specifically, we evaluate BLEURT-base and BLEURT-large \citep{bleurt}.
+\end{itemize}
+
+\subsection{Assessment of Evaluation Quality}
+\label{sec:assessment}
+
+\paragraph{Metric.} We assess each method by its accuracy against synthetic labels from Nemotron-Super-v1.5,\footnote{For methods producing scores between 0 and 1 (e.g., encoder models with soft probabilities), we use a default threshold of 0.5.} reflecting how well it predicts whether a given answer is correct or incorrect.\footnote{\autoref{sec:human_labels} provides a detailed analysis of the agreement between synthetic and human labels, showing that evaluating on synthetic labels does not introduce any substantial bias.}
+
+\paragraph{Benchmarks.} 
+We assess all evaluation methods on the full set of tasks introduced in \autoref{sec:dataset_generation}, including both the test splits of tasks used during encoder training (\autoref{sec:evaluation_methods}) and the tasks reserved exclusively for out-of-domain evaluation.\footnote{We also provide preliminary multilingual results on the translated version of MMLU \citep{dac2023okapi} in \autoref{sec:multilingual_results}.}
+
+\section{Limitations of Regex-Based Evaluation}
+\label{sec:regex_limitations}
+
+This section analyzes the impact of regex-based evaluation on measured downstream performance, noting discrepancies from both formatting-related parsing failures and post-parsing matching errors. Specifically, we quantify parsing failure rates across a range of models in \autoref{fig:regex_failures} and assess performance deltas relative to ground-truth labels in \autoref{tab:regex_impact}.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/regex_failures.pdf}
+    \vspace{-20pt}
+    \caption{Quantification of regex parsing failures. Values represent the failure rate, defined as the percentage of instances with unparsable outputs. Results are shown for the Llama-3, Gemma-3, and Qwen-3 model families and aggregated by task category.}
+    \label{fig:regex_failures}
+\end{figure}
+
+\paragraph{Model scale, family, and task type have a high impact on output formatting.}
+\autoref{fig:regex_failures} shows that larger models tend to produce fewer formatting errors, as illustrated by the Llama-3 models on context extraction and Qwen-3 on open-form math tasks. Model family also plays a significant role: Qwen-3 and Gemma-3 consistently achieve near-perfect formatting compliance on context extraction, whereas smaller Llama-3 models exhibit substantially higher failure rates. Task type further impacts formatting accuracy. Open-form math proves the most challenging, with Llama-3 70B generating incorrectly formatted outputs over 60\% of the time and Qwen-3 32B around 20\%, while multiple-choice and context extraction tasks are much easier, with mid- to large-scale models often achieving near-zero failure rates.
+
+\begin{table}[h]
+    \centering
+    \small
+    \input{tables/regex_impact}
+    \caption{Impact of regex-based evaluation on measured model performance. The ``$\Delta$Accuracy'' columns report the difference between regex-based and ground-truth (synthetic-label) accuracy, with values in parentheses indicating the contributions from parsing failures and post-parsing matching, respectively. The ``$\Delta$Rank'' columns show the corresponding average change in ranking across the 36 evaluated models, where greener values indicate upward rank changes and redder values indicate downward rank changes.}
+    \label{tab:regex_impact}
+\end{table}
+
+\paragraph{Regex-based evaluation distorts performance measurements.}
+\autoref{tab:regex_impact} illustrates the risks of relying on regex-based evaluation, showing substantial negative deltas in measured performance across a broad set of models. Notably, even models with high formatting compliance (e.g., Gemma-3 family on context extraction tasks) suffer from substantial underestimation, often due to overly verbose outputs that technically follow formatting rules but fail lexical matching.\footnote{More details are provided in \autoref{sec:examples}.} Overall, regex-based assessment significantly distorts leaderboard rankings; for instance, Qwen-3 32B drops 18 positions while Gemma-3 4B climbs 6 places on multiple-choice tasks, with these shifts often representing mere artifacts of formatting quirks and rigid lexical matching rather than true differences in capability.
+
+\section{Encoder-Based Evaluation}
+\label{sec:encoder_based_evaluation}
+
+In this section, motivated by the observation that regex-based evaluation fails to accurately reflect true model performance across a wide range of benchmarks (\autoref{sec:regex_limitations}), we train a BERT-as-a-Judge encoder model to assess answer correctness following the methodology described in \autoref{sec:evaluation_methods}. We then assess the proposed approach using the setup detailed in \autoref{sec:assessment} and report the results in \autoref{tab:main_results}. To further support our analysis, \autoref{tab:model_removal} reports performance for models whose outputs were excluded from the training mixture, while \autoref{fig:generator_scaling} provides a compute-aware comparison with LLM-as-a-Judge methods.
+
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/main_results}
+}
+\caption{Accuracy of evaluation methods against ground-truth labels across tasks, averaged over models. Dashed lines separate test-only tasks from tasks with an available training split. Qwen-3 and Gemma-3 models use direct assessment (S method). ``FT'' denotes the fine-tuned Qwen-3 0.6B model. Bold indicates the two highest accuracies for each task.}
+\label{tab:main_results}
+\end{table}
+
+\paragraph{BERT-as-a-Judge shows the strongest overall alignment with human judgments.}
+As shown in \autoref{tab:main_results}, our trained encoder consistently matches or surpasses the performance of off-the-shelf generative judges up to 70 times larger in size (Qwen-3 14B and Gemma-3 12B), while also outperforming a fine-tuned generative model with three times more parameters (Qwen-3 0.6B (FT)). This trend holds across all task categories, achieving near-perfect alignment on multiple-choice datasets (e.g., 99.7\% on ARC-Easy and 98.5\% on MMLU) while providing substantial gains on context extraction tasks. Furthermore, it significantly outperforms the regex baseline (e.g., +21.2\% on CoQA, +20.4\% on MATH, and +10.4\% on ARC-Challenge), whereas off-the-shelf Qwen-3 0.6B, JudgeLM, and BLEURT fail to generalize effectively across the considered tasks. These findings demonstrate that a dedicated, lightweight encoder can assess answer correctness in a highly reliable manner while maintaining high computational efficiency ($\approx$200 ms/sample on an Apple M1 CPU).
+
+\paragraph{BERT-as-a-Judge is robust to out-of-domain tasks.}
+Beyond its strong overall accuracy, the encoder-based method maintains high accuracy even on tasks excluded from the training mixture (e.g., 98.6\% on TruthfulQA, 88.1\% on CoQA, and 95.3\% on ASDiv), highlighting its strong generalization ability across the three task categories considered (\autoref{tab:main_results}).
+
+\begin{wraptable}{r}{0.45\textwidth}
+\vspace{3pt}
+\centering
+\small
+\resizebox{0.45\textwidth}{!}{
+\input{tables/model_removal}
+}
+\caption{Assessment accuracy on out-of-domain models. ``ID'' denotes training on all model outputs, while ``OOD'' excludes specific models from the training mixture. Results are aggregated by task category.}
+\label{tab:model_removal}
+\vspace{-10pt}
+\end{wraptable}
+
+\paragraph{BERT-as-a-Judge generalizes to unseen models.} 
+\autoref{tab:model_removal} shows that removing generations from specific models in the training mixture has minimal impact on downstream assessment quality for those excluded instances. This demonstrates the strong generalization ability of our approach, indicating it can be safely extended to additional model families outside the training mixture and supporting broader adoption.
+
+\paragraph{BERT-as-a-Judge achieves a Pareto-optimal accuracy-efficiency trade-off.}
+To complement the findings of \autoref{tab:main_results}, we conduct an extensive comparison with LLM-as-a-Judge methods by evaluating the Qwen-3 and Gemma-3 families across a wide range of model sizes (0.6B to 32B for Qwen-3 and 1B to 27B for Gemma-3) and inference budgets. Specifically, we consider two prompting strategies: direct assessment without intermediate reasoning tokens (``S'') and assessment with chain-of-thought tokens before the final prediction (``L''). \autoref{fig:generator_scaling} shows that our encoder matches the performance of the best-performing LLM judges in this setting, while remaining substantially less computationally expensive in terms of inference FLOPs.\footnote{Inference FLOPs are estimated using the formula from \citet{kaplan2020scaling}: FLOPs = 2 $\times$ model size (in parameters) $\times$ number of generated tokens.} Interestingly, we find that intermediate reasoning tokens do not improve LLM-based assessment accuracy, and that performance saturates around the 10B parameter scale, beyond which additional inference computation yields limited gains.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/generator_scaling.pdf}
+    \vspace{-20pt}
+    \caption{Compute-aware comparison between BERT-as-a-Judge and LLM judges from the Qwen-3 and Gemma-3 families under S and L prompting strategies.}
+    \label{fig:generator_scaling}
+\end{figure}
+
+\section{Experimental Analysis}
+\label{sec:xp_analysis}
+
+In this section, we further investigate the properties of our encoder-based evaluation method through a series of complementary analyses.
+
+\paragraph{BERT-as-a-Judge is training-efficient.} By default, we train encoder models on 1M question-candidate-reference triplets. In this experiment, we evaluate lighter configurations: 500K, 200K, and 100K samples (\autoref{fig:sample_scaling}). Remarkably, 100K training samples are sufficient to accurately evaluate multiple-choice and open-form math tasks, with no significant improvement observed beyond this point. Gains are more noticeable for context extraction, as expected, 
+\begin{wrapfigure}{r}{0.35\textwidth}
+    \vspace{2pt}
+    \centering
+    \includegraphics[width=0.35\textwidth]{figures/sample_scaling.pdf}
+    \vspace{-20pt}
+    \caption{BERT-as-a-Judge evaluation quality across different training budgets.}
+    \label{fig:sample_scaling}
+    \vspace{-10pt}
+\end{wrapfigure}
+since this task category requires more than simple candidate-reference matching and often demands understanding of the context provided by the question. Overall, with just 2 GPU hours of training (corresponding to the 100K-sample configuration), our encoder achieves a high assessment accuracy, making it well-suited for settings with limited data and computational resources.
+
+\paragraph{Combining BERT-as-a-Judge with regex offers an efficient compromise.}
+In this experiment (\autoref{tab:hybrid_approach}), we use BERT-as-a-Judge as a fallback when regex parsing fails. While it does not reach the performance of the standalone encoder, this hybrid approach substantially improves over regex alone. The results demonstrate that selectively applying the encoder can recover a significant portion of assessment accuracy while keeping computational overhead low (for example, reducing total compute by a factor of five for a model with 20\% regex failures).
+
+\begin{table}[h]
+    \centering
+    \small
+    \begin{minipage}{0.48\textwidth}
+        \centering
+        \small
+        \resizebox{\textwidth}{!}{
+        \input{tables/hybrid_approach}
+        }
+        \caption{Comparison of hybrid answer evaluation (Regex+BERT-J.) with standalone regex and BERT-as-a-Judge. Bold values indicate the highest accuracy in each row.}
+        \label{tab:hybrid_approach}
+    \end{minipage}
+    \hfill
+    \begin{minipage}{0.48\textwidth}
+        \centering
+        \small
+        \resizebox{0.87\textwidth}{!}{
+        \input{tables/question_removal}
+        }
+        \caption{Impact of including (w/ Q.) or excluding (w/o Q.) the question in the encoder training prompt. Bold values denote the highest accuracy for each task category.}
+        \label{tab:question_removal}
+    \end{minipage}
+\end{table}
+
+\paragraph{Removing the question from the prompt yields a controlled performance decrease.}
+As shown in \autoref{tab:question_removal}, omitting the question during encoder training (leaving only the candidate and reference) reduces overall assessment accuracy by removing some contextual information. However, this decrease is well-controlled across tasks. The question-free encoder still outperforms regex and remains close to the full-prompt setup, particularly on multiple-choice and open-form math tasks, while also reducing runtime due to shorter prompts and enabling application to any task with fully textual outputs, including multimodal tasks. The performance gap is slightly larger for context extraction, where the question provides critical information, underscoring the encoder’s context-aware capabilities.
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/format_robustness}
+}
+\caption{Encoder's robustness to answer formatting. ``Test Set {\scriptsize (Form.)}'' denotes test sets with formatted answers, while ``Test Set {\scriptsize (Free)}'' contains unformatted answers. ``Regex'' columns show regex-based results, and ``BERT-J. {\scriptsize (Form.)}'' and ``BERT-J. {\scriptsize (Free)}'' report accuracies for BERT-as-a-Judge encoders trained on formatted and unformatted answers, respectively. Regex results are omitted for the free-format test set, as answers cannot be reliably parsed.}
+\label{tab:format_robustness}
+\end{table}
+
+\paragraph{BERT-as-a-Judge is robust to variations in answer formatting guidelines.}
+In our core experiments, and to ensure a fair comparison with the regex baseline, we train and evaluate the encoder on answers formatted to facilitate lexical parsing (\autoref{sec:dataset_generation}). In practice, however, users may follow custom guidelines or allow free-form responses.\footnote{Further details are provided in \autoref{sec:prompting_details}.} \autoref{tab:format_robustness} shows that under cross-formatting evaluation, meaning free-to-formatted (training on free-form, evaluating on formatted answers) and formatted-to-free (the reverse), we observe a slight performance drop compared to aligned settings. Nevertheless, the encoder still substantially outperforms regex, demonstrating strong robustness to variations in answer formatting. As expected, the free-to-formatted encoder consistently outperforms the formatted-to-free variant, benefiting from exposure to a wider range of formats during training and making it the preferred choice for downstream applications.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/threshold_impact.pdf}
+    \vspace{-20pt}
+    \caption{Effect of score thresholding on BERT-as-a-Judge downstream assessment accuracy across the three task categories, averaged over all models.}
+    \label{fig:threshold_impact}
+\end{figure}
+
+\begin{wrapfigure}{r}{0.35\textwidth}
+    \vspace{-8pt}
+    \centering
+    \includegraphics[width=0.35\textwidth]{figures/calibration.pdf}
+    \vspace{-20pt}
+    \caption{Calibration analysis of BERT-as-a-Judge's soft probabilities. The blue curve corresponds to the original (unscaled) soft probabilities, while the orange curve shows the probabilities after temperature scaling ($\tau$=1.75). The grey dashed line represents perfect calibration, where predicted probabilities match the true likelihood of the label being correct.}
+    \label{fig:calibration}
+    \vspace{-20pt}
+\end{wrapfigure}
+
+\paragraph{BERT-as-a-Judge is robust to decision threshold variations.}
+Encoder classifiers output continuous sigmoid probabilities, requiring a decision threshold for discrete evaluation. While our main experiments (\autoref{sec:encoder_based_evaluation}) use a standard $0.5$ threshold, \autoref{fig:threshold_impact} demonstrates that accuracies remain remarkably stable across a broad spectrum of threshold values for all task categories. This invariance indicates strong separation between classes, enabling reliable off-the-shelf deployment without the need for task-specific threshold tuning.
+
+\paragraph{BERT-as-a-Judge is well calibrated.}
+Another desirable property of a classifier is the calibration of its soft probabilities, i.e., whether the predicted probabilities accurately reflect the true likelihood of the answer being correct. This is particularly important for confidence estimation. Empirically, calibration can be measured by grouping predictions into probability bins and comparing the average predicted probability with the empirical accuracy in each bin. A well-calibrated model should exhibit close agreement between these two quantities. \autoref{fig:calibration} shows that, while the raw soft probabilities are already reasonably calibrated, applying a modest temperature scaling ($\tau=1.75$) is sufficient to achieve near-perfect calibration.
+
+\section{Related Work}
+
+\paragraph{Traditional LLM evaluation.}
+Pretrained language models have traditionally been evaluated using log-likelihood \citep{gpt2} or few-shot generation \citep{gpt3,gopher,palm,llama1,qwen1}. With the rise of instruction-tuned models, zero-shot generative evaluation has become standard \citep{wei2022finetuned,chung2024scaling,qwen3,eurollm22b}. This paradigm typically enforces structured outputs via prompting \citep{liang2023holistic,eval-harness}, followed by rule-based comparison to references using deterministic metrics such as exact match, ROUGE \citep{rouge}, Math-Verify \citep{mathverify}, or Code-Eval \citep{codeval}, making evaluation highly sensitive to surface-level formatting.
+
+\paragraph{Model-based evaluation.}
+Both lexical parsing and matching introduce limitations in capturing semantic correctness and robustness. Lexical overlap does not guarantee semantic equivalence, motivating neural metrics such as BERTScore \citep{bertscore} and InfoLM \citep{infolm} for general text generation, as well as task-specific evaluators like COMET \citep{comet,cometkiwi,xcomet}, MetricX \citep{metricx23,metricx25}, and BLEURT \citep{bleurt}. Additionally, reliably extracting model outputs is challenging when formatting is inconsistent \citep{ifeval,ifbench}. To mitigate these issues, LLM-as-a-Judge approaches \citep{zheng2023judging,wang2023judgelm,bavaresco2025llms,prometheus,prometheus2} directly assess candidate-reference equivalence across tasks, offering greater robustness to formatting artifacts, albeit at a substantial computational cost.
+
+\section{Conclusion}
+
+In this work, we show that standard evaluation protocols often conflate a model’s underlying problem-solving ability with its compliance to formatting constraints. Across extensive experiments spanning diverse models and tasks, we demonstrate that regex-based evaluation can substantially underestimate true performance. To address this, we propose BERT-as-a-Judge, a lightweight encoder-based framework that better captures semantic correctness, aligns more closely with human judgment, and avoids the high computational cost of LLM-as-a-Judge methods, enabling efficient and more reliable evaluation.
+
+\section{Limitations and Future Work}
+
+While BERT-as-a-Judge shows strong alignment with human judgments and effectively mitigates the limitations of lexical assessment, our study focuses on a specific subset of evaluation settings, namely, English benchmarks with objectively verifiable answers, where correctness can be clearly defined.
+
+Building on these results and the existing literature, a natural next step is to broaden the scope of encoder-based evaluation toward more general-purpose settings. This includes expanding beyond fact-based and structured tasks to open-ended generation scenarios such as summarization, machine translation, code generation, and instruction following. Additionally, adapting the framework to multilingual contexts would further improve its applicability across diverse use cases. As foundation models continue to evolve toward multimodal capabilities, extending this approach to handle vision and speech inputs also presents a promising avenue. Exploring such cross-modal evaluation settings (e.g., visual question answering, image captioning, or speech-based reasoning) could help move toward a unified and efficient evaluation paradigm applicable across tasks and modalities.
+
+\clearpage
+
+\section*{Ethics Statement}
+
+In conducting this research, we recognize the critical importance of fair and reliable evaluation in the LLM ecosystem. Evaluation metrics that are closely aligned with human judgments are essential to ensure that model comparisons accurately reflect real-world capabilities across the widest possible range of tasks. At the same time, the increasing scale of model evaluation, driven by more models, longer outputs, and a growing number of benchmark tasks, can impose substantial computational costs, raising concerns about accessibility and environmental impact. Our work emphasizes the development of lightweight, encoder-based evaluation methods that maintain high correlation with human judgments while minimizing compute requirements. By prioritizing both fairness and efficiency, we aim to support responsible, reproducible, and scalable evaluation practices in the broader LLM research community.
+
+\section*{Acknowledgments}
+
+We gratefully acknowledge the ADASTRA supercomputer at CINES for its technical support and access to HPC resources (grants C1615122 and GDA2401). This work was also supported by the French government under the France 2030 program (ArGiMi project). We further thank the 11 human annotators from the Artefact Research Center, whose careful efforts were instrumental in validating the correlation between our synthetic labeling strategy and human judgments, ensuring the reliability and rigor of our evaluation results.
+
+\clearpage
+
+\bibliography{colm2026_conference}
+\bibliographystyle{colm2026_conference}
+
+\clearpage
+
+\appendix
+
+\section{Prompting Details}
+\label{sec:prompting_details}
+
+In this section, we detail how model outputs are generated for both answer generation (\autoref{tab:generation_prompts}) and answer assessment (\autoref{tab:assessment_prompt_l} , \autoref{tab:assessment_prompt_s}). For answer generation, we also describe the suffixes used to impose different formatting instructions (\autoref{tab:generation_suffices}). Throughout the main text, we use the soft configuration by default, as it allows both regex-based answer parsing and the inclusion of intermediate chain-of-thought tokens, which improve answer quality (\autoref{sec:generation_mode}). For regex parsing under both the soft and strict formatting constraints, we use the pattern ``Final answer:\textbackslash\textbackslash s*(.+)'', which provides a general and flexible mechanism for extracting the predicted answer.
+
+\begin{table}[h]
+\centering
+\small
+% \resizebox{\textwidth}{!}{
+\input{tables/generation_prompts}
+% }
+\caption{Base generation prompts for each task category.}
+\label{tab:generation_prompts}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/generation_suffices}
+}
+\caption{Generation suffixes used across task categories for all formatting strategies.}
+\label{tab:generation_suffices}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/assessment_prompt_l}
+}
+\caption{Answer assessment prompt for LLM judges, allowing intermediate token generation before the final judgment. This involves Nemotron-Super-v1.5 for label generation (\autoref{sec:labeling}) and generative judges evaluated under inference budget L (\autoref{fig:generator_scaling}).}
+\label{tab:assessment_prompt_l}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/assessment_prompt_s}
+}
+\caption{Prompt used for direct assessment by LLM judges, applied to generative judges evaluated under inference budget S (\autoref{fig:generator_scaling}).}
+\label{tab:assessment_prompt_s}
+\end{table}
+
+% \vspace{10pt}
+
+\clearpage
+
+\section{Effect of Generation Mode on Downstream Performance}
+\label{sec:generation_mode}
+
+\begin{wraptable}{r}{0.45\textwidth}
+\vspace{-12pt}
+\centering
+\small
+\resizebox{0.45\textwidth}{!}{\input{tables/eval_mode_comparison}}
+\caption{Comparison of evaluation modes across all benchmarks. Results are averaged over all models, and bold values indicate the best performance for each task.}
+\label{tab:eval_mode_comparison}
+\vspace{-35pt}
+\end{wraptable}
+
+In this section, we compare different answer production modes to assess their impact on model performance.  Specifically, answers are generated under three formatting regimes:\footnote{Full prompting details are provided in \autoref{sec:prompting_details}.} 
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]   
+    \item \emph{Log-likelihood}: Candidate answers are iteratively appended to the prompt, and the model's prediction is derived from the sequence with the highest log-likelihood.\footnote{Applies only to multiple-choice tasks.}
+    \item \emph{Strict}: The model is prompted to respond exactly with ``Final answer: [answer]''.
+    \item \emph{Soft}: The model is prompted to conclude its response with ``Final answer: [answer]'' but may reason before answering.
+    \item \emph{Free}: The model may answer in any format.
+\end{itemize}
+
+The results are reported in \autoref{tab:eval_mode_comparison}.
+
+\paragraph{Models demonstrate greater capacity in generative mode.}
+We first examine multiple-choice tasks by comparing generative evaluation against the log-likelihood approach. Our results indicate that the likelihood-based setup consistently and severely impairs performance across all evaluated multiple-choice benchmarks (e.g., -22.1\% on MMLU and -29.9\% on ARC-Challenge). This suggests that while likelihood evaluation offers a convenient, regex-free parsing mechanism, it significantly bottlenecks the model's inherent problem-solving capabilities compared to generative inference.
+
+\paragraph{Strict formatting constraints impair performance.}
+Setting aside likelihood-based evaluation, we compare strict and soft generative prompting strategies. We observe that strict prompting yields the lowest overall performance. While it performs comparably to the soft method on multiple-choice tasks, it significantly degrades performance on tasks requiring more complex outputs (e.g., -11.8\% on DROP and -30.5\% on GSM8K). This pronounced drop highlights the importance of allowing intermediate chain-of-thought generation to fully leverage the model’s problem-solving capacity.
+
+\clearpage
+
+\section{Human-Synthetic Label Agreement}
+\label{sec:human_labels}
+
+\begin{wraptable}[25]{r}{0.38\textwidth}
+\vspace{-12pt}
+\centering
+\small
+\input{tables/human_annotations}
+\caption{Accuracy between human and synthetic labels across task categories.}
+\label{tab:human_annotations}
+\vspace{15pt}
+\resizebox{0.38\textwidth}{!}{
+\input{tables/disagreement_analysis}
+}
+\caption{Analysis of human-synthetic label disagreements.}
+\label{tab:disagreement_analysis}
+\end{wraptable}
+
+This section complements \autoref{sec:labeling} of the main text by detailing the human annotation results. We first report the average agreement between human and synthetic evaluators across tasks (\autoref{tab:human_annotations}), followed by an in-depth analysis of disagreement cases (\autoref{tab:disagreement_analysis}). Finally, we evaluate how evaluator alignment impacts downstream performance measurements (\autoref{fig:accuracy_correction}).
+
+\paragraph{Agreement measurement.} As shown in \autoref{tab:human_annotations}, we observe near-perfect consistency across all tasks: human and synthetic labels match on an average of 97.5\% of the 3,212 annotated samples. This strong alignment confirms the reliability of the synthetic judge, enabling us to scale assessments across large datasets without introducing systemic evaluation bias.
+
+\paragraph{Discrepancy analysis.} To further validate this reliability, we examine the 80 disagreement cases (2.5\% of the annotated samples) detailed in \autoref{tab:disagreement_analysis}. We categorize these discrepancies into four primary types:
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \emph{Interpretation:} Instances where the candidate's answer is inherently ambiguous and could reasonably be judged either way (e.g., due to over-answering or non-standard formatting).
+    \item \emph{Verbose answers:} Lengthy responses containing multiple valid intermediate steps or sub-answers that confound the synthetic judge.
+    \item \emph{Reading errors:} Straightforward misinterpretations committed by either the human or synthetic evaluator, with no obvious underlying textual artifact.
+    \item \emph{Semantic closeness:} Discrepancies stemming from subtle semantic distinctions between reference and candidate answers, making fine-grained assessment challenging.
+\end{itemize}
+
+Crucially, severe discrepancies that could introduce systemic bias into the distillation process are rare. They account for less than half of all disagreements, representing under 1.25\% of the entire dataset. This confirms that training and evaluating with synthetic labels is robust and faithfully reflects true downstream performance.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/accuracy_correction.pdf}
+    \vspace{-20pt}
+    \caption{Sensitivity of the $A_H$ estimate to variations in $A_S$ and $\rho$.}
+    \label{fig:accuracy_correction}
+\end{figure}
+
+\clearpage
+
+\paragraph{Accuracy correction.} As described in \autoref{sec:assessment}, the reported accuracies in the main text are computed using synthetic labels generated by Nemotron-Super-v1.5. To estimate performance with respect to human annotations, we can apply a correction based on the observed agreement between human and synthetic labels. Let \(A_H\) denote the accuracy with respect to human labels (unknown), \(A_S\) the accuracy against synthetic labels, and \(\rho\) the agreement rate between synthetic and human judgments. Let \(Y_H\), \(Y_S\), and \(\hat{Y}\) be random variables representing, for a given example, the human label, the synthetic label, and the predicted label, respectively.
+
+\begin{align}
+A_H & = \mathbb{P} \left( \hat{Y} = Y_H \right) \\
+    & = \mathbb{P} \left( \hat{Y} = Y_H | Y_H = Y_S \right) \mathbb{P} \left(Y_H = Y_S \right) + \mathbb{P} \left( \hat{Y} = Y_H | Y_H \neq Y_S \right) \mathbb{P} \left(Y_H \neq Y_S \right) \\
+    & = \mathbb{P} \left( \hat{Y} = Y_S | Y_H = Y_S \right) \mathbb{P} \left(Y_H = Y_S \right) + \mathbb{P} \left( \hat{Y} \neq Y_S | Y_H \neq Y_S \right) \mathbb{P} \left(Y_H \neq Y_S \right) \\
+    & = \mathbb{P} \left( \hat{Y} = Y_S \right) \mathbb{P} \left(Y_H = Y_S \right) + \ \mathbb{P} \left( \hat{Y} \neq Y_S \right) \mathbb{P} \left(Y_H \neq Y_S \right) \label{eq:independence} \\
+    & = A_S\rho + (1 - A_S) (1- \rho) \\
+    & = \left( 2 \rho - 1 \right) A_S + 1 - \rho \label{eq:final}
+\end{align}
+
+The final expression (\autoref{eq:final})\footnote{In \autoref{eq:independence}, we assume $ (\hat{Y}, Y_S) \perp (Y_H = Y_S) $, in line with our empirical observations. Intuitively, this means that agreement between the predicted and synthetic labels, $\hat{Y}$ and $Y_S$, is independent of whether the synthetic label $Y_S$ matches the human label $Y_H$.} can be interpreted as pulling the estimated accuracy $A_H$ toward random guessing. If human and synthetic labels are uncorrelated ($\rho = 0.5$), the estimated accuracy drops to a random guess, regardless of $A_S$ (see \autoref{fig:accuracy_correction} for illustration).
+
+\clearpage
+
+\section{Multilingual Results}
+\label{sec:multilingual_results}
+
+In this section, we complement the findings presented in the main text with preliminary results on the multilingual version of the MMLU benchmark. Specifically, we evaluate BERT-as-a-Judge under two settings: (1) using the English-only training setup described in the main text (\autoref{sec:evaluation_methods}), and (2) after a lightweight domain adaptation stage consisting of an additional fine-tuning phase on 20k multilingual question-candidate-reference triplets. We compare both configurations against Regex, Gemma-3 (12B), and Qwen-3 (14B). Results are presented in \autoref{tab:multilingual_results}.
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/multilingual_results}
+\caption{Assessment accuracy across 12 languages of the multilingual MMLU benchmark. BERT-as-a-Judge results are reported for both the English-only fine-tuning setting and after multilingual adaptation. The highest accuracy in each row is shown in bold.}
+\label{tab:multilingual_results}
+\end{table}
+
+BERT-as-a-Judge achieves strong assessment performance, matching or outperforming the much larger LLM judges evaluated. Interestingly, the initial English-only fine-tuning stage is already sufficient to obtain competitive performance, while a lightweight multilingual adaptation provides further incremental improvements in assessment accuracy.
+
+\clearpage
+
+\section{Detailed Results}
+\label{sec:detailed_results}
+
+\subsection{Regex Parsing Failures}
+
+In this section, we extend \autoref{fig:regex_failures} from the main text by presenting disaggregated regex parsing failure rates across models and tasks.
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_parsing_failures_mc}
+\caption{Parsing failure rates on multiple-choice benchmarks.}
+\label{tab:detailed_results_parsing_failures_mc}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_parsing_failures_ce}
+\caption{Parsing failure rates on context extraction benchmarks.}
+\label{tab:detailed_results_parsing_failures_ce}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_parsing_failures_ofm}
+\caption{Parsing failure rates on open-form math benchmarks.}
+\label{tab:detailed_results_parsing_failures_ofm}
+\end{table}
+
+\clearpage
+
+\subsection{Impact of Regex-Based Evaluation on Performance Measurement}
+
+This section extends \autoref{tab:regex_impact} from the main text by providing a breakdown of how regex-based evaluation affects downstream measured performance across every model and task.
+
+\begin{table}[h]
+\centering
+\resizebox{\textwidth}{!}{
+\input{tables/detailed_results_regex_delta_ce}
+}
+\caption{Effect of regex-based evaluation on performance measurement for context extraction benchmarks.}
+\label{tab:detailed_results_regex_delta_ce}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/detailed_results_regex_delta_mc}
+}
+\caption{Effect of regex-based evaluation on performance measurement for multiple-choice benchmarks.}
+\label{tab:detailed_results_regex_delta_mc}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/detailed_results_regex_delta_ofm}
+}
+\caption{Effect of regex-based evaluation on performance measurement for open-form math benchmarks.}
+\label{tab:detailed_results_regex_delta_ofm}
+\end{table}
+
+\clearpage
+
+\subsection{BERT-as-a-Judge vs. Regex}
+
+In this section, we provide a detailed, unaggregated comparison of regex-based evaluation and BERT-as-a-Judge, reported by model and task. The results are based on the default BERT-as-a-Judge configuration, trained on 1M question-candidate-reference triplets, with candidates generated under the soft-constraint instruction (\autoref{sec:prompting_details}).
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_encoder_mc}
+\caption{BERT-as-a-Judge assessment accuracy on multiple-choice benchmarks.}
+\label{tab:detailed_results_encoder_mc}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_regex_mc}
+\caption{Regex assessment accuracy on multiple-choice benchmarks.}
+\label{tab:detailed_results_regex_mc}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_encoder_ce}
+\caption{BERT-as-a-Judge assessment accuracy on context extraction benchmarks.}
+\label{tab:detailed_results_encoder_ce}
+\end{table}
+
+\begin{table}[h]
+\centering
+\input{tables/detailed_results_regex_ce}
+\caption{Regex assessment accuracy on context extraction benchmarks.}
+\label{tab:detailed_results_regex_ce}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_encoder_ofm}
+\caption{BERT-as-a-Judge assessment accuracy on open-form math benchmarks.}
+\label{tab:detailed_results_encoder_ofm}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/detailed_results_regex_ofm}
+\caption{Regex assessment accuracy on open-form math benchmarks.}
+\label{tab:detailed_results_regex_ofm}
+\end{table}
+
+\clearpage
+
+\section{Illustrative Examples}
+\label{sec:examples}
+
+In this section, we present examples of common failure cases in regex-based evaluation. \autoref{tab:example_1} illustrates a case where parsing fails despite the model producing a correct answer, while \autoref{tab:example_2} shows a case where parsing succeeds but additional formatting introduced by the model prevents correct assessment against the reference.
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/example_1}
+}
+\caption{Example 488 from the CoQA dataset, along with the answer from Llama-3 1B}
+\label{tab:example_1}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\textwidth}{!}{
+\input{tables/example_2}
+}
+\caption{Example 2070 from the MATH dataset, along with the answer from Falcon-3 7B}
+\label{tab:example_2}
+\end{table}
+
+\end{document}

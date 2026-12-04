@@ -1,0 +1,149 @@
+\section{Method}
+\label{sec:method}
+We introduce a high-performance 3DGS optimization framework, \textit{Faster-GS}, which follows the same paradigm as the original method~\cite{kerbl3Dgaussians} with significant speed increases.
+We first describe the scope and basis for this work (\cref{ssec:perf_review}), then consolidate and review recent optimization techniques for 3DGS (\cref{ssec:improvements}), and integrate further improvements (\cref{ssec:own_optim}).
+Lastly, we present easy integration into 4D Gaussian Splatting (\cref{ssec:dynamic_extension}).
+
+\subsection{Scope and Basis}
+\label{ssec:perf_review}
+\paragraph{Gaussian Splatting Performance}
+Rendering splats with large screen space extensions involves scattered memory writes and is a common performance issue compared to, \eg, pixel-sized splats~\cite{schutz2022software,ruckert2022adop,franke2024trips}.
+Kerbl~\etal~\cite{kerbl3Dgaussians} circumvent this problem by using a tile-based software rasterizer, which splits the image-plane into 16\texttimes16 tiles and intersects the bounding box of each splat with them, duplicating Gaussians for later stages into per-tile splat lists while streamlining memory.
+Processing the splat lists is severely memory-bound, especially due to the high number of floats necessary for each Gaussian (see \cref{ssec:3dgs_recap}), which need to be loaded.
+As such, reducing memory and memory accesses is the predominant way to accelerate 3DGS optimization, which we will discuss in the following sections.
+
+\paragraph{Scope of this Work}
+Our objective is to adhere closely to the original 3DGS optimization and outcomes, facilitating easy integration into existing works as well as prevalent frameworks~\cite{kerbl3Dgaussians,ye2025gsplat,lichtfeld2025}. 
+We avoid extensive pruning or culling during reconstruction, which can enhance performance; however, it incurs (minimal) quality losses~\cite{radl2024stopthepop, hanson2025speedysplat, fang2025minisplatting, girish2024eagles}.
+Additionally, we avoid compression, as it requires a careful trade-off between quality and compute~\cite{3DGSzip2024}.
+However, while outside the scope of this work, further integration of pruning or compression should greatly increase speeds further~\cite{hanson2025speedysplat}.
+
+\paragraph{Basis Implementation}
+\label{ssec:basis_impl}
+For a clean testbed and open-source version, we developed a refactored 3DGS implementation with several improvements aimed at enhancing numerical stability, efficiency, and modularity.
+In particular, using front-to-back alpha blending for the backward pass (\cref{eq:alpha_blending}) removes the need for division-by-zero checks, and refined handling of degenerate quaternions of Gaussian covariances stabilizes gradients. 
+Furthermore, explicit handling of $\mu_\text{2D}$ gradients and visibility masks reduces VRAM overhead.
+For further details, see \cref{ssec:testbed_basis}. 
+This \textit{basis} version increases performance by about 15\% compared to Kerbl~\etal~\cite{kerbl3Dgaussians}.
+
+
+
+\subsection{A Survey of Recent Improvements}
+\label{ssec:improvements}
+
+In the following, we compile and group techniques from recent 3DGS literature to address memory bottlenecks, ensuring no negative impact on reconstruction quality. We highlight required contributions to the training pipeline and integrate minor novel optimizations in them.
+
+\paragraph{Splat Bounding}
+\label{par:splat_bounding}
+The splatting algorithm of \cref{eq:mean_projection,eq:cov_projection} results in a 2D Gaussian on the image plane.
+3DGS skips all fragments created during rasterization where $\alpha$ (see \cref{eq:alpha_computation}) is below $\tau_\alpha\!=\!\nicefrac{1}{255}$.
+This corresponds to truncating the Gaussian at roughly $3.33\sigma$ and allows bounding the relevant area of the splat with a 2D ellipse.
+As efficient tile-based rendering requires creating per-tile lists of all contributing splats, the bounding box of this 2D ellipse is of interest.
+In 3DGS, Kerbl~\etal use a square-shaped bounding box, which -- as previously discussed by Radl~\etal~\cite{radl2024stopthepop} -- underestimates the size of this bounding box for opaque, axis-aligned splats.
+This is because each splat is bound with an axis-aligned square around the circle with radius $3\sigma$ instead of $3.33\sigma$, the value corresponding to $\tau_\alpha$.
+A natural improvement used in prior works~\cite{radl2024stopthepop, wang2024adrgaussian, hanson2025speedysplat} is to bound the splats with an axis-aligned rectangle instead of a square, where the center of the rectangle is at $\mu_\text{2D}$ and its half-extents are given by $\sqrt{\Sigma_{\text{2D}_{1,1}}}$ and $\sqrt{\Sigma_{\text{2D}_{2,2}}}$ respectively.
+
+The opacity $o$ of the Gaussian can also be factored in by multiplying $-2\ln(\nicefrac{\tau_\alpha}{o})$ with the radicand before applying the square root.
+This factor follows from setting \cref{eq:alpha_computation} equal to $\tau_\alpha$ and solving for the numerator of the exponent.
+This full, opacity-aware formulation leads to a notable decrease in false positives included in each per-tile splat list.
+
+
+
+\paragraph{Tile-based Culling}
+While the aforementioned tight rectangles are the optimal axis-aligned bounding box, they can still overestimate tile intersections for some splats.
+To eliminate this remaining overhead, Radl~\etal~\cite{radl2024stopthepop} and Hanson~\etal~\cite{hanson2025speedysplat} propose algorithms for efficiently computing what tiles each ellipse overlaps with.
+Hanson~\etal iterate over the shorter side of the bounding rectangle and determine the first and last tile a splat may overlap with in each row$\slash$column, which minimizes the number of computations but may cause warp divergence when the rectangle sizes are very different.
+In contrast, Radl~\etal implement a load-balanced approach for checking all tiles inside the bounding rectangle by computing the point where the value of the Gaussian is maximal for each tile.
+For our implementation, we select the approach by Radl~\etal as we determined it to be faster due to the simpler control flow and added load balancing, but note that the two approaches are not mutually exclusive.
+
+
+\paragraph{Sorting}
+\label{par:separate_sorting}
+To create the per-tile splat lists used for the tiled rasterization approach, 3DGS writes key$\slash$value pairs for each tile$\slash$Gaussian pair.
+The original implementation uses 64-bit keys, where the most significant 32 bits indicate the tile index and the 32 least significant ones contain the bits of $\hat{\mu}_z$, \ie, depth information.
+After writing these key$\slash$value pairs to a large buffer, they are sorted using a single radix sort to obtain depth-sorted lists of splats for each tile.
+Recent work by Schütz~\etal~\cite{schuetz2025splatshop} shows that separating this sorting step into two stages, one to establish depth ordering and a second to obtain per-tile lists, reduces VRAM usage as well as the total time spent on sorting.
+Note that this change requires using a stable sorting algorithm, \eg, radix sort.
+See \cref{ssec:separate_sorting_details} for details.
+
+
+\paragraph{Per-Gaussian Backward}
+\label{par:per_gaussian_backward}
+In the original 3DGS implementation, by far the most expensive operation in terms of runtime is the backward pass computing the alpha blending gradients.
+This is because each splat may contribute to an arbitrary number of pixels, which introduces the need for using atomic operations for accumulation.
+As explored by Durvasula~\etal~\cite{durvasula2023distwar}, this is computationally suboptimal, which they solve through custom atomic functions.
+
+Recent work by Mallick~\etal~\cite{taming3dgs} avoids this problem by parallelizing over Gaussians instead of pixels in the backward pass, which reduces the number of required atomic operations by a factor equal to the number of pixels in each tile, \ie, 256 as usually a tile size of 16\texttimes16 pixels is used for 3DGS.
+For efficiency, they store the alpha blending state at each non-empty pixel after every 32\textsuperscript{nd} splat in the respective tile list during the forward pass.
+While this approach speeds up training significantly by addressing a major bottleneck, it is the only addition that increases VRAM usage.
+
+We integrate and improve the design of Mallick~\etal~\cite{taming3dgs} by exploiting shared memory to further reduce memory costs and reduce overall VRAM allocations (see \cref{ssec:per_gaussian_backward_details}).
+
+
+\paragraph{Rasterization Kernel Fusion}
+While the PyTorch-based frontend of the original 3DGS implementation makes it very flexible and easy to extend, most instructions are set up as non-fused, individual CUDA kernels, which frequently have to load and store buffers.
+Two methods for mitigating this are employed:
+First, prior works~\cite{taming3dgs, hahlbohm2025htgs} skip the concatenation of the two SH coefficient buffers (3DGS stores these separately to allow for different learning rates of the view-independent and view-dependent bands) and pass these buffers separately to the rasterization backend.
+This fuses the concatenation into the rasterization kernel and has positive effects on performance (see \cref{sec:evaluation}).
+Second, we fuse the activation functions for the scales, rotations, and opacities of the Gaussians into the rasterizer to avoid any PyTorch-related overhead.
+This is already commonly used to speed up inference rendering~\cite{hahlbohm2025htgs,schuetz2025splatshop} and for training we can also fuse the gradient computations required for added benefits.
+
+
+\subsection{Refining Optimized Implementations}
+\label{ssec:own_optim}
+Integrating the previously surveyed optimizations results in a strong reduction in memory costs and improved performance.
+We further investigate optimization techniques, adapting this optimized baseline.
+
+
+\paragraph{Parameter Updates}
+As we will show in our experiments, a surprisingly expensive part of the training pipeline is the optimizer steps, which adjust each Gaussian's parameters.
+We find that the main performance issue with the original 3DGS implementation \wrt to the optimizer originates from the use of a non-fused Adam update routine.
+Recent versions of PyTorch allow users to avoid this by passing \verb|fused=True|.
+A slightly faster alternative involves using FusedAdam from the NVIDIA apex library as a drop-in replacement.
+
+However, for further increased performance, we develop our own Adam implementation in which we precisely match the behavior of the PyTorch implementation while optimizing away all unnecessary overhead.
+It fully exploits the fusion of the kernel into CUDA, together with fast math operations and fewer overall instructions through fused-multiply additions, further accelerating the optimization.
+
+
+
+\paragraph{Locality-preserving Densification}
+Through the strong reduction of memory costs, we find that memory layout becomes a throttling factor.
+During densification, new Gaussians are added at the end of the parameter buffers, which causes spatially close Gaussians to be far apart in memory, which results in uncoalesced memory accesses, as neighboring threads need to access different parts of the memory.
+
+To better align Gaussians, we introduce a simple addition to
+training when densification is active.
+We regularly apply \textit{z}-ordering~\cite{SCHUETZ-2021-PCC} to the current set of Gaussians to ensure neighboring Gaussians in 3D are also close inside the parameter buffers.
+This reduces warp divergence and cache misses, resulting in faster training when scenes contain many Gaussians.
+While \textit{z}-ordering is computationally efficient (roughly 4 ms per million Gaussians), we find that frequent application has diminishing returns. We empirically determined performing this step every 5000 iterations works well across scenes.
+We further observe that it performs effectively only when used with the per-Gaussian backward pass, as numerous atomic operations in the original backward pass would otherwise heighten atomic contention.
+
+
+\paragraph{Fusing Backward and Optimizer}
+\label{par:fused_bw_opt}
+As we will show in our experiments, applying all aforementioned improvements leads to a major speedup over the original 3DGS implementation.
+When profiling the performance of the resulting framework, we find that the GPU spends between 40\% and 60\% of the total training time on the optimized Adam update routine.
+To alleviate this bottleneck, we fuse the parameter updates directly into the backward pass of the rasterization module by first loading moments and computing all parameter updates during gradient computation.
+This reduces VRAM requirements (especially for large amounts of Gaussians) as no additional buffers for the parameters are necessary.
+However, to maintain correctness \wrt the Adam step, we need to perform parameter updates for parameters receiving a gradient of zero in a given iteration, \eg, due to their Gaussian being outside the viewing frustum.
+This reduces attainable performance improvements with this fused approach.
+
+A recent idea by Mallick~\etal~\cite{taming3dgs} is to skip updates for these invisible Gaussians, which fits our fused design exceptionally well.
+We see this as an optional extension for further acceleration, however, as it can cause inconsistencies and performance regressions compared to the original 3DGS implementation (see our evaluation and Mallick~\etal~\cite{taming3dgs}).
+
+
+\subsection{Extension to Dynamic Scenes}
+\label{ssec:dynamic_extension}
+Managing dynamic objects in a scene is a critical issue in 3D reconstruction.
+Although these elements can occasionally be considered distractors~\cite{sabour2025spotlesssplats}, the dynamic object, such as a human, frequently constitutes the most relevant aspect of a scene.
+We integrate our performance-optimized Gaussian Splatting framework to support optimization of 4D Gaussians based on the approach by Yang~\etal~\cite{yang20244dgaussians}.
+A 4D Gaussian is constructed analogously to a 3D Gaussian (\cref{ssec:3dgs_recap}), with the addition of two parameters accounting for the mean and scale along the temporal dimension. The 4D rotation is separated into a left-isoclinic and a right-isoclinic rotation, each represented by a quaternion.
+For rendering a given timestep $t$, Yang~\etal compute the conditional 3D Gaussian:
+\begin{align}
+\mu_{\text{3D}|t} &= \mu_{1:3} + \Sigma_{1:3,4}\Sigma_{4,4}^{-1}(t-\mu_4),\\
+\Sigma_{\text{3D}|t} &= \Sigma_{1:3,1:3} - \Sigma_{1:3,4}\Sigma_{4,4}^{-1}\Sigma_{4,1:3}.
+\end{align}
+In combination with the value of the marginal distribution, \ie, the 1D Gaussian $p(t)\!=\!\mathcal{N}(t;\mu_4, \Sigma_{4,4})$ evaluated at $t$, multiplied by the result of \cref{eq:alpha_computation}, Yang~\etal develop a differentiable approach for 4D Gaussian rendering.
+
+We integrate this approach into our optimized 3DGS framework by adapting the data model accordingly and extending the rasterizer kernels to compute the conditional$\slash$marginal Gaussians and the relevant gradients in the forward and backward pass respectively.
+We also extend our training schedule to match that of Yang~\etal, who render and propagate the loss for multiple images in each training iteration.
+We note that with this, the previous optimizations are directly transferable to 4D Gaussian optimization.

@@ -1,0 +1,117 @@
+\section{Event Tokenization Details}
+\label{app:tokenization_details}
+
+To train the Generalist IDM effectively, raw desktop interaction logs must be converted into a structured representation that the model can understand. We represent the entire interaction sequence as a stream of discrete \emph{event tokens}. Each event corresponds to either an observation or an action. Observation events capture changes in the visual state of the environment, such as screen updates (\emph{Screen Events}), while action events represent user inputs, including \emph{Keyboard Events} (key presses and releases) and \emph{Mouse Events} (clicks, movements, and scrolls).
+
+By tokenizing data at the event level, we unify heterogeneous inputs into a consistent, sequential representation that can be modeled effectively using a single decoder-only transformer. This representation accommodates both asynchronous observations and actions while preserving fine-grained temporal alignment between them.
+
+\subsection{Event Token}
+
+We append specialized tokens to the model's vocabulary for desktop interaction modeling. \textbf{Event structure tokens} (\texttt{<EVENT\_START>} and \texttt{<EVENT\_END>}) delineate the boundaries of interaction sequences,
+while \textbf{event type tokens} (\texttt{<KEYBOARD>}, \texttt{<MOUSE>}, \texttt{<SCREEN>}) semantically categorize the modality of each event.
+
+\textbf{Numeric encoding tokens} (\texttt{<0>} to \texttt{<9>}) serve multiple purposes:
+\begin{itemize}
+    \item Mouse movement deltas are encoded using a configurable base system (default: [2, 10, 10, 10]), allowing efficient representation of signed values within a \(\pm1999\) pixel range.
+    \item Mouse scroll values are similarly quantized using base-10 tokens.
+    \item Timestamps are encoded using temporal bases (default: [10, 10, 10]), covering a 10-second window with 10ms resolution. Timestamps are cyclic, wrapping from \texttt{999} back to \texttt{000}.
+\end{itemize}
+
+\textbf{Mouse interaction tokens} include:
+\begin{itemize}
+    \item Sign tokens (\texttt{<SIGN\_PLUS>}, \texttt{<SIGN\_MINUS>}) for indicating the direction of movement deltas,
+    \item Mouse button tokens (\texttt{<MB\_0>} to \texttt{<MB\_15>}) for encoding mouse button flags in hexadecimal.
+\end{itemize}
+
+\textbf{Keyboard interaction tokens} consist of:
+\begin{itemize}
+    \item Virtual key code tokens (\texttt{<VK\_0>} to \texttt{<VK\_255>}) to represent all Windows virtual key inputs,
+    \item Action tokens (\texttt{<press>}, \texttt{<release>}) to indicate key state transitions.
+\end{itemize}
+
+This factorized token design creates modular, modality-specific token spaces while maintaining a compact vocabulary.
+Mouse button flag definitions are provided in Table~\ref{tab:appendix_mouse}, and the full virtual key code mapping is shown in Table~\ref{tab:appendix_keyboard}.
+
+\input{table_latex/appendix/appendix_mouse}
+\input{table_latex/appendix/appendix_keyboard}
+
+\subsection{Event Token Structure}
+
+All event tokens follow a consistent structure:
+\[
+    \texttt{<EVENT\_START>}<\text{event\_type}><\text{timestamp}><\text{event\_detail}>\texttt{<EVENT\_END>}
+\]
+
+where:
+\begin{itemize}
+    \item \texttt{<EVENT\_START>} and \texttt{<EVENT\_END>} are special tokens that delimit each event
+    \item \texttt{<timestamp>} encodes the precise timing of the event in nanoseconds
+    \item \texttt{<event\_type>} specifies the type of event (e.g., \texttt{<SCREEN>}, \texttt{<KEYBOARD>}, \texttt{<MOUSE>})
+    \item \texttt{<event\_detail>} contains event-specific information
+\end{itemize}
+
+\subsection{Screen Events}
+
+Screen events capture visual observations from the desktop environment. Each screen event contains an image token sequence:
+
+\[
+    \texttt{<EVENT\_START>}\texttt{<SCREEN>}<\text{timestamp}><\text{image\_tokens}>\texttt{<EVENT\_END>}
+\]
+
+For example:
+\[
+    \texttt{<EVENT\_START><SCREEN><1><8><5><IMG\_CONTEXT>}^{256}\texttt{<EVENT\_END>}
+\]
+
+The timestamp \texttt{<1><8><5>} represents 185 time units, and the image is encoded using 256 visual tokens following the InternVL3 tokenization scheme.
+
+\subsection{Keyboard Events}
+
+Keyboard events encode key press and release actions using virtual key code tokens:
+
+\[
+    \texttt{<EVENT\_START>}\texttt{<KEYBOARD>}<\text{timestamp}><\text{vk\_token}><\text{action}>\texttt{<EVENT\_END>}
+\]
+
+For example:
+\[
+    \texttt{<EVENT\_START><KEYBOARD><2><0><0><VK\_32><release><EVENT\_END>}
+\]
+
+This represents a key release event at timestamp 200, where \texttt{<VK\_32>} corresponds to the spacebar. The action can be either \texttt{<press>} or \texttt{<release>}.
+
+\subsection{Mouse Events}
+
+Mouse events are the most complex among input modalities, as they encode continuous movement, discrete button states, and scroll actions.
+
+\texttt{<EVENT\_START>}\texttt{<MOUSE>}<\text{timestamp}><\text{dx\_sign}><\text{dx\_magnitude}><\text{dy\_sign}>\\<\text{dy\_magnitude}><\text{button\_flags}><\text{scroll\_data}>\texttt{<EVENT\_END>}
+
+The optional \texttt{<scroll\_data>} token is included only when the \texttt{<button\_flags>} field indicates the presence of scroll wheel activity.
+
+\paragraph{Mouse Movement Example.}
+Consider the following mouse event:\\
+\texttt{<EVENT\_START><MOUSE><2><4><5><SIGN\_PLUS><0><0><0><2><SIGN\_MINUS>\\
+    <0><0><1><9><MB\_4><MB\_8><MB\_0><SIGN\_PLUS><0><EVENT\_END>}
+
+This token sequence is decoded as follows:
+
+\textbf{Timestamp:} \texttt{<2><4><5>} represents $2 \times 100 + 4 \times 10 + 5 = 245$ time units.
+
+\textbf{Mouse Displacement:} The displacement uses separate sign and magnitude encoding:
+\begin{align}
+    \text{dx:} & \quad \texttt{<SIGN\_PLUS><0><0><0><2>} = +(0 \times 1000 + 0 \times 100 + 0 \times 10 + 2) +2 \text{ pixels}     \\
+    \text{dy:} & \quad \texttt{<SIGN\_MINUS><0><0><1><9>} = -(0 \times 1000 + 0 \times 100 + 1 \times 10 + 9) = -19 \text{ pixels}
+\end{align}
+
+\textbf{Button Flags:} \texttt{<MB\_4><MB\_8><MB\_0>} encodes button states as hexadecimal digits: $0\texttt{x}480_{16} = 1152_{10}$.
+
+This corresponds to:
+\begin{itemize}
+    \item \texttt{0x400}: Vertical scroll wheel event
+    \item \texttt{0x080}: Mouse button 4 (side button) released
+\end{itemize}
+
+\textbf{Scroll Data:} \texttt{<SIGN\_PLUS><0>} indicates no scroll delta (magnitude 0).
+
+\textbf{Final Interpretation:} Mouse moved $dx = +2$, $dy = -19$ pixels at timestamp 245, with scroll wheel activity and side button release.
+

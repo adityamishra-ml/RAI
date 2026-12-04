@@ -1,0 +1,253 @@
+
+
+
+
+\section{Implementation Details}
+\label{sec:impl_supp}
+
+\noindent\textbf{Tokenizer.}
+For ImageNet, we set the downsampling ratio to $f=16$, the latent channel dimension to $d=32$.
+We use the pretrained DINOv2 
+checkpoint \textit{vit\_large\_patch14\_dinov2.lvd142m} ($\sim$304M parameters)~\citep{oquab2023dinov2} as encoder. 
+The adapter is implemented as a two-layer MLP that projects the 1024-dimensional encoder output into a 32-dimensional latent space. The decoder is a convolutional network with $\sim$42M parameters, same as VA-VAE~\citep{yao2025vavae}.
+The training images are first resized so that the shorter edge is 256 pixels while preserving the aspect ratio, and then randomly cropped to 256$\times$256.
+Since the DINOv2 encoder uses a patch size of 14, we first resize the input image to 224$\times$224 resolution before feeding it into the encoder. This produces a 16$\times$16 latent feature map, matching the downsampling ratio of $f=16$ for 256-resolution images.
+For training, we use a batch size of 64 and train on 8 NVIDIA H100 GPUs. 
+The learning rate is set to 1e-4 for the first and third stages, and 1e-5 for the second stage.
+Following~\citep{yao2025vavae}, the generator loss in $L_{\text{GAN}}$ is rescaled to match the magnitude of $L_{\ell_1} + w_p L_{\text{perceptual}}$ based on the ratio of their gradient norms at the last layer of the decoder, where $w_p = 1.0$. 
+Similarly, we rescale $L_{sp}$ according to the gradient ratio at the last layer of the encoder.
+We set $w_g = 0.5$ and $w_{sp} = 1$, which are applied after loss rescaling.
+We enable $L_{\text{GAN}}$ after 5K training steps in the first stage, and keep it active throughout the second and third stages.
+We enable Exponential Moving Average (EMA)~\citep{karras2024analyzing} during training and apply them in the second and third stages during inference.
+Training runs for 6 epochs in the first stage ($\sim$120K steps, $\sim$7 hours), 11 epochs  in the second stage ($\sim$220K steps, $\sim$24 hours), and 5 epochs in the third stage ($\sim$100K steps, $\sim$6 hours).
+
+
+For LAION dataset, we use the pretrained  DINOv2 
+checkpoint \textit{vit\_large\_patch14\_reg4\_dinov2} ($\sim$304M parameters)~\citep{schuhmann2022laion} as encoder. The tokenizer is trained with a batch size of 256 and a learning rate of 1e-4 for all stages, using 32 NVIDIA H100 GPUs. We set $w_{sp}$ to 3. All other settings follow those of the ImageNet experiments. 
+Training images are resized such that the shortest edge is 256 pixels while preserving the aspect ratio, without restricting them to square shapes. 
+Similar to before, the input images are resized to multiples of 14 so that the encoder output aligns with the downsampling ratio of $f=16$.
+We train for 300K steps in the first stage ($\sim$30 hours),  100K steps in the second stage ($\sim$20 hours), and 50K steps in the last stage ($\sim$5 hours).
+
+
+% , we use ``dinov2-large'' and ``dinov2-with-registers-large'' for the experiments on ImageNet and Laion datasets, respectively.  Both of the encoder has parameter size of 300M. 
+
+
+\noindent\textbf{Generative Models.}
+For ImageNet experiments, we use LightningDiT~\citep{yao2025vavae} as the generative model ($\sim$673M parameters) and adopt the same hyperparameters as in its official implementation. We set the batch size to 1024, the learning rate to 2e-4, and the transformer patch size to 1. Unless otherwise specified, all experiments are trained for 80K steps (64 epochs), which takes approximately 12 hours on 8 NVIDIA H100 GPUs.
+We do not enable QKNorm for models trained with fewer than 200K steps, following the official implementation.  
+When training models for more than 200K steps, we enable QKNorm from the start of the training to stabilize optimization and prevent loss spikes.
+We use the Euler sampler with 30 sampling steps unless otherwise specified.  
+Following LightningDiT, we apply CFG to only the first three latent channels for a fair and consistent comparison, unless otherwise specified.
+
+For LAION experiments, we employ a diffusion transformer (2B parameters) following the FLUX implementation~\citep{flux2024,zhang2024ep,zhang2025knapformer,zhang2025minfm}. We use a learning rate of 1e-4 with weight decay and a transformer patch size of 1. Training begins on 256-resolution images with varying aspect ratios for 200K steps using a batch size of 2048, which requires roughly 140 hours on 32 H100 GPUs. We then continue on 512-resolution images with varying aspect ratios for an additional 90K steps using a batch size of 512, requiring about 135 hours on 32 H100 GPUs.
+For inference, we apply EMA checkpoints and use a DDIM sampler~\citep{song2020denoising} with 50 steps, setting the classifier-free guidance (CFG) scale to 5.
+
+
+
+
+\textbf{Datasets.}
+ For our text-to-image training dataset LAION-2B, we apply a series of pre-filters to remove low-quality or undesired samples: we exclude images that are NSFW, watermarked, low-aesthetic, invalid, or from blocked domains, resulting in a subset of about 616M images. 
+% To compute rFID, we randomly sample 200K images from the COYO-700M~\citep{kakaobrain2022coyo-700m} dataset. 
+% To compute 
+
+\revision{
+\textbf{Linear Probing.} We follow the standard ImageNet protocol widely used to assess the semantic quality of latent representations. Specifically, we freeze both the VAE encoder and the adapter, and train a single linear classifier on top of the adapter’s output features to predict ImageNet-1K classes. We use linear probing because it directly measures how much semantic information is linearly accessible in the latent space, making it a widely adopted proxy for semantic quality. The classifier is trained for 3 epochs using Adam optimizer with a learning rate of 0.001 and a batch size of 256 on the ImageNet-1K training set, and evaluated on the ImageNet validation set.
+}
+
+
+\noindent\textbf{Ablation Study.}
+All methods, except for the \textit{Full Model}, are trained without the third stage (\ie, decoder refinement). 
+For the \textit{Larger Decoder} variant, we replace the CNN decoder with a larger decoder composed of a ViT architecture followed by a CNN module (totaling $\sim$351M parameters), adapted from~\citep{xiong2025gigatok}.
+For the variant \textit{LoRA Fine-Tuning}, we apply LoRA to both the attention and MLP layers, using a rank of 16, an alpha of 32, and a dropout of 0.1. 
+% This variant is trained for 6 epochs in the first stage ($\sim$120K steps) and 5 epochs in the second stage ($\sim$100K steps), as we observe that further training leads to NaN values in the weights. 
+All variants (except for \textit{LoRA Fine-Tuning}) are trained with the same hyperparameters and training iterations for fair comparison: 6 epochs in the first stage and 11 epochs in the second stage. The \textit{Full Model} is additionally trained with a third stage of 6 epochs. These settings follow the default configuration described in the main paper.
+
+\noindent\textbf{Comparison with Other Pretrained Encoders.} 
+All methods are evaluated without training Stage 3.
+We use ``vit\_large\_patch16\_224.mae'' and ``google/siglip2-large-patch16-256'' as the pretrained encoders for the \textit{MAE} and \textit{SigLIP 2} variants, respectively. For the \textit{SigLIP 2} variant, we set $w_{sp}=2$, as this yields better results. Apart from this adjustment, all methods are trained with identical hyperparameters and iterations, following the default configuration outlined in the main paper.
+
+\noindent\textbf{Comparison with Other Tokenizers.}
+Our method with 32 channels is trained following the default configuration described in the main paper. For the 64-channel version, we train for 6 epochs ($\sim$120K steps) in the first stage, 17 epochs ($\sim$340K steps) in the second stage, and 11 epochs ($\sim$220K steps) in the third stage. For the \textit{Vanilla VAE} and \textit{VA-VAE} with a CNN encoder ($\sim$28M parameters), we use the pretrained checkpoints from~\citep{yao2025vavae} for both the 32- and 64-channel experiments. 
+All pretrained checkpoints were trained with a batch size of 256 for 50 epochs, except the 32-channel VA-VAE model, which was trained for 125 epochs.
+For \textit{VA-VAE} with a ViT encoder, we adopt the same architecture as our method but without initializing it from DINOv2 weights, and use the learning rate of 1e-4. The 32-channel version is trained for 22 epochs, whereas the 64-channel version is trained for 34 epochs, matching the number of epochs used in our model training.
+
+
+
+\noindent\textbf{Scale-Up Experiments on Text-to-Image Generation.}
+% For \textit{Coco Prompt 6K}, we sam
+To compute rFID, we use 200K images randomly sampled from the COYO-700M~\citep{kakaobrain2022coyo-700m} dataset. 
+The gFID and KID~\citep{binkowski2018demystifying} on \textit{COCO Prompt 6K} are computed using 6K generated images and 6K corresponding real images from the sampled captions.
+
+For completeness, we provide the reference for the metrics we used for evaluation: FID~\citep{heusel2017gans}, 
+KID~\citep{binkowski2018demystifying}, HPSv2~\citep{wu2023human}, PickScore~\citep{Kirstain2023PickaPicAO}, ImageReward~\citep{xu2023imagereward}, Aesthetic Scores~\citep{schuhmann2022laion}, CLIP Scores~\citep{hessel2021clipscore}, VQA Scores~\citep{lin2024evaluating}, LPIPS~\citep{zhang2018perceptual}.
+% In addition, we also evaluate on 
+
+% \noindent\textbf{Text-to-Image Metrics.}
+% We evaluate the text-to-image task using the metrics generation FID, KID, 
+
+\input{tables/ablation_loss}
+
+
+\section{Training and Inference Cost}
+% \revision{
+% We show cost comparison of both training and inference in Tab.~\ref{tab:t2i_training_cost}, Tab.~\ref{tab:t2i_inference_mem_cost}, and Tab.~\ref{tab:t2i_inference_compute_cost}. 
+% }
+
+\revision{
+We show cost comparison of training in Tab.~\ref{tab:t2i_training_cost}. 
+Our main observations are as follows: 
+}
+
+\revision{
+(1)
+\textbf{Total GPU memory}. The vanilla VAE consumes the least memory because it does not load any pretrained encoder. Our Stage 1 and Stage 3 use less memory than VA-VAE since our encoder is frozen during these stages, whereas VA-VAE  loads CNN encoder (trainable) + DINOv2 encoder (frozen). Our Stage 2 consumes the most memory because it fine-tunes the DINOv2 encoder.
+}
+
+\revision{(2) \textbf{Time per training step}. The pattern mirrors memory usage for the same reason: VA-VAE incurs higher cost than our Stage 1 and 3, and our Stage 2 incurs the highest cost when the encoder is trainable.
+}
+
+\revision{(3) \textbf{Total A100 GPU hours.} The cumulative GPU training hours of our method (107.2 + 377.4 + 91.55 = 576.15) are lower than those of both Vanilla VAE and VA-VAE, demonstrating the overall training efficiency of our pipeline.}
+
+\revision{
+We also show cost comparison of inference in Tab.~\ref{tab:t2i_inference_mem_cost} and Tab.~\ref{tab:t2i_inference_compute_cost}. Our main observations are as follows:
+}
+
+\revision{
+(1)
+\textbf{Peak GPU Memory.} At lower resolutions and smaller batch sizes, our encoder consumes more peak GPU memory than VA-VAE (ours: 1.372 GB, VA-VAE: 0.838 GB at 256 resolution with a batch size of 4). However, at higher resolutions and larger batch sizes, our encoder uses substantially less memory (ours: 3.015 GB, VA-VAE: 22.78 GB at 1024 resolution with a batch size of 8).
+}
+
+
+\revision{
+(2)
+\textbf{Latency and GFLOPS.} Overall, our tokenizer has higher encoding latency and GFLOPS than VA-VAE. The only exception is at 512 resolution, where our tokenizer achieves lower encoding latency.
+}
+
+
+\section{More Experiments}
+\subsection{Other Pretrained Encoders}
+Tab.~\ref{tab:ablation_enc_supp} reports additional reconstruction metrics comparing different pretrained encoders. 
+The one using DINOv2 achieves the best balance, delivering superior generation quality while maintaining competitive reconstruction performance.
+\input{tables/training_cost}
+
+\input{tables/forward_pass_compute}
+
+\subsection{Reconstruction}
+\label{sec:rec_supp}
+Fig.~\ref{fig:rec_imagenet} shows a qualitative comparison of reconstruction quality on the ImageNet 256$\times$256 dataset. The variant \textit{Ours w/o Stage 2 + 3} (fourth column) fails to reconstruct the input accurately, while the other methods show similar reconstruction quality.
+
+
+Tab.\ref{tab:comparison_token_all} reports additional reconstruction metrics for different tokenizers.
+While \textit{Ours} (the version presented in the main paper)  outperforms all baselines in generative performance, it remains quantitatively weaker in reconstruction quality.
+To address this, we report a variant of our method trained with a larger learning rate (increased from 1e-5 to 1e-4) and a smaller semantic preservation weight (reduced from 1.0 to 0.5) in stage 2.
+This hyperparameter setting pushes the tokenizer to learn perceptual details more aggressively.
+For this variant, we train the first stage for 6 epochs, second stage for 11 epochs, the final stage for 10 epochs.  
+The resulting variant achieves competitive reconstruction performance (on par with VA-VAE using ViT encoder) while still surpassing VA-VAE in generation. This demonstrates that our method can improve reconstruction with only a minor trade-off in generative quality through simple hyperparameter adjustments. 
+Other strategies for improvement include extending stage 2 or stage 3 with additional training iterations, or using a larger batch size. A more aggressive approach is to replace the decoder with a stronger architecture during stage~3 and train the new decoder. While this requires additional training resources, it offers flexibility without compromising the learned semantic space.
+
+% This is because the other tokenizers 
+% Employing a more powerful decoder and training with larger batch sizes may help mitigate this limitation.
+
+
+\subsection{Convergence Speed}
+\label{sec:supp_conv_speed}
+Figs. ~\ref{fig:imagenet_convergence1}, Fig. \ref{fig:imagenet_convergence2}, and Fig. \ref{fig:imagenet_convergence3} present additional comparisons between our method and VA-VAE on the ImageNet 256$\times$256 dataset. Our method converges faster, indicating that aligning and preserving semantics in the pretrained encoder is more effective than semantic regularization.
+
+Fig.~\ref{fig:t2i_convergence1}, Fig.~\ref{fig:t2i_convergence2}, Fig.~\ref{fig:t2i_convergence3}, and Fig.~\ref{fig:t2i_convergence4} compare the convergence speed of our method with FLUX VAE. Our method converges significantly faster, demonstrating the advantage of the learned semantically rich latent space.
+
+
+\input{tables/ablation_enc_supp}
+\input{tables/recon_supp}
+
+\subsection{More Quantitative Results}
+\input{tables/t2i_supp}
+Tab.~\ref{tab:t2i_benchmark_supp} reports quantitative results on two additional prompt sets.
+\revision{
+Tab.~\ref{tab:t2i_geneval_with_fluxvae} and Tab.~\ref{tab:t2i_geneval_with_vavae} present comparisons against FLUX VAE and VA-VAE on GenEval~\cite{ghosh2023geneval}.
+Tab.~\ref{tab:t2i_with_flux_vae_nocfg} and Tab.~\ref{tab:t2i_with_va_vae_nocfg_cfg} further compare the main metrics under settings with and without CFG.
+Across all configurations, our tokenizer consistently outperforms both FLUX VAE and VA-VAE in generation quality, regardless of whether CFG is applied.
+}
+
+
+
+\input{tables/t2i_nocfg}
+
+
+\input{tables/t2i_geneval}
+
+
+\input{tables/t2i_with_vavae}
+\input{tables/t2i_geneval_with_vavae}
+
+\subsection{More Qualitative Results}
+\label{sec:qualitative_supp}
+
+\revision{
+Fig.~\ref{fig:t2i_flux_nocfg} and Fig.~\ref{fig:t2i_vavae} show the comparison with FLUX-VAE (withou CFG) and VA-VAE (with CFG).
+}
+
+Fig. \ref{fig:imagenet_qualitative} shows our sampled results of class-conditioned image generation on ImageNet 256$\times$256 dataset, trained with 800 epochs.
+
+Fig. \ref{fig:t2i_qualitative_256} shows our sampled results of text-to-image generation at resolution 256$\times$256, trained with 200K steps. 
+
+Fig. \ref{fig:t2i_qualitative_512_sq1} and Fig. \ref{fig:t2i_qualitative_512_sq2} show our sampled results of text-to-image generation at resolution 512$\times$512. Fig. \ref{fig:t2i_qualitative_512_rect1} and Fig. \ref{fig:t2i_qualitative_512_rect2} further show results at different aspect ratios, including portrait mode and landscape mode. All these results are generated using the model trained with 290K steps.
+
+\input{tables/latent_analysis}
+\input{fig_tex/experiments/latent_vis_pca}
+
+
+\subsection{Analysis of the Semantics of the Latent Space}
+\revision{
+Fig.~\ref{fig:latent_space_vis} shows PCA visualizations of the latent space. The figure compares the latent spaces produced by three tokenizers (Vanilla VAE, VA-VAE, and Ours) with the output of the pretrained DINOv2 encoder as a semantic reference. Vanilla VAE tends to produce latents that are either overly smooth or overly sharp, while VA-VAE exhibits oversmoothing. In contrast, our latent space most closely resembles the structure of DINOv2 features, reflecting its stronger semantic structure.
+}
+
+\revision{
+Besides, Tab.~\ref{tab:latent_space_analysis} shows the quantitative analysis of the latent space. We evaluate several distributional metrics such as CKNNA~\cite{huh2024platonic}, Total Variation, and Gini Coefficient. While our latent space aligns more closely with the DINOv2 space than other tokenizers in metrics like CKNNA and Total Variation, VA-VAE appears closest in terms of metrics like Gini Coefficient. We note, however, that each of these metrics captures only one aspect of the latent distribution, and none of them individually correlates perfectly with semantic quality. This is why we relied primarily on linear probing to evaluate the semantic of the latent space.}
+
+\subsection{Failure Case}
+Fig.~\ref{fig:t2i_failure_512} shows the failure case of our method.  Issues include inaccurate rendering of clock numerals (\eg, the 12), incorrect object counts, incorrect long text generation, and difficulties in rendering fine details such as hands.
+
+\input{fig_tex/supp/failure}
+
+
+
+\section{LLM Usage}
+In preparing this manuscript, we used large language models (LLMs) as general-purpose writing assistants for grammar corrections, rephrasing, and clarity/concision edits. All LLM-suggested edits were reviewed and verified by the authors, who take full responsibility for the final manuscript.
+% We use LLMs in two main ways. First, we use LLMs to polish the paper writing by correcting grammar and improve paper writing. Second, we use LLMs to generate Python code to plot the line charts.
+
+
+
+
+
+\clearpage
+\input{fig_tex/supp/reconstruction_imagenet}
+
+\input{fig_tex/supp/imagenet_convergence}
+\input{fig_tex/supp/t2i_convergence}
+\input{fig_tex/supp/t2i_with_flux_nocfg}
+\input{fig_tex/supp/t2i_with_vavae}
+
+
+\input{fig_tex/supp/imagenet_256_1M}
+
+
+\input{fig_tex/supp/t2i_256_200k}
+
+
+
+\input{fig_tex/supp/t2i_512_290k_sq}
+
+
+\input{fig_tex/supp/t2i_512_290k_rect}
+
+
+
+
+% \clearpage
+% \bibliography{iclr2026_conference}
+% \bibliographystyle{iclr2026_conference}
+
+% \appendix
+% \section{Appendix}
+% You may include other additional sections here.
+

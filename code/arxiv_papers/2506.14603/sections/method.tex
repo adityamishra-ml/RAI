@@ -1,0 +1,180 @@
+\begin{wrapfigure}{r}{0.5\textwidth}
+    \centering
+    \vspace{-5mm}
+    \includegraphics[width=\linewidth]{figures/img512_samples_2.jpg}
+    \caption{Two-step AYF samples on ImageNet512.}
+    \vspace{-5mm}
+    \label{fig:img512_samples}
+\end{wrapfigure}
+
+\vspace{-1mm}
+\section{Continuous-Time Flow Map Distillation} \label{sec:method}
+\vspace{-2mm}
+Flow maps generalize diffusion, flow-based and consistency models within a single unified framework by training a neural network $\mathbf{f}_\theta(\rvx_t, t, s)$ to map noisy inputs $\rvx_t$ directly to any point $\rvx_s$ along the PF-ODE in a single step. Unlike consistency models, which only perform well for single- or two-step generation but degrade in multi-step sampling, flow maps remain effective at all step counts.%
+
+In \Cref{sec:cm_multistep_bad}, we first show that standard consistency models are incompatible with multi-step sampling, leading to inevitable performance degradation beyond a certain step count.
+Next, in \Cref{sec:fmm_losses}, we introduce two novel continuous-time objectives for distilling flow maps from a pretrained flow model.
+Finally, in \Cref{sec:autoguidance}, we explain how we leverage autoguidance to sharpen the flow map.
+\Cref{sec:training_tricks} addresses implementation details.
+The detailed training algorithm for AYF is provided in the Appendix.\looseness=-1
+\vspace{-2mm}
+
+\subsection{Consistency Models are Flawed Multi-Step Generators} \label{sec:cm_multistep_bad}
+\vspace{-2mm}
+CMs are a powerful approach to turn flow-based models into one-step generators. To allow CMs to trade compute for sample quality, a multi-step sampling procedure was introduced by \citet{cm}. This process sequentially denoises noisy $\rvx_t$ by first removing all noise to estimate the clean data and then reintroducing smaller amounts of noise. However, in practice, this sampling procedure performs poorly as the number of steps increases and most prior works only demonstrate 1- or 2-step results.\looseness=-1
+
+To understand this behavior, we analyze a simple case where the initial distribution is an isotropic Gaussian with standard deviation $c$, i.e. $p_{\textrm{data}}(\rvx) = \mathcal{N}(\mathbf{0}, c^2\mI)$. The following theorem shows that regardless of how accurate a (non-optimal) CM is, increasing the number of sampling steps beyond a certain point will lead to worse performance due to error accumulation in that setting.%
+\begin{theorem}[Proof in Appendix] %
+\label{thm:cm_multistep_bad}
+Let $ p_{\textrm{data}}(\rvx) = \mathcal{N}(\mathbf{0}, c^2\mI) $ be the data distribution, and let $\mathbf{f}^*(\rvx_t, t)$ denote the optimal consistency model. 
+For any $\delta > 0$, there exists a suboptimal consistency model $\mathbf{f}(\rvx_t, t)$ such that
+\begin{equation*}
+    \mathbb{E}_{\rvx_t \sim p(\rvx,t)}\!\bigl[\| \mathbf{f}(\rvx_t, t) - \mathbf{f}^*(\rvx_t, t) \|_2^2\bigr] < \delta
+    \quad
+    \text{for all } t \in [0,1],
+\end{equation*}
+and there is some integer $N$ for which \textbf{increasing} the number of sampling steps beyond $N$ \textbf{increases} the Wasserstein-2 distance of the generated samples to the ground truth distribution (i.e. a worse approximation of the ground truth).
+
+\end{theorem}
+
+
+This suggests that CMs, by design, are not suited for multi-step generation. 
+Interestingly, when $c = 0.5$---a common choice in diffusion model training, where the data is often normalized to this std. dev.~\cite{edm}---multi-step CM sampling with a non-optimal CM produces the best samples at two steps (\Cref{fig:multistep_cm_small}). This is in line with common observations in the literature~\cite{scm}.
+This behavior is the opposite of standard diffusion models, which improve as the number of steps increases. Prior works have attempted to address this issue (see \Cref{related_work}), and they all ultimately reduce to special cases of flow maps.\looseness=-1
+
+
+\begin{wrapfigure}{r}{0.4\textwidth}
+    \centering
+    \vspace{-8mm}
+    \includegraphics[width=0.99\linewidth]{figures/multistep_cm_gaussian_c=0.5_small4.png}
+    \caption{Wasserstein-2 distance between multi-step consistency samples and data distribution ($c{=}0.5$).}
+    \label{fig:multistep_cm_small}
+    \vspace{-5mm}
+\end{wrapfigure}
+
+
+
+
+
+\vspace{5mm}
+\subsection{Learning Flow Maps}
+\label{sec:fmm_losses}
+\vspace{-2mm}
+Flow maps are neural networks $\mathbf{f}_\theta(\rvx_t, t, s)$ that generalize CMs by mapping a noisy input $\rvx_t$ directly to any other point $\rvx_s$ by following the PF-ODE from time $t$ to $s$. When $s = 0$, they reduce to standard CMs. When performing many small steps, they become equivalent to regular flow or diffusion model sampling with the PF-ODE and Euler integration. A valid flow map $\mathbf{f}_\theta(\rvx_t, t, s)$ must satisfy the \textit{general boundary condition} $\mathbf{f}_\theta(\rvx_t, t, t) = \rvx_t$ for all $t$.
+As is done in prior work, this is enforced in practice by parameterizing the model as $\mathbf{f}_\theta(\rvx_t, t, s) = c_{\textrm{skip}}(t, s) \rvx_t + c_{\textrm{out}}(t, s) \mathbf{F}_\theta(\rvx_t, t, s)$ where $c_{\textrm{skip}}(t, t) = 1$ and $c_{\textrm{out}}(t, t) = 0$ for all $t$. 
+In this work, we set $c_{\textrm{skip}}(t, s) = 1$ and $c_{\textrm{out}}(t, s) = (s - t)$ for simplicity and to align it with an Euler ODE solver.  
+
+Unlike CMs, which perform poorly in multi-step sampling, flow maps are designed to excel in this scenario. Additionally, their ability to fully traverse the PF-ODE enables them to accelerate tasks such as image inversion and editing by directly mapping images to noise~\cite{li2024bidirectional}.\looseness=-1 
+
+As we are interested in distilling a diffusion or flow matching model, we assume access to a pretrained velocity model $\rvv_\phi(\rvx_t, t)$. The flow map model is trained by aligning its single-step predictions with the trajectories generated by the teacher's PF-ODE, i.e. $\frac{\mathrm{d}\rvx_t}{\mathrm{d}t} = \rvv_\phi(\rvx_t, t)$. We propose two primary methods for training flow maps.
+The first training objective aims to ensure that for a fixed $s$, the output of the flow map remains constant as we move $(\rvx_t, t)$ along the PF-ODE. Let $\theta^- = \text{stopgrad}(\theta)$. The theorem below summarizes the approach. We call this loss \textit{AYF-Eulerian Map Distillation (AYF-EMD)}, as it can also be interpreted as a variant of the Eulerian loss of \citet{Boffi2024FlowMM}. The AYF-EMD loss naturally generalizes the loss used to train continuous-time consistency models~\cite{cm,scm}, as it reduces to the same objective when $s = 0$. Interestingly, it also generalizes the standard flow matching loss, to which it reduces in the limit as $s \to t$. See Appendix for details.
+\begin{theorem}[Proof in Appendix]\label{thm:emd_loss} %
+Let $\mathbf{f}_\theta(\rvx_t, t, s)$ be the flow map. Consider the loss function defined between two adjacent starting timesteps $t$ and $t' = t + \epsilon(s - t)$ for a small $\epsilon > 0$, 
+\begin{equation*}
+\mathbb{E}_{\rvx_t, t, s}\left[w(t, s) ||\mathbf{f}_\theta(\rvx_t, t, s) - \mathbf{f}_{\theta^-}(\rvx_{t'}, t', s)||_2^2\right],
+\end{equation*}
+where $\rvx_{t'}$ is obtained by applying a 1-step Euler solver to the PF-ODE from $t$ to $t'$.
+In the limit as $\epsilon \to 0$, the gradient of this objective with respect to $\theta$ converges to:
+\begin{equation}\nonumber
+    \nabla_\theta \mathbb{E}_{\rvx_t, t, s} \left[ w'(t, s) \mathrm{sign}(t - s) \cdot \mathbf{f}_\theta^{\top}(\rvx_t, t, s) \cdot \frac{\mathrm{d} \mathbf{f}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}t} \right],
+\end{equation}
+where $w'(t, s) = w(t, s) \times |t - s|$.
+\end{theorem}
+
+The second approach ensures consistency at timestep $s$ instead. This method tries to ensure that for a fixed $(\rvx_t, t)$, the trajectory $\mathbf{f}_\theta(\rvx_t, t, \cdot)$ is aligned with that points' PF-ODE. We call this loss \textit{AYF-Lagrangian Map Distillation (AYF-LMD)}, as it is related to the Lagrangian loss of \citet{Boffi2024FlowMM}. The theorem below formalizes this approach.\looseness=-1 
+\begin{theorem}[Proof in Appendix] %
+\label{thm:lmd_loss}
+Let $\mathbf{f}_\theta(\rvx_t, t, s)$ be the flow map. Consider the loss function defined between two adjacent ending timesteps $s$ and $s' = s + \epsilon(t - s)$ for a small $\epsilon > 0$, 
+\begin{equation*}
+\mathbb{E}_{\rvx_t, t, s}\left[w(t, s) ||\mathbf{f}_\theta(\rvx_t, t, s) - ODE_{s' \to s}[\mathbf{f}_{\theta^-}(\rvx_t, t, s')]||_2^2\right],
+\end{equation*}
+where $ODE_{t\to s}(\rvx)$ refers to running a 1-step Euler solver on the PF-ODE starting from $\rvx$ at timestep $t$ to timestep $s$.
+In the limit as $\epsilon \to 0$, the gradient of this objective with respect to $\theta$ converges to:
+\begin{align}
+    \nabla_\theta \mathbb{E}_{\rvx_t, t, s} \left[ w'(t, s) \, \mathrm{sign}(s - t) \cdot \mathbf{f}_\theta^{\top}(\rvx_t, t, s) \notag \cdot \left( \frac{\mathrm{d} \mathbf{f}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}s} - \rvv_\phi(\mathbf{f}_{\theta^-}(\rvx_t, t, s), s) \right) \right], \notag
+\end{align}
+where $w'(t, s) = w(t, s) \times |t - s|$.
+\end{theorem}
+
+In our 2D toy experiments, comparing the two objectives above, we found the AYF-LMD objective to be more stable. 
+However, when applied to image datasets, it leads to overly smoothened samples that drastically reduce the output quality (see Appendix for detailed ablation studies).\looseness=-1 %
+
+
+\vspace{-1mm}
+\subsection{Sharpening the Distribution with Autoguidance} \label{sec:autoguidance}
+\vspace{-1mm}
+The training objective of diffusion- and flow-based models strongly encourages the model to cover the entire data distribution. Yet it lacks enough data to learn how to generate good samples in the tails of the distribution. 
+The issue is even worse in distilled models which use fewer sampling steps.
+As a result, many prior distillation methods rely on adversarial objectives to achieve peak performance, often sacrificing diversity and ignoring low-probability regions altogether.
+The most commonly used technique to partially address this in conditional diffusion and flow-based models is classifier-free guidance (CFG)~\cite{ho2022classifier}. CFG trains a flow or diffusion model for both conditional and unconditional generation and steers samples away from the unconditional regions during sampling. Prior works~\cite{meng2023distillation,scm} have explored distilling CFG with great success. However, CFG struggles with overshooting the conditional distribution at large guidance scales, which leads to overly simplistic samples~\cite{kynkaanniemi2024applying}.\looseness=-1
+
+Recently, \citet{karras2024auto} introduced autoguidance as a better alternative for CFG. Unlike CFG, this technique works for unconditional generation as well.
+Autoguidance uses a smaller, less trained version of the main model for guidance, essentially steering samples away from low-quality sample regions in the probability distribution, where the weaker guidance model performs particularly poorly. We found that distilling autoguided teacher models can significantly improve performance compared to standard CFG. To the best of our knowledge, we are the first to demonstrate the distillation of autoguided teachers.
+Specifically, during flow map distillation we define the guidance scale $\lambda$ and use the autoguided teacher velocity
+\begin{equation}
+    \rvv^{\textrm{guided}}_\phi(\rvx_t, t) = \lambda \rvv_\phi(\rvx_t, t) + (1-\lambda)\rvv^{\textrm{weak}}_\phi(\rvx_t, t),
+\end{equation}
+where $\rvv^{\textrm{weak}}_\phi$ represents the weaker guidance model.
+In summary, we use autoguidance in the teacher as a mechanism to ``sharpen'' the distilled flow map model. %
+See Appendix for a visual comparison between autoguidance and CFG on a 2D toy distribution.
+
+
+
+
+
+
+\vspace{-2mm}
+
+\subsection{Training Tricks} \label{sec:training_tricks}
+\vspace{-2mm}
+Training continuous-time CMs has historically been unstable~\citep{ict,geng2024consistency}. Recently, sCM~\citep{scm} addressed this issue by introducing techniques focused on parameterization, network architectures, and modifications to the training objective. Following their approach, we stabilize time embeddings and apply tangent normalization, while also introducing a few additional techniques to further improve stability.\looseness=-1
+
+Our image models are trained with the AYF-EMD objective objective in \Cref{thm:emd_loss}, which relies on the tangent function $\frac{\mathrm{d}\mathbf{f}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}t}$. Under our parametrization, this tangent function is computed by\looseness=-1
+\begin{equation} \label{eq:emd_detailed}
+    \frac{\mathrm{d} \mathbf{f}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}t} = \left(\frac{\mathrm{d}\rvx_t}{\mathrm{d}t} - \mathbf{F}_{\theta^-}(\rvx_t, t, s)\right)  + (s - t) \times \frac{\mathrm{d} \mathbf{F}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}t},
+\end{equation}
+where $\frac{\mathrm{d}\rvx_t}{\mathrm{d}t} = \rvv_\phi(\rvx_t, t)$ represents the direction given by the pretrained diffusion or flow model along the PF-ODE. We find that most terms in this formulation are relatively stable, except for $\frac{\mathrm{d} \mathbf{F}_\theta(\rvx_t, t, s)}{\mathrm{d}t} = \nabla_{\rvx_t} \mathbf{F}_\theta(\rvx_t, t, s) \frac{\mathrm{d}\rvx_t}{\mathrm{d}t} + \partial_t \mathbf{F}_\theta(\rvx_t, t, s)$. Among these, the instability originates mainly from $\partial_t \mathbf{F}_\theta(\rvx_t, t, s)$, which can be decomposed into 
+\begin{equation}\nonumber
+    \partial_t \mathbf{F}_\theta(\rvx_t, t, s) = \frac{\partial c_{\textrm{noise}}(t)}{\partial t} \cdot \frac{\partial emb(c_{\textrm{noise}})}{\partial c_{\textrm{noise}}} \cdot \frac{\partial \mathbf{F}_{\theta}}{\partial emb},
+\end{equation}
+where $emb(\cdot)$ refers to the time embeddings, most commonly in the form of positional embeddings~\citep{ho2020ddpm,vaswani2017attention} or Fourier embeddings~\citep{song2020score,tancik2020fourier}. sCM~\cite{scm} proposes several techniques to stabilize this term including tangent normalization, adaptive weighting, and tangent warmup.\looseness=-1
+
+We use tangent normalization~\cite{scm}, i.e. $\frac{\mathrm{d}\mathbf{f}_{\theta^-}}{\mathrm{d}t}\rightarrow \frac{\mathrm{d}\mathbf{f}_{\theta^-}}{\mathrm{d}t}/(||\frac{\mathrm{d}\mathbf{f}_{\theta^-}}{\mathrm{d}t}||+c)$ with $c=0.1$, as we find it to be critical for stable training. However, in our experiments, adaptive weighting had no meaningful impact and can be removed. 
+We make a few tweaks to the time embeddings and tangent warmup to ensure compatibility with flow matching and better training dynamics which we describe below.  
+
+\vspace{-3mm}
+\paragraph{Stabilizing the Time Embeddings}  
+The time embedding layers are one of the causes for the instability of $\partial_t \mathbf{F}_\theta(\rvx_t, t, s)$. As noted in \citep{scm}, the $c_{\textrm{noise}}$ parameterization used in most CMs is based on the EDM~\citep{edm} framework, where the noise level is defined as $c_{\textrm{noise}}(\sigma) = \log(\sigma)$. In the flow matching framework, which we use, the noise level for a timestep $t$ is given by $\sigma_t = \frac{t}{1-t}$, which can lead to instabilities when passing through a $\log$ operation as $t \to 0$ or $t \to 1$.
+To address this, we modify the time parameterization by setting \( c_{\textrm{noise}}(t) = t \), ensuring stable partial derivatives. To utilize pretrained teacher model checkpoints trained with different time parameterizations, we first finetune the student's time embedding module to align with the outputs of the original checkpoints. For example, if we want to adapt EDM2 checkpoints, which use \( \sigma_t = \frac{t}{1-t} \), we minimize the following objective:\looseness=-1
+\begin{equation}\nonumber
+    \mathbb{E}_{t \sim p(t)} \left[ \left\lVert emb_{\textrm{new}}(t) - emb_{\textrm{original}} \left(\log 
+    \left(\sigma_t\right)\right) \right\rVert_2^2 \right].
+\end{equation}
+This approach enables us to re-purpose nearly any checkpoint, making it compatible with our flow matching framework with minimal finetuning, rather than training new models from scratch.\looseness=-1
+
+\vspace{-3mm}
+\paragraph{Regularized Tangent Warmup}
+We initialize the student model with pretrained flow matching or diffusion model weights, following prior work to speed up training~\cite{scm,cm}. \citet{scm} proposed a gradual warmup procedure for the second term in \Cref{eq:emd_detailed}, i.e., $\frac{\mathrm{d}\mathbf{f}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}t}$. Specifically, they introduced a coefficient $r$ that linearly increases from 0 to 1 over the first 10k training iterations, gradually incorporating the term. 
+This warmup has a clear intuitive motivation. When considering only the first term in \Cref{eq:emd_detailed} (i.e., the $r = 0$ case), the objective simplifies to a regularization term that encourages flow maps to remain close to straight lines (please see the Appendix for the derivation): %
+\begin{equation}\label{eq:funny_equation}
+\begin{split}
+    & \nabla_{\theta} \left[ \operatorname{sign}(t - s) \mathbf{f}_\theta^\top(\rvx_t, t, s) \times \left(\frac{\mathrm{d}\rvx_t}{\mathrm{d}t} - \mathbf{F}_{\theta^-}(\rvx_t, t, s)\right)\right] \propto \nabla_\theta [|| \mathbf{F}_\theta(\rvx_t, t, s) - \rvv_\phi(\rvx_t, t) ||_2^2].
+\end{split}
+\end{equation}
+Therefore, for $r < 1$, the warmed-up loss with coefficient $r$ is equivalent to a weighted sum of the actual loss and this regularization term:
+\begin{gather*}
+    \nabla_{\theta} \left[ \text{sign}(t - s) \mathbf{f}_\theta^\top(\rvx_t, t, s) \left(\frac{\mathrm{d}\rvx_t}{\mathrm{d}t} - \mathbf{F}_{\theta^-}(\rvx_t, t, s) + r (s - t) \frac{\mathrm{d}\mathbf{F}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}t} \right) \right] \\
+    = r \nabla_\theta \left[ \text{sign}(t - s) \mathbf{f}_\theta^\top(\rvx_t, t, s) \frac{\mathrm{d} \mathbf{f}_{\theta^-}(\rvx_t, t, s)}{\mathrm{d}s} \right] + (1 - r) \nabla_\theta \left[ |t - s| \cdot ||\mathbf{F}_\theta(\rvx_t, t, s) - \rvv_\phi(\rvx_t, t)||_2^2 \right].
+\end{gather*}
+
+In our experiments, training these models for too long after the warmup phase can cause destabilization. A simple fix is to clamp $r$ to a value smaller than 1, ensuring some regularization remains. We found $r_{\max} = 0.99$ to be effective in all cases.
+
+
+\vspace{-3mm}
+\paragraph{Timestep scheduling}
+As in standard diffusion, flow-based, and consistency models, selecting an effective sampling schedule for $(t, s)$ during training is crucial.  
+Similar to standard consistency models, where information must propagate from $t=0$ to $t=1$ over training, flow map models propagate information from small intervals $|s - t| = 0$ to large ones $|s - t| = 1$.   
+For details on our practical implementation of the schedules, as well as a complete training algorithms, please see the Appendix.\looseness=-1 %
+
+
+

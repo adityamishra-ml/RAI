@@ -1,0 +1,134 @@
+\section{Method}
+\label{sec:method}
+
+This section details the architecture of LSRM. We first formulate the Stage 1 dense reconstruction transformer, specifying the model's inputs, outputs, and notation. We then describe our Stage 2 sparse reconstruction transformer, which is initialized from the dense model and adapts NSA to significantly expand the context window. Finally, we detail two key improvements that maximize reconstruction fidelity and hardware efficiency. Additional background on NSA is provided in Appendix~\ref{sec:app_nsa}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/network.pdf}
+\caption{\textbf{Network architecture of LSRM.} Our method employs a two-stage coarse-to-fine pipeline. In Stage 1, a Dense Reconstruction Transformer generates a coarse, low-resolution volume. Stage 2 utilizes this coarse volume to initialize the active sparse volume tokens and predicts high-resolution sparse residuals, constructing the final 3D representation.}
+\label{fig:network}
+\end{figure}
+
+\subsection{Stage 1: Coarse Dense Reconstruction for Initialization}
+We first train a dense reconstruction transformer for lower resolution reconstruction; its weights and intermediate predictions are then used to initialize the Stage 2 sparse reconstruction transformer. 
+
+\paragraph{Image and Volume Tokenization} The inputs consist of a sparse set of $M$ posed images ($M\in [12, 18]$ similar to \cite{li2025lirm}), with camera parameters explicitly encoded as Pl\"ucker rays. Let $\{\mb{I}_m\}_{m=1}^M$ denote the non-overlapping $8 \times 8$ patches extracted from the $256 \times 256$ input views, yielding a spatial token map of resolution $S^\text{img}_\text{d} = 32$ per view. Let $\{\mb{R}_m\}_{m=1}^M$ denote their corresponding Pl\"ucker rays. We compute the combined multi-view image tokens, $\mb{y}$, by fusing a linear projection of the patches and rays with features extracted from a frozen DINOv3 \cite{simeoni2025dinov3} encoder:
+\begin{equation}
+    \mb{y} = \left\{ \text{Linear}(\mb{I}_m, \mb{R}_m) + \text{Linear}(\text{DINOv3}(\text{Upsample}(\mb{I}_m))) \right\}_{m=1}^{M}
+\end{equation}
+Because DINOv3 natively operates on $16 \times 16$ patches, the input images are upsampled by 2 prior to encoding. Incorporating DINOv3 features significantly accelerates training convergence and improves the model's generalizability. 
+
+The volume tokens $\mb{x}$ are initialized from learned 3D positional embeddings. To avoid wasting GPU memory when later scaling to high-resolution grids in the Stage 2 sparse transformer, we factorize the embeddings along the three spatial axes. Instead of learning a dense parameter volume, we learn three independent 1D embeddings: $\mb{P}^\text{x} \in \mathbb{R}^{S^\text{vol}_\text{d} \times d}$, $\mb{P}^\text{y} \in \mathbb{R}^{S^\text{vol}_{\text{d}} \times d}$, and $\mb{P}^\text{z} \in \mathbb{R}^{S^\text{vol}_\text{d} \times d}$, where $d=1024$, $S^\text{vol}_\text{d}=16$ are the embedding dimension and the dense token volume's resolution. For a token at spatial coordinate $(i, j, k)$, its embedding $\mb{p}_{i,j,k}$ is simply the element-wise sum:
+\begin{equation}
+    \mb{p}_{i,j,k} = \mb{P}^\text{x}_i + \mb{P}^\text{y}_j + \mb{P}^\text{z}_k
+\end{equation}
+The resulting initialized volume tokens, $\mb{x} = \{\mb{p}_{i,j,k}\}$, are then concatenated with image tokens $\mb{y}$ and processed by the dense transformer blocks.
+
+\paragraph{Dense Reconstruction Transformer} Following prior works \cite{wei2024meshlrm, li2025lirm}, our dense transformer consists of 24 blocks with hidden dimension 1024. Unlike prior dense models, we use grouped-query attention with 32 query heads and only 2 key/value heads, providing the high KV-head compression required by the subsequent sparse transformer and exploited by our sequence-parallel training (Sec. \ref{sec:seqp}). Additionally, rather than standard monolithic self-attention, we use a gated mixture of cross-attention updates to evolve token representations. This decoupled design provides flexible, fine-grained control over attention branches in Stage 2—for example, allowing independent tuning of the number of selected KV-blocks ($L$) for image and volume tokens. Let $\mb{x}$ denote volume tokens and $\mb{y}$ denote image tokens. The attention module within one DenseBlock is:
+\begin{align}
+    \mb{o}^{\mb{x}} &= \mb{w}^{\text{x-self}} \text{CrossAttn}(\mb{x}, \mb{x}) + \mb{w}^{\text{x-cross}} \text{CrossAttn}(\mb{x}, \mb{y}) \label{eq:crossattn_1} \\
+    \mb{o}^{\mb{y}} &= \mb{w}^{\text{y-self}} \text{CrossAttn}(\mb{y}, \mb{y}) + \mb{w}^{\text{y-cross}} \text{CrossAttn}(\mb{y}, \mb{x}) \label{eq:crossattn_2} \\
+    \mb{w}^{\text{x-self}}, \mb{w}^{\text{x-cross}} &= \text{Sigmoid}(\text{Linear}_{\text{gate}}^{\mb{x}}(\mb{x})) \\
+    \mb{w}^{\text{y-self}}, \mb{w}^{\text{y-cross}} &= \text{Sigmoid}(\text{Linear}_{\text{gate}}^{\mb{y}}(\mb{y}))
+\end{align}
+We denote by $\mb{x}_\text{d}$ and $\mb{y}_\text{d}$ the volume and image token outputs from the final DenseBlock. We decode the volume tokens $\mb{x}_\text{d}$ into a dense feature volume via a linear projection. This layer upsamples spatial resolution by $4\times$, producing a grid of size $S^\text{vol}_\text{df} = 64$ while reducing feature dimension to $d_\text{f} = 32$:
+\begin{equation}
+    \mb{X}_\text{d} = \text{Linear}(\mb{x}_\text{d}), \quad \mb{X}_\text{d} \in \mathbb{R}^{{S^\text{vol}_\text{df}}^3 \times d_\text{f}} \label{eq:upsample}
+\end{equation}
+
+This dense feature volume, $\mb{X}_\text{d}$, can be utilized for either novel view synthesis or explicit textured mesh extraction via lightweight MLP decoders. With a slight abuse of notation, let $\mb{p} \in \mathbb{R}^3$ be a continuous 3D point sampled within the volume. We compute its corresponding properties as follows:
+\begin{align}
+    \mb{f} &= \text{Trilinear}(\mb{X}_\text{d}; \mb{p}) \\
+    \mb{z} &= \text{Sigmoid}(\text{MLP}_{\mb{z}}(\mb{f})), \quad \mb{z} \in \{\mb{a}, \mb{r}, \mb{m}\} \text{ or } \mb{z} = \mb{c} \label{eq:mlpdecode_1} \\
+    s &= \text{MLP}_{s}(\mb{f}) + s_\text{bias}(\mb{p}) \label{eq:mlpdecode_2}
+\end{align}
+where $\mb{f}$ is the trilinearly interpolated feature vector, $s$ is the predicted SDF, and $s_\text{bias}$ is an effective offset adapted from \cite{li2025lirm}. $\mb{c}$ denotes the emitted color for novel view synthesis. Alternatively $\mb{a}$, $\mb{r}$, and $\mb{m}$ represent the albedo, roughness, and metallic material properties for inverse rendering. For rendering, we adopt the VolSDF \cite{yariv2021volume} formulation due to its simplicity and effectiveness.
+
+\subsection{Stage 2: Sparse Reconstruction with Long Context Windows}
+
+For high-fidelity reconstruction in Stage 2, we substantially increase the resolutions of both the input images (e.g., $S^\text{img} = 3S^\text{img}_\text{d}=96$) and the volume grid (e.g., $S^\text{vol} = 6S^\text{vol}_\text{d}=96$). To efficiently handle the resulting expanded token sequence, we first describe how we extract active, spatially-sparse token subsets, and then present the spatial block partitioning required by our NSA mechanism, followed by the architecture of the sparse reconstruction transformer.
+
+\paragraph{Informative Token Selection} 
+We build a spatially-sparse token representation by retaining only the most informative image and volume tokens. For image tokens, we discard the background, preserving only patches that contain foreground pixels based on the foreground mask $\mb{M}^\text{img}$. For the volume tokens, we leverage the geometric prior from the Stage 1 dense transformer to compute a binary mask $\mb{M}^\text{vol}$. This mask identifies and retains only the voxels near the object surface, as these primarily determine the final appearance. Concretely, within a voxel at spatial coordinate $(i, j, k)$, we uniformly sample a grid of $T=4^3=64$ points $\mathcal{P}_{i,j,k} = \{\mb{p}_t\}_{t=1}^T$. We evaluate the SDF value $s_t$ at each point using the frozen Stage 1 dense feature volume $\mb{X}_\text{d}$ and set the voxel mask $\mb{M}^\text{vol}_{i,j,k}$ based on a distance threshold $\tau$:
+\begin{align}
+    s_t &= \text{MLP}_s(\text{Trilinear}(\mb{X}_\text{d}; \mb{p}_t)) \nonumber \\ 
+    \mb{M}_{i,j,k}^\text{vol} &= \mathbb{I} \Big( \min_{\mb{p}_t \in \mathcal{P}_{i,j,k}} |s_t| \le \tau \quad\text{or}\quad \big( \min_{\mb{p}_t \in \mathcal{P}_{i,j,k}} s_t \big) \cdot \big( \max_{\mb{p}_t \in \mathcal{P}_{i,j,k}} s_t \big) \le 0 \Big) \label{eq:surface_voxel_mask}
+\end{align}
+where $\mathbb{I}(\cdot)$ denotes the indicator function. This rule ensures that only voxels close to the underlying surface, or directly intersected by it, are instantiated as tokens for high-resolution processing.
+
+\paragraph{Block Partitioning and Compression}
+A na\"\i ve 1D sequence partitioning of tokens destroys spatial locality, which is detrimental to fine-grained 3D reconstruction. Therefore, we adopt a spatial block partitioning strategy similar to Direct3D-S2 \cite{wu2025direct3d}. We group active image and volume tokens based on their original 2D and 3D coordinates. Specifically, space is divided into discrete blocks of size $8 \times 8$ for images and $8 \times 8 \times 8$ for the volume, reducing the block-level resolutions to $S_\text{b}^\text{img} = S^\text{img} / 8$ and $S_\text{b}^\text{vol} = S^\text{vol} / 8$. Because uninformative tokens are removed, each spatial block contains a variable number of active tokens. To compute the block-level compressed keys ($\mb{k}^\text{cmp}$) and values ($\mb{v}^\text{cmp}$) required by NSA, we first pass the individual token keys $\mb{k}_t$ and values $\mb{v}_t$ within a block through a residual module ($\text{ResBlock}$), and then average the resulting features in-block ($\text{AvgPool}$):
+\begin{equation}
+    \mb{k}^\text{cmp} = \text{AvgPool}(\text{ResBlock}(\mb{k}_t)), \quad \mb{v}^\text{cmp} = \text{AvgPool}(\text{ResBlock}(\mb{v}_t)) \nonumber 
+\end{equation}
+
+\paragraph{Sparse Reconstruction Transformer} 
+The sparse reconstruction transformer uses the same number of transformer blocks (24) and hidden dimensions (1024) as the Stage 1 model. The key difference is that we replace the standard CrossAttn in Eq. \eqref{eq:crossattn_1} and \eqref{eq:crossattn_2} with NSACrossAttn, which uses GPU-friendly Triton kernels to combine coarse global context with sparse fine-grained context through separate attention branches. The compressed KV-head layout is crucial for making these Triton kernels memory efficient; Appendix~\ref{sec:app_nsa} provides additional implementation details. This structural alignment lets us initialize sparse-model weights directly from Stage 1, which significantly accelerates convergence. Furthermore, instead of predicting the high-resolution sparse volume from scratch, we train the sparse transformer to predict the residual over the dense prediction, an approach we found to be empirically much more effective. Let $\mb{x}_\text{d}^\text{up}$ and $\mb{y}_\text{d}^\text{up}$ denote the sparse tokens obtained by selecting and upsampling the informative regions of the dense predictions $\mb{x}_\text{d}$ and $\mb{y}_\text{d}$. The forward pass through the sparse transformer blocks is defined as:
+\begin{align}
+    \mb{x}^{(m)}, \mb{y}^{(m)} &= \text{NSABlock}^{(m)}\Big( \mb{x}^{(m-1)} + \text{Linear}^{(m)}(\mb{x}_\text{d}^\text{up}), \nonumber \\ 
+    &\qquad\qquad\qquad\quad\; \mb{y}^{(m-1)} + \text{Linear}^{(m)}(\mb{y}_\text{d}^\text{up}) \Big), \quad \text{for } m = 1 \dots 24 \\ 
+    \mb{x}_\text{s}, \mb{y}_\text{s} &= \mb{x}^{(24)} + \mb{x}_\text{d}^\text{up}, \, \mb{y}^{(24)} + \mb{y}_\text{d}^\text{up}
+\end{align}
+We project output tokens into a sparse feature volume $\mb{X}_\text{s}$ using the same linear layer as Eq. \eqref{eq:upsample}, resulting in resolution $S^\text{vol}_\text{f} = 4S^\text{vol}=384$. Note that $\mb{X}_\text{s}$ only contains features computed from selected active volume tokens. We therefore combine it with the full dense feature volume $\mb{X}_\text{d}$ during volume rendering. During ray marching, if a sampled point falls into a voxel $(i, j, k)$ where the mask $\mb{M}^\text{vol}_{i, j, k}$ is true, we query high-frequency features from $\mb{X}_\text{s}$. Conversely, if the point lies in empty space, we query the low-frequency features from $\mb{X}_\text{d}$. For points on the boundary between the two, we compute a linear combination of $\mb{X}_\text{s}$ and $\mb{X}_\text{d}$ to ensure smooth transitions. Finally, the lightweight MLP decoder processes these queried features exactly as in the dense reconstruction transformer.
+
+\begin{figure}[t]
+\begin{minipage}[c]{0.7\linewidth}
+\includegraphics[width=\columnwidth]{figures/attn_vs_3daware.pdf}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.28\linewidth}
+\caption{\textbf{Attention-score vs.\ 3D-aware selection.} Standard attention captures 2D-3D correspondence only in deep layers, whereas our 3D-aware routing ensures stable selection to enhance texture.}
+\label{fig:attn_vs_3daware}
+\end{minipage}
+\end{figure}
+
+
+
+\subsection{3D-Aware Block Routing}
+\label{sec:3daware}
+Although our experiments show that LSRM benefits from an expanded context window and already improves fidelity over SOTA, standard NSA KV-block selection remains a bottleneck. In vanilla NSA, token blocks are chosen solely from attention scores against $\mb{k}^\text{cmp}$. As Fig. \ref{fig:attn_vs_3daware} illustrates, this data-driven routing often works in deeper layers, yet early transformer blocks frequently miss the most spatially relevant blocks, which cascades through the network and reduces final reconstruction quality.
+
+To address this, we propose a 3D-aware routing strategy that selects KV-blocks using the coarse geometry established in Stage 1. We first assign an explicit 3D coordinate to each token. A volume token's coordinate $\mb{p}^\text{vol}$ is simply its voxel-center position. For an image token corresponding to an $8\times 8$ patch, its 3D location $\mb{p}^\text{img}$ is defined as the foreground surface point with the highest opacity, rendered via the dense feature volume $\mb{X}_\text{d}$. We then define the 3D point sets $\mathcal{P}^\text{img}$ and $\mathcal{P}^\text{vol}$ for image and volume blocks as the collections of token coordinates in the block. Our geometry-based block-selection rules are:
+
+\paragraph{Image/Volume to Image Blocks} 
+For a given query token with 3D coordinate $\mb{p} \in \{\mb{p}^\text{img}, \mb{p}^\text{vol}\}$, we first project $\mb{p}$ onto each input image plane using the known camera parameters. To limit computation, we retrieve the $B^\text{i}$ image blocks per view whose 2D centers are closest to this projection. Next, for each candidate block we compute the minimal 3D Euclidean distance between $\mb{p}$ and the point set $\mathcal{P}^\text{img}$. Finally, we select the $B^\text{i2i}$ (image queries) or $B^\text{v2i}$ (volume queries) candidates with the smallest such distances.
+
+\paragraph{Image/Volume to Volume Blocks} 
+Given the query coordinate $\mb{p} \in \{\mb{p}^\text{img}, \mb{p}^\text{vol}\}$, we compute its 3D Euclidean distance to the spatial centers of all volume token blocks. We then select the $B^\text{i2v}$ (for image queries) or $B^\text{v2v}$ (for volume queries) volume blocks with the smallest center distances.
+
+Fig. \ref{fig:attn_vs_3daware} compares our \emph{volume-to-image} block selection against the original NSA mechanism on a converged model. The visualization confirms that our geometric approach establishes far more accurate 2D-3D correspondences. In Sec. \ref{sec:exp}, we show this enhanced spatially-aware routing translates to substantial improvements in reconstructed texture details (Fig. \ref{fig:gso_qual_abla} and Tab. \ref{tab:gso_quan}).
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[c]{0.7\linewidth}
+\includegraphics[width=\columnwidth]{figures/time_token_dist.png}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.28\linewidth}
+\caption{\textbf{Token count vs. training time.} Distribution of active tokens and their corresponding training times for resolutions $S^\text{img}=96$ and $S^\text{vol}=64$. Each point represents a single data instance.}
+\label{fig:time_token_dist}
+\end{minipage}
+\end{figure}
+
+
+\subsection{Custom Sequence Parallelism for Workload Balancing} 
+\label{sec:seqp}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/seqp.pdf}
+\caption{\textbf{Custom sequence parallelism.} Toy example assuming $\le$4 tokens per spatial block across 3 GPUs. (a) Tokens are distributed evenly without breaking spatial blocks. (b) Tokens return to their source GPUs for decoding and volume rendering. (c) All-gather-KV ensures global context before every NSACrossAttn layer.}
+\label{fig:seqp}
+\end{figure}
+
+LSRM’s sparse tokenization yields highly variable active-token counts across instances, producing straggler GPUs that stall training (Fig. \ref{fig:time_token_dist}) and tightly limit attainable resolution during multi-GPU training, since each step waits for the slowest worker. Early attempts to cap per-GPU tokens with reservoir sampling routinely dropped as many as one third of active tokens, which destabilized optimization. To balance this dynamic workload systematically, we adapt context parallelism \cite{korthikanti2023reducing} into a custom \textbf{block-aware sequence parallelism}. Unlike naive splits that break the block structure required by NSA, our scheme spreads tokens evenly across GPUs while strictly keeping each spatial block on a single device. This preserves block locality, so window attention and KV-block compression are computed entirely on-device, with zero cross-GPU communication.
+
+To execute compressed (CmpAttn) and selected (SelAttn) attention over global context, tokens must still be routed efficiently. We use an All-gather-KV strategy \cite{liu2023ring,fang2024usp} that exploits our high KV compression. Concretely, we all-gather to replicate $(\mb{k}^\text{cmp}, \mb{v}^\text{cmp})$ and $(\mb{k}, \mb{v})$ on every GPU, while keeping queries ($\mb{q}$) locally sharded. Since the KV cache is small, the communication cost of this gather is modest. The result is a favorable trade-off that lets us balance compute across 8 GPUs. As shown in Fig. \ref{fig:seqp}, we perform an all-to-all collective before the first NSABlock to distribute token blocks globally, and then invoke all-gather on keys and values before SelAttn and CmpAttn.
+
+
+
+\subsection{Implementation, Training, and Inference Details}
+We train LSRM for novel-view synthesis (NVS) on 600K curated 3D models and then fine-tune it for inverse rendering. At each iteration, we randomly select 12--16 input views and 4 target views from 32 camera poses sampled on a sphere, following LIRM \cite{li2025lirm} and MeshLRM \cite{wei2024meshlrm} to ensure robustness to diverse camera trajectories. NVS training follows three stages: (1) We train the dense reconstruction transformer ($S^{\text{vol}}_{\text{d}}=16, S^{\text{img}}_{\text{d}}=32$), yielding a decoded volume resolution of $S^{\text{vol}}_{\text{df}}=64$ for $256 \times 256$ inputs. (2) We freeze the dense model and use its predictions to train the sparse reconstruction transformer on the fly. We start at lower resolutions ($S^{\text{img}}=64, S^{\text{vol}}=64$) to support larger batch sizes and quicker convergence. (3) We scale sparse resolutions to $S^{\text{img}}=96, S^{\text{vol}}=96$. This final stage relies on our custom block-aware sequence parallelism for stable training, with active image and volume token counts peaking at roughly 100K and 300K, respectively. Compared to recent SOTA like LIRM \cite{li2025lirm}---which processes a maximum of 8 images ($64 \times 64 \times 8 \approx 32\text{K}$ image tokens) and uses a hexaplane representation ($48 \times 48 \times 6 \approx 14\text{K}$ object tokens)---LSRM scales to $>\mathbf{2\times}$ more image tokens and $>\mathbf{20\times}$ more object tokens. These three stages require 5, 7, and 3 days, respectively, on 128 H100 GPUs. Across all stages, we optimize rendering, foreground mask, and depth losses, adding a numerical normal loss \cite{li2025lirm} during the final 500--1000 iterations to boost geometric fidelity.
+
+Because our goal is to evaluate context-window scaling, we reduce compute by initializing inverse rendering from the converged NVS weights. We apply two task-specific architectural changes: (1) we encode background images with a linear layer \cite{li2025lirm} to better disentangle lighting from materials, and (2) we initialize the BRDF prediction head with pre-trained weights from $\textbf{MLP}_\text{c}$. We reuse the same 600K 3D models, rendering them under real HDR environment maps with extensive augmentations. Fine-tuning mirrors the three-stage NVS schedule. For efficiency, we initialize the first two stages directly from their NVS counterparts and halve the training iterations, while the final stage initializes from the converged second stage. Additional training and loss details are provided in Appendix~\ref{sec:app_details}. 
+
+All inference experiments are conducted on a single NVIDIA H100 GPU. With 16 input images at the highest resolution, LSRM requires 40 GB peak GPU memory, and the sparse reconstruction transformer reconstructs an object in about 5 seconds on average. This remains orders of magnitude faster than optimization-based alternatives \cite{sun2023neural,munkberg2022extracting} and is comparable to LIRM's iterative refinement when using the same number of views.

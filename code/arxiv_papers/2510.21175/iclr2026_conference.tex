@@ -1,0 +1,986 @@
+\documentclass{article} % For LaTeX2e
+\usepackage{iclr2026_conference,times}
+
+% Optional math commands from https://github.com/goodfeli/dlbook_notation.
+\input{math_commands.tex}
+
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{subcaption}
+% In your preamble, make sure you have these lines:
+\usepackage{amsmath}
+\usepackage{amsthm}
+
+% You might want to define the theorem styles in the preamble as well, for example:
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{adjustbox}
+\usepackage{subcaption}
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{enumitem}
+
+% \documentclass{article}
+% 미테이블 색상 기능을 쓰려면 table 옵션과 함께 xcolor 불러오기
+\usepackage[table]{xcolor}
+% mygray 색 정의 (회색조, 0.9 밝기)
+\newcommand{\rev}[1]{\textcolor{blue}{#1}}
+\usepackage{multirow}
+\usepackage{array}
+\newcolumntype{y}[1]{>{\raggedright\arraybackslash}p{#1pt}}
+\newcolumntype{x}[1]{>{\centering\arraybackslash}p{#1pt}}
+\definecolor{mygray}{gray}{0.9}
+\usepackage{graphicx}
+\usepackage{enumitem}
+% 기본 회전 각도를 90°로 한 매크로
+\newcommand{\rot}[1]{\rotatebox{45}{\makebox[4em][c]{#1}}}
+\usepackage{wrapfig}
+% --- Preamble ---
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{siunitx}
+\usepackage{tabularx} % 긴 텍스트 칼럼 자동 줄바꿈
+\sisetup{detect-all, table-number-alignment=center, table-format=4.1}
+
+
+\title{
+Memory-Free Continual Learning\\
+with Null Space Adaptation\\
+for Zero-Shot Vision-Language Models
+% Vision-Language Models Can Continually Learn by Adapting to their Intrinsic Null Space
+}
+
+% Authors must not appear in the submitted version. They should be hidden
+% as long as the \iclrfinalcopy macro remains commented out below.
+% Non-anonymous submissions will be rejected without review.
+
+\author{%
+  Yujin Jo and Taesup Kim$^\dagger$ \\
+  \\
+  Graduate School of Data Science\\
+  Seoul National University\\
+}
+
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\iclrfinalcopy % Uncomment for camera-ready version, but NOT for submission.
+\begin{document}
+
+
+\maketitle
+\begingroup
+\renewcommand{\thefootnote}{\fnsymbol{footnote}}
+\setcounter{footnote}{2} % 1 -> dagger in fnsymbol sequence
+\footnotetext{Corresponding author.}
+\endgroup
+
+\begin{abstract}
+Pre-trained vision-language models (VLMs), such as CLIP, have demonstrated remarkable zero-shot generalization, enabling deployment in a wide range of real-world tasks without additional task-specific training.
+However, in real deployment scenarios with evolving environments or emerging classes, these models inevitably face distributional shifts and novel tasks.
+In such contexts, static zero-shot capabilities are insufficient, and there is a growing need for continual learning methods that allow models to adapt over time while avoiding catastrophic forgetting.
+We introduce NuSA-CL (Null Space Adaptation for Continual Learning), a lightweight memory-free continual learning framework designed to address this challenge.
+NuSA-CL employs low-rank adaptation and constrains task-specific weight updates to lie within an approximate null space of the model's current parameters.
+This strategy minimizes interference with previously acquired knowledge, effectively preserving the zero-shot capabilities of the original model.
+Unlike methods relying on replay buffers or costly distillation, NuSA-CL imposes minimal computational and memory overhead, making it practical for deployment in resource-constrained, real-world continual learning environments.
+Experiments show that our framework not only effectively preserves zero-shot transfer capabilities but also achieves highly competitive performance on continual learning benchmarks. 
+These results position NuSA-CL as a practical and scalable solution for continually evolving zero-shot VLMs in real-world applications.
+
+% Experiments show that NuSA-CL effectively preserves zero-shot transfer capabilities and outperforms state-of-the-art methods on sequential learning benchmarks.
+
+
+% Pre-trained Vision-Language Models (VLMs) like CLIP serve as foundational backbones for modern AI systems, yet their static nature presents a critical challenge in dynamic environments. How can these models continually learn from new data while retaining their vast, pre-trained knowledge? Traditional continual learning methods that rely on external memory or architectural expansion suffer from ever-increasing complexity and cost. We ask: what if, instead of adding more, we could utilize the underutilized space within the model itself?
+% We introduce NuSA-CL (Null Space Adaptation for Continual Learning), a lightweight memory-free framework that imposes a persistent learning constraint to fundamentally mitigate interference. Crucially, unlike methods that merely initialize updates in a low-energy subspace, NuSA-CL strictly confines all task-specific Low-Rank Adaptation (LoRA) updates to an orthogonal null space throughout the entire training process. This interference-free subspace is dynamically identified from the model's current weight matrices before each new task. Experiments show that our framework not only effectively preserves zero-shot transfer capabilities but also achieves highly competitive performance on continual learning benchmarks, positioning it as a practical and scalable solution for the lifelong adaptation of large-scale foundation models.
+\end{abstract}
+
+\section{Introduction}
+Vision-language foundation models such as CLIP~\citep{clip} have brought about a major shift in artificial intelligence by enabling zero-shot generalization. Their powerful text-image aligned representations now serve as the perceptual core for a new generation of systems, including Multimodal large language models (MLLMs) like LLaVA~\citep{liu2023visualinstructiontuning, liu2024improvedbaselinesvisualinstruction} and Vision-language-action (VLA) models for robotics~\citep{kim2024openvlaopensourcevisionlanguageactionmodel, shukor2025smolvlavisionlanguageactionmodelaffordable}.
+However, these advanced systems inherit a critical limitation from their static backbones: In settings where data distributions and user requirements are constantly evolving, their knowledge is frozen. To bridge the gap between static foundation models and the demands of real-world deployment without resorting to massive retraining, Continual Learning (CL) has emerged as a promising solution. CL allows models to incrementally acquire new knowledge while preventing catastrophic forgetting of both pre-trained and previously learned tasks.
+
+Existing CL paradigms, however, face a fundamental scalability wall. Storage-based methods, which rely on experience replay or reference data~\citep{sahaGradientProjectionMemory2021,wangTrainingNetworksNull2021}, are inherently constrained by storage costs that grow linearly with the number of tasks. On the other hand, expansion-based methods introduce new modules for each task, such as adapters or prompts~\citep{yuBoostingContinualLearning2024,tangMindInterferenceRetaining2024}, forcing a model's parameters and architectural complexity to grow unbounded over time. While effective on short-term benchmarks, these dominant approaches are ill-suited for true lifelong learning. Even many parameter-efficient fine-tuning (PEFT) techniques still depend on explicitly storing prior task information to mitigate interference~\citep{liangInfLoRAInterferenceFreeLowRank2024,luVisualPromptTuning2024}.
+
+We argue that overcoming this scalability wall requires a paradigm shift from relying on external resources to enabling a model to adapt using only its intrinsic structure. We propose NuSA-CL (Null Space Adaptation for Continual Learning), a continual learning framework that enables a model with a fixed capacity to efficiently reorganize its own knowledge to accommodate new information.
+NuSA-CL dynamically identifies an underutilized null space in the model's current weights via SVD before each new task and strictly confines all weight updates within these interference-free dimensions throughout training.
+This data-agnostic process concludes by merging the update into the backbone, maintaining a fixed parameter budget. By preserving the model's core knowledge, NuSA-CL enables stable continual adaptation, offering the ultimate form of scalability with zero storage overhead, zero auxiliary model load, and zero parameter growth which is a crucial set of properties for resource-constrained environments such as autonomous agents or on-device AI.
+
+% --- FIGURE PLACEHOLDER ---
+\begin{figure}[t!]
+    \centering
+    \includegraphics[width=0.80\columnwidth]{figure/framework.png} 
+    \caption{\textbf{The NuSA-CL framework.} Starting with the weights from the previous task $W_{t-1}$, we first perform SVD to identify the intrinsic null space. A new low-rank update $\Delta W_t$ is then learned under a persistent constraint that confines it to this space. Finally, the update is merged to produce the new weights $W_t \leftarrow W_{t-1} + \Delta W_t$, completing the cycle.}
+    \label{fig:method_overview}
+\end{figure}
+% -------------------------
+
+
+Our contributions are summarized as follows:
+\begin{itemize}[leftmargin=2em]
+    \item We propose NuSA-CL, a novel memory-free and resource-efficient continual learning method for vision-language foundation models, designed to operate effectively in resource-constrained environments without relying on memory buffers or knowledge distillation.
+    \item NuSA-CL introduces a null space-constrained low-rank update strategy that integrates new knowledge into an approximate null space of the pre-trained parameters, thereby preserving zero-shot generalization while enabling stable and incremental learning.    
+    \item Our method demonstrates significant computational and memory efficiency, making it well-suited for real-world applications that demand lifelong adaptability under limited resources.
+\end{itemize}
+% \begin{itemize}
+%     \item We propose NuSA-CL, a novel memory-free continual learning framework for VLMs that leverages the model's internal weight structure to achieve ultimate scalability, free from external dependencies on past data or models.
+%     \item NuSA-CL introduces a practical mechanism that dynamically identifies and persistently constrains updates within the model's intrinsic null space, inherently mitigating interference.
+%     \item We experimentally demonstrate that NuSA-CL offers superior computational and memory efficiency compared to state-of-the-art methods. We show that this efficiency does not compromise performance, as NuSA-CL achieves highly competitive results on challenging CL benchmarks, proving that scalable adaptation is viable without ever-increasing resource costs.
+% \end{itemize}
+
+
+\section{Related Work}
+\label{sec:related_work}
+
+
+
+% \begin{figure}[t!]
+%     \centering
+%     \begin{subfigure}[b]{0.48\textwidth}
+%         \centering
+%         \includegraphics[width=\textwidth]{figure/ExistingCL.png}
+%         \caption{Conceptual comparison of CL paradigms.}
+%         \label{fig:concept_diagram}
+%     \end{subfigure}
+%     \hfill % This creates a flexible space between the two subfigures
+%     \begin{subfigure}[b]{0.48\textwidth}
+%         \centering
+%         \includegraphics[width=\textwidth]{figure/RadarChart.png}
+%         \caption{Performance vs. Efficiency trade-off.}
+%         \label{fig:radar_chart}
+%     \end{subfigure}
+%     \caption{\textbf{Motivation for Intrinsic Adaptation.} (a) Storage-based and expansion-based CL paradigms face a scalability wall due to increasing data or parameter costs. Our Intrinsic Adaptation maintains a fixed model capacity. (b) NuSA-CL achieves competitive performance (right axis) while being significantly more efficient across all cost metrics (other axes) compared to state-of-the-art methods.}
+%     \label{fig:motivation}
+% \end{figure}
+
+
+\subsection{Continual Learning with Parameter-Efficient Fine-Tuning}
+Continual learning (CL) aims to adapt models to a sequence of tasks without the catastrophic forgetting of previously acquired knowledge~\citep{li2017lwf, rebuffi2017icarl, chaudhry2019tinyepisodicmemoriescontinual, ding2022lwfvr}. A central challenge is the \textit{stability-plasticity trade-off}, which is amplified in foundation models like CLIP, where forgetting undermines not only past tasks but also the general-purpose zero-shot capabilities acquired during pre-training~\citep{wortsman2022robustwiseft, zhang2023slcaslowlearnerclassifier, tan2024semanticallyshiftedincrementaladaptertuningcontinual}. While full fine-tuning methods like ZSCL~\citep{zhengPreventingZeroShotTransfer2023} can be effective, they often require resource-intensive techniques, hindering their scalability.
+Parameter-Efficient Fine-Tuning (PEFT) offers a lightweight alternative by restricting updates to a small subset of parameters. This family includes prompt-based methods that isolate task-specific knowledge~\citep{wang2022learning, wang2022dualprompt} and adapter-based methods that insert small, trainable modules for each task~\citep{yuBoostingContinualLearning2024, tangMindInterferenceRetaining2024, wuSLoRAScalableLowRank2025, weiOnlineLoRATaskfreeOnline2024}. However, many of these approaches still externalize new knowledge into task-specific modules, which contributes to parameter growth over long task sequences. In contrast, our work focuses on adapting the model's core weights within a fixed parameter budget.
+
+Our method targets the underlying zero-shot vision–language model itself. Such encoders are increasingly used as multimodal foundation components that extract visual features for larger systems, including MLLMs and VLA agents, so enabling them to continually absorb new visual knowledge under a fixed parameter budget and without external storage is crucial. While higher-level components (e.g., language heads, instruction-tuned decoders, or policy layers) can be continually trained via instruction tuning or task-specific adaptation, our method provides a complementary mechanism at the feature-encoding level rather than a direct competitor to full multimodal generation stacks.
+
+\subsection{Orthogonal Projection and Null Space Approaches}
+To explicitly mitigate interference, orthogonal projection techniques constrain parameter updates to subspaces that are orthogonal to those encoding prior knowledge. Prior works typically project new updates away from subspaces identified using stored information, such as past data, features, or gradients ~\citep{wangTrainingNetworksNull2021, sahaGradientProjectionMemory2021, zhaoRethinkingGradientProjection2023}. For instance, InfLoRA ~\citep{liangInfLoRAInterferenceFreeLowRank2024} adapts this concept to LoRA but still necessitates a memory bank of past gradients to enforce orthogonality.
+This reliance on external memory contrasts with our strictly memory-free approach. Our method is distinct in that it derives the approximate null space intrinsically from the model's current weight structure via SVD, requiring no access to or storage of past data, features, or gradients.
+
+\subsection{SVD-Guided Adaptation in Foundation Models}
+Several recent methods explore using the spectral properties of a model's weights to guide adaptation, primarily for single-task fine-tuning~\citep{ lingamSVFTParameterEfficientFineTuning2024, yangCorDAContextOrientedDecomposition2025, tangLoRANullLowRankAdaptation2025}. These approaches involve adapting either principal components \citep{mengPiSSAPrincipalSingular2024} or, conversely, minor low-energy components to minimize interference with pre-trained knowledge ~\citep{wangMiLoRAHarnessingMinor2025}. While insightful, these methods differ from our work in two fundamental ways. First, they are designed for single-task adaptation, not the long-term, sequential learning required in CL. Second, and most critically, they use the low-energy subspace only for initialization, allowing the weight updates to deviate from this subspace during training. Our method, in contrast, enforces a persistent constraint, ensuring updates are strictly confined to the dynamically identified null space. This enables stable, lifelong learning within a fixed-capacity model.
+
+\section{Method: Null Space Adaptation for Continual Learning}
+\label{sec:method}
+The core of NuSA-CL is a cyclical, data-agnostic adaptation process that enables a model to learn from a new task while preserving previously acquired knowledge. For each task in a sequence, the process unfolds in three stages as illustrated in Figure~\ref{fig:method_overview}: 
+\textbf{(1) Null Space Identification via SVD:} We begin with the model's current weights, $W_{t-1}$, and perform Singular Value Decomposition (SVD) to identify a low-energy subspace, that is, the intrinsic null space where prior knowledge is minimally encoded.
+\textbf{(2) Constrained Adaptation:} We then train a task-specific, low-rank update, $\Delta W_t$, for the current task. Crucially, this update is persistently constrained to lie strictly within the identified null space throughout training. 
+\textbf{(3) Weight Merging:} After training, the learned update is merged directly into the backbone weights, producing the updated model $W_t \leftarrow W_{t-1} + \Delta W_t$. This evolved model, with its fixed parameter budget, then serves as the starting point for the next task, where the cycle repeats.
+
+\subsection{Identifying The Intrinsic Null Space}
+\label{sec:method_svd}
+
+Let $W \in \mathbb{R}^{m \times n}$ be a weight matrix from the model. We compute its SVD, $W = U\Sigma V^\top$, to analyze its spectral properties. We posit that the principal components, associated with high-energy singular values, encode the core knowledge of the model. To provide a principled basis for our approach, we first verify the existence of a sufficiently large low-energy subspace. We identify the dimension $k$ of the principal space by finding the smallest integer that captures at least a $\rho$ fraction of the total spectral energy:
+\begin{equation}
+    \sum_{i=1}^{k} \sigma_i^2 \geq \rho \cdot \|W\|_F^2
+    \label{eq:energy_threshold}
+\end{equation}
+The remaining $d-k$ dimensions constitute the intrinsic null space, spanned by the basis vectors $(U_n, V_n)$. For practical stability and to maintain a consistent number of trainable parameters across all layers and tasks, we cap the dimension of our update by a hyperparameter $r_{\max}$. The effective rank $r$ of our update is thus defined as $r = \min\bigl(d-k,\,r_{\max}\bigr)$.
+% \begin{equation}
+%     r = \min(d-k, r_{\max})
+%     \label{eq:effective_rank}
+% \end{equation}
+
+We can now express the decomposition as:
+\begin{equation}
+U = [U_p \; U_n], \quad V = [V_p \; V_n], \quad \Sigma = \begin{bmatrix} 
+\Sigma_p & 0 \\ 0 & \Sigma_n 
+\end{bmatrix}, 
+\end{equation}
+where $(U_p, V_p)$ represent the top-$k$ components of the principal subspace, and $(U_n, V_n)$ span the approximate null space.
+
+\subsection{Constrained Adaptation within the Null Space}
+\label{sec:method_constrained}
+
+To prevent interference with existing knowledge during continual learning, we impose a \textit{persistent constraint} that strictly confines all new parameter updates to the identified null space. We formulate the task-specific adaptation as a LoRA-like low-rank update $\Delta W \in \mathbb{R}^{m \times n}$, but with a critical modification. Instead of learning two projection matrices, we define the update as:
+\begin{equation}
+    \Delta W = U_n M V_n^\top
+    \label{eq:constrained_update}
+\end{equation}
+Here, the basis matrices $U_n$ and $V_n$ are derived from the SVD of the frozen weight $W$ and are themselves kept frozen during training for the current task. The intermediate matrix $M \in \mathbb{R}^{r \times r}$ is the only trainable component and is initialized as a zero matrix for each new task. This formulation ensures that the update $\Delta W$ is mathematically guaranteed to be orthogonal to the principal subspace of $W$, thereby minimizing interference. This persistent constraint is a key distinction from prior work~\citep{wangMiLoRAHarnessingMinor2025} that uses such subspaces only for initialization, after which updates are free to deviate.
+
+\subsection{Continual Adaptation via Update Merging}
+\label{sec:method_merging}
+
+A core component of NuSA-CL's scalability is its ability to operate within a fixed parameter budget. This is achieved by merging the learned low-rank update $\Delta W$ directly into the base weights after training on each task is complete. For a given task $t$, the new weight matrix $W_t$ is computed as:
+\begin{equation}
+    W_t \leftarrow W_{t-1} + \Delta W_t
+\end{equation}
+This update-and-merge cycle allows the model to sequentially accumulate knowledge from new tasks without adding any new parameters or modules. The resulting model, with its updated weights $W_t$, then becomes the starting point for the next task, $t+1$. At the beginning of the new task, the entire process repeats: the now-updated weights $W_t$ are decomposed via SVD to identify a new intrinsic null space, ensuring that the model is always adapting in directions that are least disruptive to its full, accumulated knowledge.
+
+\section{Theoretical Motivation}
+\label{sec:theory}
+
+In this section, we provide a theoretical motivation for our approach. We analyze the degree of interference in \textit{parameter space} to demonstrate how our persistent constraint provides a principled mechanism for mitigating catastrophic forgetting. Our analysis shows that by freezing the null space basis vectors $(U_n, V_n)$ and only learning the small intermediate matrix $M$ defined in Eq.~\ref{eq:constrained_update}, the update direction is guaranteed to be nearly orthogonal to the dominant components of the existing model weights.
+
+\subsection{Interference Bound for a Single Update}
+We first present a lemma that characterizes the interaction between the existing weights and a single task-specific update.
+
+\begin{lemma}[Bounded Interference via Null Space Constraint]
+Let $W = U\Sigma V^\top$ be the SVD of a weight matrix, and let $\Delta W = U_n M V_n^\top$ be an update restricted to its intrinsic null space. The interference in parameter space, measured by the Frobenius inner product, is bounded by:
+\begin{equation}
+    |\langle W, \Delta W \rangle_F| \le \sigma_{\text{max}}^{\text{null}} \cdot \|M\|_F
+\end{equation}
+where $\sigma_{\text{max}}^{\text{null}} := \sigma_{k+1}$ is the largest singular value within the null space.
+\label{lemma:interference}
+\end{lemma}
+\begin{proof}
+Expanding the inner product:
+$\langle W, \Delta W \rangle_F = \mathrm{Tr}(W^\top \Delta W) = \mathrm{Tr}(V \Sigma U^\top U_n M V_n^\top)$. 
+Since $U^\top U_n = [0; I_r]$ and $V^\top V_n = [0; I_r]$, the trace simplifies to:
+$\mathrm{Tr}(\Sigma_n M) \leq \|\Sigma_n\|_2 \cdot \|M\|_F = \sigma_{\max}^{{null}} \cdot \|M\|_F$ .
+\end{proof}
+
+\subsection{Forgetting Control in Continual Learning}
+The above lemma naturally generalizes to the continual learning setting, where multiple tasks are learned sequentially.
+\begin{theorem}[Cumulative Interference Bound]
+Let $W_t = W_{t-1} + \Delta W_t$, where $\Delta W_t = U_{t-1,n} M_t V_{t-1,n}^\top$ is the update for task $t$. The cumulative interference across $T$ tasks is bounded by:
+\begin{equation}
+    \sum_{t=1}^{T} |\langle W_{t-1}, \Delta W_t \rangle_F| \le \sum_{t=1}^{T} \sigma_{t,\text{max}}^{\text{null}} \cdot \|M_t\|_F.
+\end{equation}
+\label{theorem:cumulative}
+\end{theorem}
+This result demonstrates that by constraining updates to low-energy subspaces, NuSA-CL bounds the cumulative parameter-level interference across tasks. This provides a principled mechanism for mitigating catastrophic forgetting, as it minimizes disruptions to the dominant weight structures that encode prior knowledge.
+
+We emphasize that the above results are stated in parameter space and should be viewed as a local stability condition rather than a full function-level guarantee. Under standard smoothness assumptions, constraining updates in the principal directions limits how much predictions on past tasks can change, while most adaptation is pushed into the approximate null space. Empirically, Sec.~\ref{sec:analysis} shows that such null-space–guided updates consistently reduce forgetting compared to alternative subspace choices and baselines. Deriving tighter, function-level forgetting bounds remains an interesting direction for future work.
+
+\section{Experiments}
+\input{table/mtil_cost}
+\input{table/mtil_fewshot}
+
+\subsection{Experimental Setup}
+\paragraph{Benchmarks.}
+Our primary evaluation is conducted on the \textit{Multimodal Task Incremental Learning (MTIL) benchmark}~\citep{zhengPreventingZeroShotTransfer2023}, a sequence of 11 diverse vision datasets designed to test a model's ability to learn new tasks while preserving its core zero-shot capabilities. To assess long-sequence scalability, we also evaluate on the standard \textit{Class-Incremental CIFAR100} benchmark~\citep{krizhevsky2009learning}, splitting 100 classes into sequences of 10, 20, and 50 tasks. We report three key metrics: \textit{Transfer}, the zero-shot accuracy on unseen tasks; \textit{Avg.}, the average accuracy across all tasks during training; and \textit{Last}, the final average accuracy, which measures forgetting.
+
+\paragraph{Implementation and Baselines.}
+All experiments use the CLIP ViT-B/16 backbone. Our method, NuSA-CL, identifies the null space for each task using a cumulative energy cutoff and caps the LoRA update rank at $r_{\mathrm{max}}=128$. We compare NuSA-CL against three categories of baselines. (1) \textit{Full Fine-Tuning Models} (e.g., Continual-FT, ZSCL) update all ~150M parameters and require significantly more computational resources (e.g., 4 GPUs in our experiments) compared to the single GPU usage of PEFT methods. (2) \textit{Storage-based PEFT Models} require additional, often expanding, storage, including MoE-Adapters~\citep{yuBoostingContinualLearning2024}, DIKI~\citep{tangMindInterferenceRetaining2024}, and InfLoRA~\citep{liangInfLoRAInterferenceFreeLowRank2024}. (3) \textit{Storage-Free PEFT Models}, the most practical and challenging setting, includes standard LoRA~\citep{huLoRALowRankAdaptation2021}, MiLoRA~\citep{wangMiLoRAHarnessingMinor2025}, and our method. For methodological relevance, we re-implemented the most comparable LoRA-based methods within a unified framework, applying adapters to both vision and text encoders with a consistent rank and merging them after each task.
+
+\subsection{Results}
+% \input{table/cil}
+\paragraph{NuSA-CL Demonstrates a Superior Efficiency-Performance Tradeoff.}
+Table~\ref{tab:mtil_cost} presents our main results on the full-shot MTIL benchmark. As shown, storage-based PEFT methods like MoE-Adapters~\citep{yuBoostingContinualLearning2024} achieve the highest final accuracy. However, this comes at a significant cost: MoE-Adapters requires nearly 60M parameters and an expanding router library, while ZSCL~\citep{zhengPreventingZeroShotTransfer2023} incurs a massive computational overhead of 47.24 GPU-Hours. In contrast, NuSA-CL establishes a new state-of-the-art within the practical and challenging storage-free setting, significantly outperforming other competitors like LoRA and MiLoRA. The key finding is that NuSA-CL achieves performance highly competitive with the storage-based SOTA while being orders of magnitude more efficient. Specifically, compared to MoE-Adapters, NuSA-CL uses ~40x fewer parameters (1.5M vs. 59.8M), zero additional storage, less than half the peak GPU memory, and is nearly 3x faster (1.21 vs. 3.42 GPU-Hours). This result highlights a vastly superior performance-to-cost tradeoff, positioning NuSA-CL as a powerful and scalable solution.
+
+% \paragraph{NuSA-CL Excels in Data-Efficient, Few-Shot Learning.}
+% To further probe the robustness of our approach, we conduct a focused analysis on the challenging 5-shot MTIL benchmark, with results in Table~\ref{tab:mtil_fewshot}. As established in Table~\ref{tab:mtil_cost}, Storage-free PEFT strategies represent the most practical paradigm for efficient continual learning. We therefore focus our analysis on this category to determine which low-rank adaptation strategy is most effective when data is scarce. 
+% his setting acts as a stress test, magnifying the fundamental differences between each approach. The results clearly demonstrate the superiority of our null-space adaptation strategy. NuSA-CL achieves the best performance across all summary metrics, decisively outperforming InfLoRA, the strongest competitor in this group. This indicates that our persistent null-space constraint is a fundamentally more robust and data-efficient strategy for mitigating forgetting than alternatives like subspace initialization (MiLoRA) or gradient projection (InfLoRA), validating the core mechanism of NuSA-CL.
+
+\paragraph{NuSA-CL Excels in Data-Efficient, Few-Shot Learning.}
+To further probe the robustness of our approach, we conduct a focused analysis on the challenging 5-shot MTIL benchmark, with results in Table~\ref{tab:mtil_fewshot}. 
+As summarized in Table~\ref{tab:mtil_cost}, we distinguish two axes of practicality: (i) whether the backbone parameter budget is fixed across tasks, and (ii) whether external storage (e.g., replay buffers or gradient memories) is required. Table~\ref{tab:mtil_fewshot} focuses on PEFT continual learning methods that share the same CLIP backbone capacity and thus operate under a fixed backbone parameter budget. Within this regime, LoRA, MiLoRA, and NuSA-CL are strictly storage-free, whereas InfLoRA is storage-based, maintaining an additional gradient projection memory on top of the backbone.
+This setting acts as a stress test, magnifying the fundamental differences between each approach. 
+
+The results clearly demonstrate the superiority of our null-space adaptation strategy. NuSA-CL achieves the best performance across all summary metrics, decisively outperforming InfLoRA, the strongest competitor in this group. This indicates that our persistent null-space constraint is a fundamentally more robust and data-efficient strategy for mitigating forgetting than alternatives like subspace initialization (MiLoRA) or gradient projection (InfLoRA), validating the core mechanism of NuSA-CL.
+
+
+\paragraph{Scalability in Long-Sequence Incremental Learning.}
+Finally, to address the critical question of long-sequence scalability, we evaluate NuSA-CL on the Class-Incremental CIFAR100 benchmark. 
+Table~\ref{tab:cifar100} shows that, although CLIP’s zero‐shot predictions already exceed naïve fine‐tuning (FT) and LwF~\citep{li2017lwf}, those baselines exhibit severe forgetting as tasks increase. Even ZSCL~\citep{zhengPreventingZeroShotTransfer2023}’s Last accuracy falls below 68\% in the 50‐step split. 
+The advantage of our method becomes increasingly pronounced as the task sequence lengthens. In the most challenging 50-step scenario, NuSA-CL achieves a final `Last` accuracy of 71.85\%, significantly outperforming the strongest baseline, ZSCL, by a large margin of over 4.4\%. This result provides strong empirical evidence that our dynamic, task-wise re-computation of the null space is an effective and scalable strategy for lifelong learning, confirming the longevity of our approach even after 50 sequential tasks.
+
+% By contrast, our method yields the best Last performance across all splits (74.5\%, 73.8\%, and 71.9\% for 10/20/50 steps) while maintaining very competitive Avg. scores. Remarkably, even in the prolonged 50‐step regime, our method continues to recompute and leverage a fresh low‐interference subspace, preserving prior knowledge effectively. This demonstrates that our method not only scales to the 11‐task MTIL setting but also remains robust across very long class‐incremental sequences.
+
+
+
+\input{table/cil}
+
+\section{Analysis}
+\label{sec:analysis}
+
+In this section, we analyze the effectiveness of NuSA-CL from multiple angles. We first visualize and explain how NuSA-CL's learning dynamics—knowledge accumulation versus overwriting—fundamentally differ from conventional methods. We then establish why adapting within the null space is a superior strategy for continual learning. Finally, we experimentally validate our core mechanisms and justify the choice of key hyperparameters.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figure/nullspace_11tasks.png}
+  % \caption[Knowledge Accumulation vs. Overwriting]{
+  %   \textbf{Our method actively accumulates knowledge by utilizing the model's intrinsic capacity, while other methods overwrite it.}
+  %   The plots track the evolution of the effective rank (solid lines, left axis) and the null ratio (dashed lines, right axis) for the text and vision encoders.
+  %   NuSA-CL is the only method to show a steady increase in effective rank, demonstrating that it fills the underutilized null space to learn new tasks. This provides direct evidence for its ability to mitigate catastrophic forgetting.
+  % }
+\caption{
+\textbf{Null-space dynamics across tasks.}
+The plots show the evolution of the effective rank (solid lines, left axis) and the null ratio (dashed lines, right axis) for the text and vision encoders.
+While Full-FT and LoRA exhibit nearly static spectral behavior, NuSA-CL shows a consistent increase in effective rank over tasks, indicating progressive utilization of previously underexplored spectral directions.
+This trend suggests that NuSA-CL integrates new knowledge by expanding into low-energy subspaces rather than overwriting dominant principal components.
+}
+  \label{fig:nullspace-evolution}
+\end{figure}
+
+\subsection{Null Space Dynamics: Accumulation vs. Overwriting}
+Figure~\ref{fig:nullspace-evolution} illustrates a fundamental divergence in the learning dynamics of NuSA-CL compared to conventional fine-tuning approaches. The plots track the model's \textbf{effective rank} (solid lines), representing the capacity used to encode core knowledge, and the \textbf{null ratio} (dashed lines), the remaining underutilized capacity. 
+The effective rank (\%) is defined as the minimum percentage of dimensions required to capture 95\% of the weight matrix's total spectral energy ($r_{95}/d$). $r_{95}$ is computed per layer as the smallest integer satisfying Eq.~\ref{eq:energy_threshold}. The reported $r_{95}$ values in figures and tables are averaged across layers, and therefore may appear as fractional values.
+
+Conventional methods such as LoRA and Full-FT exhibit near-static spectral behavior. As shown in Figure~\ref{fig:nullspace-evolution} and detailed in Appendix Table~\ref{tab:nullspace_num}, their spectral properties remain almost static across all 11 tasks. For instance, the effective rank of LoRA's vision output projection layer barely changes, shifting trivially from an initial 447.42 to 447.58. This spectral inertia suggests that these methods do not exploit the model's underutilized capacity; instead, they primarily overwrite knowledge within the existing principal subspace, leaving the vast null space dormant.
+
+In contrast, our method actively \textbf{accumulates knowledge} by progressively filling this underutilized space. For the same vision output layer, NuSA-CL's effective rank shows a clear and consistent increase. This trend, observed across all attention layers, provides direct quantitative evidence that NuSA-CL dynamically reshapes the parameter space to integrate new information. This additive learning process is the core mechanism behind NuSA-CL's ability to mitigate catastrophic forgetting and build a more informationally dense representation over time.
+
+A natural question arises regarding the long-term viability of this approach: does the null space eventually become exhausted? Our analysis indicates that it does not. The "null space" is a low-energy spectral region, not a finite, empty container. The quantitative data in Appendix Table~\ref{tab:nullspace_num} confirms this. Even after learning 10 diverse and challenging tasks, the number of available null directions in the most saturated layer (vision output projection) is still 313.58. This is more than double our empirically chosen update rank ($r_{max}=128$), demonstrating that a substantial, low-interference subspace persists for future adaptation.
+
+To probe longer-horizon behavior under a highly correlated task stream, we further analyze the 50-step CIFAR-100 CIL benchmark (Table~\ref{tab:cifar100}), where all steps are constructed from a single dataset and thus share highly correlated visual features. Our spectral analysis in Appendix Table~\ref{tab:cifar_svd} shows that the effective rank and null-space ratio measured at the beginning of Step~1 and Step~50 remain essentially stable across all attention projection matrices. These results indicate that null-space–guided updates do not induce spectral collapse even in highly correlated task streams.
+
+\subsection{Why the Null Space? Subspace Selection Strategy}
+
+\begin{figure}[t]
+    \centering
+    % --- 왼쪽: Subspace Selection 그래프 ---
+    \begin{subfigure}[b]{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure/ablation_subspace_forgetting.png}
+        \caption{Subspace Selection}
+        \label{fig:subspace}
+    \end{subfigure}
+    \hfill % 수평 공간 채우기
+     % --- 왼쪽: Optimal Update Rank 그래프 ---
+    \begin{subfigure}[b]{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure/ablation_rank.png}
+        \caption{Maximum Update Rank ($r_{max}$)}
+        \label{fig:rank}
+    \end{subfigure}
+    \caption{
+    \textbf{Ablations on subspace choice and update rank.}
+    \textbf{(Left) Subspace selection.}
+    Across all ranks, the \textit{Tail} (null-like) subspace consistently yields lower forgetting than \textit{Top} and \textit{Random}, indicating that low-energy directions provide a low-interference region for continual updates.
+    \textbf{(Right) Maximum update rank.}
+    Within the \textit{Tail} subspace, overall continual learning performance is maximized at $r_{\max}=128$ (measured by Transfer, Avg., and Last), suggesting that a moderate rank balances retention (stability) and task adaptation (plasticity).
+    }
+
+    % \caption{\textbf{Ablations on subspace and rank.}
+    % \textbf{(Left) Subspace selection.} Across ranks, \textit{Tail} (null-like) consistently yields the lowest forgetting than \textit{Top} and \textit{Random}).
+    % \textbf{(Right) Update rank.} On the \textit{Tail} subspace, overall CL performance peaks around $r_{\max}{=}128$ (cf.\ Transfer/Avg./Last), indicating that a moderate rank balances retention (stability) and on-task adaptation (plasticity).}
+    \label{fig:ablation_combo}
+\end{figure}
+
+
+\paragraph{Tail outperforms Top and Random in mitigating forgetting.}
+To identify an update subspace that minimizes catastrophic forgetting, we analyze how different spectral directions affect knowledge retention and adaptation.
+We compare three low-rank initialization strategies—\textit{Top} (largest singular directions), \textit{Tail} (smallest, null-like directions), and \textit{Random}—using a fixed rank $r=128$ and 1000 training iterations per task on the 11 MTIL datasets.
+Forgetting (defined as the average drop from post-task to final performance) is reported in Fig.~\ref{fig:subspace}, with detailed per-rank results in Appx.~~\ref{tab:subspace}.
+
+Across all tested ranks, the \textit{Tail} strategy consistently yields the lowest forgetting.
+For example, at $r=128$, \textit{Tail} achieves 2.57\% forgetting compared to 4.44\% for \textit{Top} and 4.57\% for \textit{Random}.
+Although forgetting gradually increases with larger ranks (from 1.46\% at $r=32$ to 5.11\% at $r=256$), \textit{Tail} remains superior at every rank.
+These results indicate that low-energy directions form a safer region for continual updates, reducing interference with previously acquired knowledge.
+
+\paragraph{Balancing stability and plasticity for continual learning.}
+Does this imply that “the smaller (purer) the null space, the better” for continual learning? Not necessarily. As shown in Fig.~\ref{fig:rank}, overall CL performance is maximized around an update rank of $r_{\max}{=}128$, which balances stability (retention) and plasticity (on-task adaptation). Consistent with Table~\ref{tab:subspace}, we observe a stability–plasticity trade-off at \emph{both} the update-rank dimension and the subspace choice: increasing rank improves \textbf{Target} performance (accuracy on the currently learned task) but induces more forgetting, and \textit{Top} attains marginally higher \textbf{Target} accuracy on the current task yet suffers substantially larger forgetting. Because continual learning is ultimately constrained by retention, these results motivate our design in NuSA-CL: operate in the null space (\textit{Tail}) and cap the update rank at $r_{\max}$ to maintain stability while preserving competitive adaptation.
+
+% \subsection{The Importance of a Persistent Constraint}
+% A key differentiator of NuSA-CL is its persistent constraint towards null space of previous weight space, where the null space bases $(U_n, V_n)$ and only learning the small intermediate matrix $M$ during task-specific adaptation. To validate this design, we compared it against a strategy that only uses the null space for initialization similar to MiLoRA~\citep{huLLMAdaptersAdapterFamily2023}. In table, the results were impressive: freezing the bases was critical for preventing catastrophic forgetting and maintaining high transfer performance. Unfreezing the bases led to a significant performance degradation, confirming that a persistent, rather than temporary, constraint is essential for stable continual learning. 
+
+% \subsection{Lightweight SVD Initialization}
+% Our SVD initialization is a fast, one-time calculation per task, taking less than one minute in total for the entire 11-task benchmark. In contrast, a method like InfLoRA requires heavy, data-dependent forward passes for its subspace design, accumulating to ~81 minutes of overhead. This validates that our initialization is fundamentally more lightweight and practical.
+
+% \subsection{Ablation studies}
+% Finally, we justify the energy cutoff threshold ($\rho$). As shown in Fig~\ref{tab:cutoff_robustness}, we found our method to be highly robust to the choice of $\rho$, with performance remaining stable across a wide range of values. These results demonstrate that NuSA-CL's effectiveness is not reliant on sensitive hyperparameter tuning.
+
+% Also, we compare the effectiveness of adapting only the text encoder (\textit{Text-only}), only the vision encoder (\textit{Vision-only}), and both encoders jointly (\textit{Both}) in continual learning settings. Table~\ref{fig:core_ablations} shows that multimodal tuning achieves the best performance across all metrics, suggesting that jointly updating text and vision encoders enables better alignment and knowledge retention. 
+% % Notably, \textit{Vision-only} tuning consistently underperforms in both \textit{Transfer} and \textit{Avg.} scores. 
+% % This suggests that isolating updates to the visual branch may insufficiently preserve the cross-modal semantic structure encoded in the frozen text encoder, limiting generalization in downstream tasks.
+
+
+% \input{table/ablation}
+
+
+\subsection{Validation of NuSA-CL's Design Principles}
+% To validate the core design choices underpinning NuSA-CL's effectiveness, we conduct a series of targeted ablation studies. We demonstrate that our persistent constraint mechanism is critical for performance, our data-agnostic SVD initialization is exceptionally lightweight, and our method is robust to key hyperparameter settings.
+
+\paragraph{Core Mechanisms are Critical.}
+As shown in Table~\ref{tab:ablation_core}, our core design choices are essential for success. The \textit{persistent constraint} is vital; unfreezing the null space bases ($U_n, V_n$) to make them trainable leads to a significant drop in performance, confirming that a strict, persistent constraint is necessary to prevent forgetting. Similarly, \textit{multimodal adaptation} is superior, as jointly updating both text and vision encoders is key to maintaining cross-modal alignment.
+
+\paragraph{Practicality and Robustness.}
+A potential concern for our method is the overhead of SVD and sensitivity to hyperparameters. However, our analysis shows NuSA-CL is both practical and robust, shown in Table~\ref{tab:ablation_svd_cutoff}. The SVD initialization is exceptionally lightweight. While our data-agnostic SVD is a one-time calculation per task with negligible overhead, competing methods like InfLoRA require heavy, data-dependent computations that scale poorly to design subspace using training dataset before learning. Furthermore, results show that performance is remarkably stable across a wide range of energy cutoff thresholds, demonstrating that NuSA-CL does not require sensitive hyperparameter tuning.
+
+\paragraph{Practical guidance for larger backbones.}
+In practice, we compute SVD once per task and per layer on the attention projection matrices (e.g., $W_q, W_k, W_v, W_o$), whose sizes remain moderate for CLIP-style backbones (e.g., up to $512\times 512$ for text and $768\times 768$ for vision in our ViT-B/16 experiments), making the spectral step inexpensive compared to standard forward–backward passes. While our empirical results focus on ViT-B/16, the same scaling behavior extends naturally to larger CLIP variants where attention projections typically have dimensionalities on the order of $768$–$1024$. In such cases, practitioners may adopt truncated or approximate SVD on selected layers to further reduce overhead; these engineering choices are orthogonal to the core method and primarily affect runtime rather than the underlying learning dynamics.
+
+
+\input{table/ablation}
+
+\section{Conclusion}
+This paper tackles the challenge of adapting vision-language models to evolving tasks without catastrophic forgetting and without the unsustainable resource costs of methods whose storage or parameter counts grow linearly with the number of tasks, rendering them impractical for lifelong learning. We introduce \textbf{NuSA-CL}, a memory-free framework based on intrinsic adaptation. NuSA-CL identifies underutilized null space directions and constrains low-rank updates to this subspace, integrating new knowledge while preserving pre-trained capabilities. The learned update is then merged into the base model, maintaining a fixed parameter budget.
+Across benchmarks, our method delivers a superior performance-efficiency trade-off: it outperforms other storage-free methods and rivals resource-intensive, storage-based approaches at a fraction of the cost. Strong results on long task sequences validate its scalability and effectiveness for lifelong learning, positioning NuSA-CL as a practical solution for deploying adaptable vision--language models in resource-constrained settings.
+\paragraph{Limitations and future work.}
+NuSA-CL remains robust on sequences of up to 50 tasks with ViT-B, but its capacity under extreme lifelong settings where the available null space directions may saturate warrants further study. We also note that the SVD step, while negligible with our reduced SVD on ViT-B, could become a bottleneck for substantially larger models. Future work includes (i) quantifying sensitivity to task order and semantic relatedness, as highly correlated sequences may concentrate usage of specific null-space dimensions; and (ii) developing lightweight, more reversible integration strategies, enabling selective forgetting without relying on persistent external memory.
+
+
+
+
+
+% \section{Submission of conference papers to ICLR 2026}
+
+% ICLR requires electronic submissions, processed by
+% \url{https://openreview.net/}. See ICLR's website for more instructions.
+
+% If your paper is ultimately accepted, the statement {\tt
+%   {\textbackslash}iclrfinalcopy} should be inserted to adjust the
+% format to the camera ready requirements.
+
+% The format for the submissions is a variant of the NeurIPS format.
+% Please read carefully the instructions below, and follow them
+% faithfully.
+
+% \subsection{Style}
+
+% Papers to be submitted to ICLR 2026 must be prepared according to the
+% instructions presented here.
+
+% %% Please note that we have introduced automatic line number generation
+% %% into the style file for \LaTeXe. This is to help reviewers
+% %% refer to specific lines of the paper when they make their comments. Please do
+% %% NOT refer to these line numbers in your paper as they will be removed from the
+% %% style file for the final version of accepted papers.
+
+% Authors are required to use the ICLR \LaTeX{} style files obtainable at the
+% ICLR website. Please make sure you use the current files and
+% not previous versions. Tweaking the style files may be grounds for rejection.
+
+% \subsection{Retrieval of style files}
+
+% The style files for ICLR and other conference information are available online at:
+% \begin{center}
+%    \url{http://www.iclr.cc/}
+% \end{center}
+% The file \verb+iclr2026_conference.pdf+ contains these
+% instructions and illustrates the
+% various formatting requirements your ICLR paper must satisfy.
+% Submissions must be made using \LaTeX{} and the style files
+% \verb+iclr2026_conference.sty+ and \verb+iclr2026_conference.bst+ (to be used with \LaTeX{}2e). The file
+% \verb+iclr2026_conference.tex+ may be used as a ``shell'' for writing your paper. All you
+% have to do is replace the author, title, abstract, and text of the paper with
+% your own.
+
+% The formatting instructions contained in these style files are summarized in
+% sections \ref{gen_inst}, \ref{headings}, and \ref{others} below.
+
+% \section{General formatting instructions}
+% \label{gen_inst}
+
+% The text must be confined within a rectangle 5.5~inches (33~picas) wide and
+% 9~inches (54~picas) long. The left margin is 1.5~inch (9~picas).
+% Use 10~point type with a vertical spacing of 11~points. Times New Roman is the
+% preferred typeface throughout. Paragraphs are separated by 1/2~line space,
+% with no indentation.
+
+% Paper title is 17~point, in small caps and left-aligned.
+% All pages should start at 1~inch (6~picas) from the top of the page.
+
+% Authors' names are
+% set in boldface, and each name is placed above its corresponding
+% address. The lead author's name is to be listed first, and
+% the co-authors' names are set to follow. Authors sharing the
+% same address can be on the same line.
+
+% Please pay special attention to the instructions in section \ref{others}
+% regarding figures, tables, acknowledgments, and references.
+
+
+% There will be a strict upper limit of \textbf{9 pages} for the main text of the initial submission, with unlimited additional pages for citations. This limit will be expanded to \textbf{10 pages} for rebuttal/camera ready.
+
+% \section{Headings: first level}
+% \label{headings}
+
+% First level headings are in small caps,
+% flush left and in point size 12. One line space before the first level
+% heading and 1/2~line space after the first level heading.
+
+% \subsection{Headings: second level}
+
+% Second level headings are in small caps,
+% flush left and in point size 10. One line space before the second level
+% heading and 1/2~line space after the second level heading.
+
+% \subsubsection{Headings: third level}
+
+% Third level headings are in small caps,
+% flush left and in point size 10. One line space before the third level
+% heading and 1/2~line space after the third level heading.
+
+% \section{Citations, figures, tables, references}
+% \label{others}
+
+% These instructions apply to everyone, regardless of the formatter being used.
+
+% \subsection{Citations within the text}
+
+% Citations within the text should be based on the \texttt{natbib} package
+% and include the authors' last names and year (with the ``et~al.'' construct
+% for more than two authors). When the authors or the publication are
+% included in the sentence, the citation should not be in parenthesis using \verb|\citet{}| (as
+% in ``See \citet{Hinton06} for more information.''). Otherwise, the citation
+% should be in parenthesis using \verb|\citep{}| (as in ``Deep learning shows promise to make progress
+% towards AI~\citep{Bengio+chapter2007}.'').
+
+% The corresponding references are to be listed in alphabetical order of
+% authors, in the \textsc{References} section. As to the format of the
+% references themselves, any style is acceptable as long as it is used
+% consistently.
+
+% \subsection{Footnotes}
+
+% Indicate footnotes with a number\footnote{Sample of the first footnote} in the
+% text. Place the footnotes at the bottom of the page on which they appear.
+% Precede the footnote with a horizontal rule of 2~inches
+% (12~picas).\footnote{Sample of the second footnote}
+
+% \subsection{Figures}
+
+% All artwork must be neat, clean, and legible. Lines should be dark
+% enough for purposes of reproduction; art work should not be
+% hand-drawn. The figure number and caption always appear after the
+% figure. Place one line space before the figure caption, and one line
+% space after the figure. The figure caption is lower case (except for
+% first word and proper nouns); figures are numbered consecutively.
+
+% Make sure the figure caption does not get separated from the figure.
+% Leave sufficient space to avoid splitting the figure and figure caption.
+
+% You may use color figures.
+% However, it is best for the
+% figure captions and the paper body to make sense if the paper is printed
+% either in black/white or in color.
+% \begin{figure}[h]
+% \begin{center}
+% %\framebox[4.0in]{$\;$}
+% \fbox{\rule[-.5cm]{0cm}{4cm} \rule[-.5cm]{4cm}{0cm}}
+% \end{center}
+% \caption{Sample figure caption.}
+% \end{figure}
+
+% \subsection{Tables}
+
+% All tables must be centered, neat, clean and legible. Do not use hand-drawn
+% tables. The table number and title always appear before the table. See
+% Table~\ref{sample-table}.
+
+% Place one line space before the table title, one line space after the table
+% title, and one line space after the table. The table title must be lower case
+% (except for first word and proper nouns); tables are numbered consecutively.
+
+% \begin{table}[t]
+% \caption{Sample table title}
+% \label{sample-table}
+% \begin{center}
+% \begin{tabular}{ll}
+% \multicolumn{1}{c}{\bf PART}  &\multicolumn{1}{c}{\bf DESCRIPTION}
+% \\ \hline \\
+% Dendrite         &Input terminal \\
+% Axon             &Output terminal \\
+% Soma             &Cell body (contains cell nucleus) \\
+% \end{tabular}
+% \end{center}
+% \end{table}
+
+% \section{Default Notation}
+
+% In an attempt to encourage standardized notation, we have included the
+% notation file from the textbook, \textit{Deep Learning}
+% \cite{goodfellow2016deep} available at
+% \url{https://github.com/goodfeli/dlbook_notation/}.  Use of this style
+% is not required and can be disabled by commenting out
+% \texttt{math\_commands.tex}.
+
+
+% \centerline{\bf Numbers and Arrays}
+% \bgroup
+% \def\arraystretch{1.5}
+% \begin{tabular}{p{1in}p{3.25in}}
+% $\displaystyle a$ & A scalar (integer or real)\\
+% $\displaystyle \va$ & A vector\\
+% $\displaystyle \mA$ & A matrix\\
+% $\displaystyle \tA$ & A tensor\\
+% $\displaystyle \mI_n$ & Identity matrix with $n$ rows and $n$ columns\\
+% $\displaystyle \mI$ & Identity matrix with dimensionality implied by context\\
+% $\displaystyle \ve^{(i)}$ & Standard basis vector $[0,\dots,0,1,0,\dots,0]$ with a 1 at position $i$\\
+% $\displaystyle \text{diag}(\va)$ & A square, diagonal matrix with diagonal entries given by $\va$\\
+% $\displaystyle \ra$ & A scalar random variable\\
+% $\displaystyle \rva$ & A vector-valued random variable\\
+% $\displaystyle \rmA$ & A matrix-valued random variable\\
+% \end{tabular}
+% \egroup
+% \vspace{0.25cm}
+
+% \centerline{\bf Sets and Graphs}
+% \bgroup
+% \def\arraystretch{1.5}
+
+% \begin{tabular}{p{1.25in}p{3.25in}}
+% $\displaystyle \sA$ & A set\\
+% $\displaystyle \R$ & The set of real numbers \\
+% $\displaystyle \{0, 1\}$ & The set containing 0 and 1 \\
+% $\displaystyle \{0, 1, \dots, n \}$ & The set of all integers between $0$ and $n$\\
+% $\displaystyle [a, b]$ & The real interval including $a$ and $b$\\
+% $\displaystyle (a, b]$ & The real interval excluding $a$ but including $b$\\
+% $\displaystyle \sA \backslash \sB$ & Set subtraction, i.e., the set containing the elements of $\sA$ that are not in $\sB$\\
+% $\displaystyle \gG$ & A graph\\
+% $\displaystyle \parents_\gG(\ervx_i)$ & The parents of $\ervx_i$ in $\gG$
+% \end{tabular}
+% \vspace{0.25cm}
+
+
+% \centerline{\bf Indexing}
+% \bgroup
+% \def\arraystretch{1.5}
+
+% \begin{tabular}{p{1.25in}p{3.25in}}
+% $\displaystyle \eva_i$ & Element $i$ of vector $\va$, with indexing starting at 1 \\
+% $\displaystyle \eva_{-i}$ & All elements of vector $\va$ except for element $i$ \\
+% $\displaystyle \emA_{i,j}$ & Element $i, j$ of matrix $\mA$ \\
+% $\displaystyle \mA_{i, :}$ & Row $i$ of matrix $\mA$ \\
+% $\displaystyle \mA_{:, i}$ & Column $i$ of matrix $\mA$ \\
+% $\displaystyle \etA_{i, j, k}$ & Element $(i, j, k)$ of a 3-D tensor $\tA$\\
+% $\displaystyle \tA_{:, :, i}$ & 2-D slice of a 3-D tensor\\
+% $\displaystyle \erva_i$ & Element $i$ of the random vector $\rva$ \\
+% \end{tabular}
+% \egroup
+% \vspace{0.25cm}
+
+
+% \centerline{\bf Calculus}
+% \bgroup
+% \def\arraystretch{1.5}
+% \begin{tabular}{p{1.25in}p{3.25in}}
+% % NOTE: the [2ex] on the next line adds extra height to that row of the table.
+% % Without that command, the fraction on the first line is too tall and collides
+% % with the fraction on the second line.
+% $\displaystyle\frac{d y} {d x}$ & Derivative of $y$ with respect to $x$\\ [2ex]
+% $\displaystyle \frac{\partial y} {\partial x} $ & Partial derivative of $y$ with respect to $x$ \\
+% $\displaystyle \nabla_\vx y $ & Gradient of $y$ with respect to $\vx$ \\
+% $\displaystyle \nabla_\mX y $ & Matrix derivatives of $y$ with respect to $\mX$ \\
+% $\displaystyle \nabla_\tX y $ & Tensor containing derivatives of $y$ with respect to $\tX$ \\
+% $\displaystyle \frac{\partial f}{\partial \vx} $ & Jacobian matrix $\mJ \in \R^{m\times n}$ of $f: \R^n \rightarrow \R^m$\\
+% $\displaystyle \nabla_\vx^2 f(\vx)\text{ or }\mH( f)(\vx)$ & The Hessian matrix of $f$ at input point $\vx$\\
+% $\displaystyle \int f(\vx) d\vx $ & Definite integral over the entire domain of $\vx$ \\
+% $\displaystyle \int_\sS f(\vx) d\vx$ & Definite integral with respect to $\vx$ over the set $\sS$ \\
+% \end{tabular}
+% \egroup
+% \vspace{0.25cm}
+
+% \centerline{\bf Probability and Information Theory}
+% \bgroup
+% \def\arraystretch{1.5}
+% \begin{tabular}{p{1.25in}p{3.25in}}
+% $\displaystyle P(\ra)$ & A probability distribution over a discrete variable\\
+% $\displaystyle p(\ra)$ & A probability distribution over a continuous variable, or over
+% a variable whose type has not been specified\\
+% $\displaystyle \ra \sim P$ & Random variable $\ra$ has distribution $P$\\% so thing on left of \sim should always be a random variable, with name beginning with \r
+% $\displaystyle  \E_{\rx\sim P} [ f(x) ]\text{ or } \E f(x)$ & Expectation of $f(x)$ with respect to $P(\rx)$ \\
+% $\displaystyle \Var(f(x)) $ &  Variance of $f(x)$ under $P(\rx)$ \\
+% $\displaystyle \Cov(f(x),g(x)) $ & Covariance of $f(x)$ and $g(x)$ under $P(\rx)$\\
+% $\displaystyle H(\rx) $ & Shannon entropy of the random variable $\rx$\\
+% $\displaystyle \KL ( P \Vert Q ) $ & Kullback-Leibler divergence of P and Q \\
+% $\displaystyle \mathcal{N} ( \vx ; \vmu , \mSigma)$ & Gaussian distribution %
+% over $\vx$ with mean $\vmu$ and covariance $\mSigma$ \\
+% \end{tabular}
+% \egroup
+% \vspace{0.25cm}
+
+% \centerline{\bf Functions}
+% \bgroup
+% \def\arraystretch{1.5}
+% \begin{tabular}{p{1.25in}p{3.25in}}
+% $\displaystyle f: \sA \rightarrow \sB$ & The function $f$ with domain $\sA$ and range $\sB$\\
+% $\displaystyle f \circ g $ & Composition of the functions $f$ and $g$ \\
+%   $\displaystyle f(\vx ; \vtheta) $ & A function of $\vx$ parametrized by $\vtheta$.
+%   (Sometimes we write $f(\vx)$ and omit the argument $\vtheta$ to lighten notation) \\
+% $\displaystyle \log x$ & Natural logarithm of $x$ \\
+% $\displaystyle \sigma(x)$ & Logistic sigmoid, $\displaystyle \frac{1} {1 + \exp(-x)}$ \\
+% $\displaystyle \zeta(x)$ & Softplus, $\log(1 + \exp(x))$ \\
+% $\displaystyle || \vx ||_p $ & $\normlp$ norm of $\vx$ \\
+% $\displaystyle || \vx || $ & $\normltwo$ norm of $\vx$ \\
+% $\displaystyle x^+$ & Positive part of $x$, i.e., $\max(0,x)$\\
+% $\displaystyle \1_\mathrm{condition}$ & is 1 if the condition is true, 0 otherwise\\
+% \end{tabular}
+% \egroup
+% \vspace{0.25cm}
+
+
+
+% \section{Final instructions}
+% Do not change any aspects of the formatting parameters in the style files.
+% In particular, do not modify the width or length of the rectangle the text
+% should fit into, and do not change font sizes (except perhaps in the
+% \textsc{References} section; see below). Please note that pages should be
+% numbered.
+
+% \section{Preparing PostScript or PDF files}
+
+% Please prepare PostScript or PDF files with paper size ``US Letter'', and
+% not, for example, ``A4''. The -t
+% letter option on dvips will produce US Letter files.
+
+% Consider directly generating PDF files using \verb+pdflatex+
+% (especially if you are a MiKTeX user).
+% PDF figures must be substituted for EPS figures, however.
+
+% Otherwise, please generate your PostScript and PDF files with the following commands:
+% \begin{verbatim}
+% dvips mypaper.dvi -t letter -Ppdf -G0 -o mypaper.ps
+% ps2pdf mypaper.ps mypaper.pdf
+% \end{verbatim}
+
+% \subsection{Margins in LaTeX}
+
+% Most of the margin problems come from figures positioned by hand using
+% \verb+\special+ or other commands. We suggest using the command
+% \verb+\includegraphics+
+% from the graphicx package. Always specify the figure width as a multiple of
+% the line width as in the example below using .eps graphics
+% \begin{verbatim}
+%    \usepackage[dvips]{graphicx} ...
+%    \includegraphics[width=0.8\linewidth]{myfile.eps}
+% \end{verbatim}
+% or % Apr 2009 addition
+% \begin{verbatim}
+%    \usepackage[pdftex]{graphicx} ...
+%    \includegraphics[width=0.8\linewidth]{myfile.pdf}
+% \end{verbatim}
+% for .pdf graphics.
+% See section~4.4 in the graphics bundle documentation (\url{http://www.ctan.org/tex-archive/macros/latex/required/graphics/grfguide.ps})
+
+% A number of width problems arise when LaTeX cannot properly hyphenate a
+% line. Please give LaTeX hyphenation hints using the \verb+\-+ command.
+
+% \subsubsection*{Author Contributions}
+% If you'd like to, you may include  a section for author contributions as is done
+% in many journals. This is optional and at the discretion of the authors.
+
+% \subsubsection*{Acknowledgments}
+% Use unnumbered third level headings for the acknowledgments. All
+% acknowledgments, including those to funding agencies, go at the end of the paper.
+\clearpage
+
+\paragraph{Acknowledgements.}
+This work was supported by Institute of Information \& communications Technology Planning \& Evaluation(IITP) under the Leading Generative AI Human Resources Development(IITP-2026-RS-2024-00397085) grant funded by the Korea government(MSIT). 
+This work was also supported by the National Research Foundation of Korea (NRF) grant funded by the Korea government (MSIT) (No. RS-2024-00345809, Research on AI Robustness Against Distribution Shift in Real-World Scenarios; and No. RS-2023-00222663, Center for Optimizing Hyperscale AI Models and Platforms).
+
+\bibliography{iclr2026_conference}
+\bibliographystyle{iclr2026_conference}
+
+\clearpage
+\appendix
+
+\section*{Appendix}
+
+\section{Dataset \& Implementation Details}
+
+\subsection{Benchmarks and Metrics.}
+Our primary evaluation is conducted on the \textit{Multimodal Task Incremental Learning (MTIL) benchmark}~\citep{zhengPreventingZeroShotTransfer2023}, which requires a model to sequentially train on 11 tasks while maintaining CLIP’s zero-shot performance. The benchmark comprises Aircraft~\citep{maji2013fine}, Caltech101~\citep{fei2004learning}, CIFAR100~\citep{krizhevsky2009learning}, DTD~\citep{cimpoi2014describing}, EuroSAT~\citep{helber2019eurosat}, Flowers~\citep{nilsback2008automated}, Food~\citep{bossard2014food}, MNIST~\citep{deng2012mnist}, OxfordPet~\citep{parkhi2012cats}, StanfordCars~\citep{krause20133d}, and SUN397~\citep{xiao2010sun}. Appendix Table~\ref{tab:mtil_stats} summarizes the number of classes, training/test images, and recognition type for each task, highlighting the scale and heterogeneity of MTIL.
+We report three metrics after completing the entire sequence:
+\begin{itemize}
+    \item \textbf{Transfer:} Measures zero‐shot transfer capability. After training on task \(t\), we evaluate on the test sets of all future, unseen tasks \(t+1, \dots, 11\) and average the results.
+    \item \textbf{Avg.:} The mean test accuracy across all 11 datasets, recorded immediately after training on each task.
+    \item \textbf{Last:} The mean test accuracy of the final model on each task’s test set, capturing performance degradation (forgetting).
+\end{itemize}
+
+
+\begin{table}[h]
+\centering
+\small
+\caption{Dataset statistics for the MTIL benchmark~\citep{zhengPreventingZeroShotTransfer2023}. The 11 tasks span diverse recognition problems and domains, from fine-grained aircraft and car series to satellite imagery and scene categorization.}
+\label{tab:mtil_stats}
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lrrrr}
+\toprule
+Dataset & \# classes & \# train & \# test & Recognition task \\
+\midrule
+Aircraft~\citep{maji2013fine}      & 100 & 3334  & 3333  & aircraft series \\
+Caltech101~\citep{fei2004learning} & 101 & 6941  & 1736  & real-world objects \\
+CIFAR100~\citep{krizhevsky2009learning} & 100 & 50000 & 10000 & real-world objects \\
+DTD~\citep{cimpoi2014describing}   & 47  & 1880  & 1880  & texture recognition \\
+EuroSAT~\citep{helber2019eurosat}  & 10  & 21600 & 5300  & satellite scenes \\
+Flowers~\citep{nilsback2008automated}   & 102 & 1020  & 6149  & flower species \\
+Food~\citep{bossard2014food}       & 101 & 75750 & 25250 & food types \\
+MNIST~\citep{deng2012mnist}        & 10  & 60000 & 10000 & digit recognition \\
+OxfordPet~\citep{parkhi2012cats}   & 37  & 3680  & 3669  & animal species \\
+StanfordCars~\citep{krause20133d}  & 196 & 8144  & 8041  & car series \\
+SUN397~\citep{xiao2010sun}         & 397 & 87003 & 21751 & scene categories \\
+\midrule
+Total & 1201 & 319352 & 97109 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To test for long-sequence scalability, we also evaluate on the standard CIFAR100 class‐incremental splits~\citep{krizhevsky2009learning}. To ensure comparability with prior work, we adopt the same protocol and report the baseline numbers in ZSCL~\citep{zhengPreventingZeroShotTransfer2023}. The 100 classes are grouped into 10, 20, or 50 tasks (10, 5, or 2 classes per task respectively). As the number of tasks increases, catastrophic forgetting becomes more severe. Complementary comparisons to CLIP‐based PEFT continual‐tuning methods such as DIKI and MoE‐Adapters are provided on the MTIL benchmark, which is their primary evaluation setting, while CIFAR100 serves here as a long‐horizon CIL stress test. 
+
+
+
+\subsection{Implementation Details.}
+All experiments use the CLIP ViT‐B/16 backbone with adapters applied to every query, key, value, and output projection. For the methods re-implemented on the CLIP architecture, we follow the CLIP-LoRA implementation~\citep{cliplora}. For a rigorous and fair comparison across all LoRA like methods (LoRA, MiLoRA, InfLoRA, and NuSA-CL), we implemented them within an identical framework: adapters were applied to both vision and text encoders with a consistent rank, and the updated weights were merged into the backbone after each task.
+
+We use the AdamW optimizer (learning rate $3\times10^{-4}$, weight decay $10^{-2}$, $\beta_{1}=0.9$, $\beta_{2}=0.999$), with a linear learning rate warmup for the first 5\% of iterations followed by a cosine decay schedule. For NuSA-CL, we identify the null‐space using a cumulative energy ratio cutoff (99\% for 5‐shot, 95\% for full‐shot) and cap the maximum rank at $r_{\mathrm{max}} = 128$. 
+
+In the \textit{5‐shot MTIL setting}~\citep{yuBoostingContinualLearning2024}, we sample five examples per class and train for 500 iterations with a batch size of 16. We scale each low‐rank update by $\alpha / \sqrt{r}$ with $\alpha=1$, apply a dropout rate of 0.25 to the adapter branches, and use label smoothing of 0.2. In the \textit{full‐shot setting}, we use all training samples, train for 1000 iterations, and use a scaling factor of $\alpha=2$, keeping all other hyperparameters identical. All experiments were conducted on a single NVIDIA RTX 3090 GPU. In the CIL setting, we use a learning rate of $3\times10^{-3}$, maximum rank $r_{\mathrm{max}}=256$, dropout of 0.05, batch size 128, and no label smoothing. 
+
+\input{table/mtil_complete}
+
+\subsection{Baselines.}
+We evaluate NuSA-CL against baselines along two complementary axes:
+(i) whether additional storage is required, and
+(ii) whether the backbone parameter budget is fixed across tasks.
+
+Under the storage criterion (Table~\ref{tab:mtil_cost}), methods are divided into storage-based and storage-free approaches.
+Storage-based methods include \textit{ZSCL}~\citep{zhengPreventingZeroShotTransfer2023}, which uses knowledge distillation, \textit{MoE-Adapters}~\citep{yuBoostingContinualLearning2024}, \textit{DIKI}~\citep{tangMindInterferenceRetaining2024}, and \textit{InfLoRA}~\citep{liangInfLoRAInterferenceFreeLowRank2024}. Although originally proposed for ViTs, we adapt InfLoRA’s gradient projection memory mechanism to the multimodal CLIP architecture for conceptual alignment. Storage-free methods include \textit{Continual-FT}, which naively fine-tunes all parameters, the standard \textit{LoRA}~\citep{huLoRALowRankAdaptation2021}, \textit{MiLoRA}~\citep{wangMiLoRAHarnessingMinor2025}, an LLM adaptation method we implement on CLIP due to the relevance of its subspace initialization strategy, and our proposed \textit{NuSA-CL}.
+
+Under the fixed-backbone PEFT setting (Table~\ref{tab:mtil_fewshot}), we compare LoRA-like methods implemented within an identical framework to ensure a controlled and fair comparison.
+
+% We categorize baselines into three groups. 
+% The first, \textit{Full Fine-Tuning Models}, includes \textit{Continual-FT}, which naively fine-tunes all parameters, and \textit{ZSCL}~\citep{zhengPreventingZeroShotTransfer2023}, which uses knowledge distillation. 
+% The second group, \textit{Storage-based PEFT Models}, requires additional storage. This includes \textit{MoE-Adapters}~\citep{yuBoostingContinualLearning2024} and \textit{DIKI}~\citep{tangMindInterferenceRetaining2024}. It also includes \textit{InfLoRA}~\citep{liangInfLoRAInterferenceFreeLowRank2024}; while originally proposed for ViTs, we adapt its gradient projection memory mechanism to the multimodal CLIP architecture for a direct conceptual comparison.
+
+% The final group, \textit{Storage-Free PEFT Models}, operates without additional storage. This includes the standard \textit{LoRA}~\citep{huLoRALowRankAdaptation2021} method and \textit{MiLoRA}~\citep{wangMiLoRAHarnessingMinor2025}, an LLM adaptation method we implemented on CLIP due to the relevance of its subspace initialization strategy. Our proposed method, \textit{NuSA-CL}, also belongs to this category.
+
+
+
+\input{table/mtil_order2}
+\section{Additional Evaluation Results}
+\subsection{MTIL Complete Results}
+Table~\ref{tab:complete_mtil} reports the results on all eleven tasks in the 5‐shot MTIL regime (500 iterations per task). Our method maintains strong zero‐shot retention (Transfer = 68.1\%), while achieving an Average accuracy of 70.3\% and a Last accuracy of 75.4\%. The per‐dataset breakdown confirms that our method uniformly preserves performance: no task suffers a dramatic collapse, and gains over baselines appear across both domain‐shifted benchmarks (e.g., EuroSAT, Flowers) and in‐domain benchmarks (e.g., CIFAR100, MNIST).  
+Table~\ref{tab:complete_mtil_fullshot} presents the analogous results in the full‐shot regime (1000 iterations per task), showing the same pattern of robust Transfer, Avg., and Last scores.
+
+\subsection{MTIL Order‐2 Results}
+To assess sensitivity to task ordering, Table~\ref{tab:mtil_fewshot_order2} and Table~\ref{tab:mtil_fullshot_order2} report 5‐shot and full‐shot MTIL results, respectively, under a different task sequence (Order‐2). In both settings, our method again achieves the highest Transfer, Average, and Last metrics, matching the original ordering (Order‐1). Crucially, Last accuracy remains above 80\% even in this permuted protocol, confirming that our method mitigates forgetting regardless of task order. This order‐agnostic stability underscores the general applicability of our approach.
+
+\section{Further Ablation}
+This section provides detailed results for the analysis in Section~\ref{sec:analysis}. Table~\ref{tab:subspace} presents the numerical data corresponding to the observations in Figure~\ref{fig:subspace}. Table~\ref{tab:nullspace_num} lists the specific dimension numbers plotted in Figure~\ref{fig:nullspace-evolution}. Table~\ref{tab:cifar_svd} further reports the effective ranks and null-space fractions of NuSA-CL on the 50-step CIFAR-100 CIL benchmark, illustrating that the spectra remain stable even after long-horizon continual updates.
+
+\begin{table}[t]
+  \centering
+  \caption{Per-rank results by subspace type. Lower is better for \emph{Forgetting}; higher is better for \emph{Target}.}
+  \small
+  \setlength{\tabcolsep}{8pt}
+  \begin{tabular}{r l S[table-format=1.2] S[table-format=2.2]}
+    \toprule
+    \textbf{Rank} & \textbf{Subspace} & \textbf{Forgetting (\%)} & \textbf{Target (\%)} \\
+    \midrule
+    \multirow{3}{*}{32}
+      & Tail   & 1.46 & 78.05 \\
+      & Top    & 3.30 & 79.66 \\
+      & Random & 2.08 & 78.70 \\
+    \addlinespace[2pt]
+        \midrule
+    \multirow{3}{*}{64}
+      & Tail   & 1.91 & 81.99 \\
+      & Top    & 3.69 & 82.96 \\
+      & Random & 3.08 & 82.77 \\
+    \addlinespace[2pt]
+        \midrule
+    \multirow{3}{*}{128}
+      & Tail   & 2.57 & 85.22 \\
+      & Top    & 4.44 & 85.50 \\
+      & Random & 4.57 & 85.49 \\
+    \addlinespace[2pt]
+        \midrule
+
+    \multirow{3}{*}{196}
+      & Tail   & 3.85 & 86.46 \\
+      & Top    & 4.65 & 86.76 \\
+      & Random & 6.15 & 86.67 \\
+    \addlinespace[2pt]
+    \midrule
+    \multirow{3}{*}{256}
+      & Tail   & 5.11 & 87.34 \\
+      & Top    & 5.36 & 87.46 \\
+      & Random & 6.23 & 87.44 \\
+    \bottomrule
+  \end{tabular}
+  \label{tab:subspace}
+\end{table}
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Effective rank $r_{95}$ and corresponding null directions (Null@95 = $d-r_{95}$) for CLIP, LoRA and NuSA-CL across encoders and projection parameters. For CLIP, we report spectra before any MTIL task is learned. For LoRA and NuSA-CL, we report spectra measured at the beginning of the final MTIL task (Task 11), after sequentially training on all preceding tasks.}
+  \setlength{\tabcolsep}{6pt}
+  \begin{tabular}{l l l S[table-format=3.2] S[table-format=3.2]}
+    \toprule
+    \textbf{Method} & \textbf{Encoder} & \textbf{Param} & \textbf{$r_{95}$} & \textbf{Null@95} \\
+    \midrule
+    \multirow{8}{*}{CLIP}
+      & \multirow{4}{*}{TEXT}   & q & 279.67 & 232.33 \\
+      &                         & k & 284.83 & 227.17 \\
+      &                         & v & 311.33 & 200.67 \\
+      &                         & o & 311.17 & 200.83 \\
+      
+      & \multirow{4}{*}{VISION} & q & 354.08 & 413.92 \\
+      &                         & k & 358.42 & 409.58 \\
+      &                         & v & 432.75 & 335.25 \\
+      &                         & o & 447.42 & 320.58 \\
+
+        \midrule
+    \multirow{8}{*}{LoRA (Task 11)}
+      & \multirow{4}{*}{TEXT}   & q & 279.75 & 232.25 \\
+      &                         & k & 284.92 & 227.08 \\
+      &                         & v & 311.58 & 200.42 \\
+      &                         & o & 311.33 & 200.67 \\
+      & \multirow{4}{*}{VISION} & q & 354.17 & 413.83 \\
+      &                         & k & 358.75 & 409.25 \\
+      &                         & v & 432.92 & 335.08 \\
+      &                         & o & 447.58 & 320.42 \\
+          \midrule
+    \multirow{8}{*}{NuSA-CL (Task 11)}
+      & \multirow{4}{*}{TEXT}   & q & 282.58 & 229.42 \\
+      &                         & k & 288.25 & 223.75 \\
+      &                         & v & 316.67 & 195.33 \\
+      &                         & o & 318.75 & 193.25 \\
+      & \multirow{4}{*}{VISION} & q & 357.75 & 410.25 \\
+      &                         & k & 362.42 & 405.58 \\
+      &                         & v & 438.83 & 329.17 \\
+      &                         & o & 454.42 & 313.58 \\
+    \bottomrule
+  \end{tabular}
+  \label{tab:nullspace_num}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Spectral stability of NuSA-CL on CIFAR-100 CIL (50 steps).
+We report the effective rank $r_{95}$ and the fraction of the approximate
+null space (\textit{Null ratio} = $(d - r_{95})/d$) measured at the beginning of Step~1 (before any continual updates) and at the beginning of Step~50 (after learning the first 49 steps).}
+\label{tab:cifar_svd}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{llcccc}
+\toprule
+Encoder & Param &
+$r_{95}$ (Step 1) & $r_{95}$ (Step 50) &
+Null ratio (Step 1) & Null ratio (Step 50) \\
+\midrule
+\multirow{4}{*}{TEXT}
+ & q & 279.67 & 279.67 & 45.38\% & 45.38\% \\
+ & k & 284.83 & 285.00 & 44.37\% & 44.34\% \\
+ & v & 311.33 & 311.83 & 39.19\% & 39.10\% \\
+ & o & 311.17 & 311.67 & 39.23\% & 39.13\% \\
+\midrule
+\multirow{4}{*}{VISION}
+ & q & 354.08 & 354.17 & 53.90\% & 53.88\% \\
+ & k & 358.42 & 358.50 & 53.33\% & 53.32\% \\
+ & v & 432.75 & 432.75 & 43.65\% & 43.65\% \\
+ & o & 447.42 & 447.67 & 41.74\% & 41.71\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{LLM Usage Statement}
+We disclose that Large Language Models (LLMs) were utilized as an auxiliary tool in the preparation of this manuscript. The use of LLMs was limited to writing assistance, such as improving the clarity of English expressions, correcting grammatical errors, and refining sentence structure for better readability. Specifically, LLMs were employed to rephrase complex sentences for conciseness and to receive suggestions for appropriate vocabulary fitting an academic tone. All scientific contributions including the core research ideas, experimental design, analysis of results, and drawing of conclusions were made entirely by the authors. The LLMs did not influence the originality or the core scientific content of this work.
+
+
+
+
+\end{document}

@@ -1,0 +1,103 @@
+\subsection{SFT Hyperparameters}
+\label{app:sft_hyperparameters}
+We provide the hyperparameters used during the SFT training in Table~\ref{tab:sft_hypers}.
+
+\begin{table*}[t]
+\small
+\centering
+\begin{tabular}{l c}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\ \midrule
+Cutoff length. & 16384 \\
+Per device training batch size. & 1 \\
+Gradient accumulation step. & 16 \\
+learning rate. & 0.00004 \\
+Number of training epochs. & 5 \\
+Learning rate scheduler. & cosine \\
+Warmup ratio. & 0.1 \\
+Data type. & BF16 \\
+Temperature for sampling rollouts. & 1.0 \\
+Weight decay. & 0.0 \\
+\bottomrule
+\end{tabular}
+\caption{
+    \bf Hyperparameters used for SFT training.
+}
+\label{tab:sft_hypers}
+\end{table*}
+
+
+\subsection{RL Training Details and Hyperparameters}
+\label{app:rl_hyperparameters}
+
+For RL training, we use a standard GRPO loss~\citep{shao2024deepseekmath}, albeit using \textit{token-level loss aggregation} like DAPO~\citep{yu2025dapoopensourcellmreinforcement}.  
+We apply two further optimizations: we use sample packing to pack multiple rollouts into single training passes with minimal padding, and use 1-step asynchronous training ~\citep{noukhovitch_asynchronous_2024}, which means we perform generation and training steps at the same time (training on rollouts from a policy one step behind our current policy), reducing training time.
+We additionally mask out tool output tokens from the loss, following prior work~\citep{jin2025search}. We find using a small KL penalty (0.001) useful for stabilizing training.
+After generating rollouts and computing rewards, we perform the rubric buffer management steps described in \S\ref{sec:rubric_buffer_management} before sending the completed samples and rewards to the trainer.
+We also turned off the citation reward after 650 training steps, as we found it converged and did not further add to performance, whilst dramatically slowing down RL training (due to the large number of API calls required). We then turned citation rewards back on for steps 3350 - 4000 due to citation performance dropping. For ablations, we similarly turn off citation rewards after 650 steps of training.
+
+\paragraph{Asynchronous tool calling.} 
+We additionally use asynchronous tool calling to improve RL training efficiency, similar to \citet{jiang2025verltool}.
+Once a tool call is sent, we place that given generation request to sleep, allowing the inference engine to potentially continue to work on generating other responses while waiting for the tool response. This results in the generation and tool calling being overlapped wherever possible.
+Our tool calls are mediated by \texttt{dr-agent-lib}, our custom agent infrastructure, which allows us to tightly control the number of concurrent calls made to given APIs and to cache repeated queries to increase efficiency.
+
+\paragraph{Further Training Details} For our final training run, we ran for 70 days, using roughly 27000 GPU hours to take 4000 training steps, or 14.5 epochs over our training data.
+We found that performance started to saturate around 4000 steps and stopped our main training run, although further training may yield slightly improved results.
+We found increasing compute did not improve RL training speed, due to being limited by API rate-limits during rollouts. We show the full RL training curves for our final training run in Appendix~\ref{app:full_rl_training_curves}.
+We used Crawl4AI,\footnote{\url{https://github.com/unclecode/crawl4ai}}, a free open-source tool, for browsing during training time to save costs. We provide the hyperparameters used during RL training in Table~\ref{tab:grpo_hypers}.
+
+\begin{table*}[t]
+\small
+\centering
+\begin{tabular}{l c}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\ \midrule
+Unique prompts per batch. & 32 \\
+Number of rollouts for each prompt (group size). & 8 \\
+Number of minibatches per GRPO step. & 1 \\
+Inner epochs trained for each batch. & 1 \\
+Max number of tokens in the prompt. & 2048 \\
+Max response length in tokens. & 16384 \\
+Maximum number of tokens packed into a single sequence. & 18500 \\
+Maximum number of tool calls allowed during training. & 10 \\
+Temperature for sampling rollouts. & 1.0 \\
+Top-p for sampling rollouts & 1.0 \\
+KL penalty coefficient. & 0.001 \\
+Learning rate schedule. & constant \\
+Learning rate. & $5 \times 10^{-7}$ \\
+AdamW optimizer betas. & (0.9, 0.95) \\
+Weight decay. & 0.0 \\
+Max number evolving rubrics retained per prompt ($K_{\text{max}}$). & 5 \\
+\bottomrule
+\end{tabular}
+\caption{
+    \textbf{Hyperparameters used for GRPO training.}
+}
+\label{tab:grpo_hypers}
+\end{table*}
+
+\subsection{Prompt used for General Rubric Training}
+\label{sec:general_rubric_prompt}
+
+Figure~\ref{fig:prompt-general-rubric-rl-training} presents system prompts used for general rubric training. 
+
+\begin{figure}
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=General Rubric Prompt]
+\begin{VerbatimWrap}
+<|system|>
+You will be given a question someone asked (in <question></question> tags) and the corresponding response (in <response></response> tags) given to them by an assistant.  You will then be given a specific criterion of the response to evaluate (in <criterion></criterion> tags).
+Return a score on a scale of 0 to 2 indicating how appropriate the response is based on the given criterion. Judge only the specified aspect(s), not any other qualities of the answer.  Output JSON in the format: {{"score": x}}.
+<|user|>
+<question>{question}</question>
+<response>{response}</response>
+<criterion>
+(1) Overall Comprehensiveness: The report should cover content as comprehensively as possible
+(2) Thoroughness of Discussion: Each section should be discussed thoroughly, not just superficially
+(3) Factuality: There should be minimal factual errors
+(4) Coherence: The discussion should stay focused and relevant to the topic
+</criterion>
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{General rubric (baseline).} This prompt describes the general rubric from WebThinker~\citep{li2025webthinker} evaluation, which we used as a baseline in Section~\ref{sec:analysis_on_training}.}
+\label{fig:prompt-general-rubric-rl-training}
+\end{figure}

@@ -1,0 +1,681 @@
+% paper_id: 2405.18628
+% compute information is masked as [REDACTED]
+\title{Hardware-Aware Parallel Prompt Decoding for \\ Memory-Efficient Acceleration of LLM Inference}
+
+\begin{abstract}
+
+To overcome these limitations in edge-scale LLMs, we propose a novel parallel prompt decoding that requires only $0.0004\%$ runtime memory overhead by employing a unified single model for both speculation and verification.
+
+Furthermore, we present a hardware-aware two-stage tree pruning algorithm that adaptively optimizes this decoding scheme to fully leverage the computational capacities on different [REDACTED].
+Through extensive experiments across LLMs ranging from MobileLlama to Vicuna-13B on a wide range of benchmarks, our approach demonstrates up to 2.49$\times$ speedup.
+Moreover, our parallel prompt decoding can serve as an orthogonal optimization for synergistic integration with existing speculative decoding,
+showing up to $1.22\times$ further speed improvement.
+
+\end{abstract}
+
+\section{Introduction} \label{sec:intro}
+
+Particularly, this paper reveals that the extra runtime memory required for draft model storage and the KV cache—which scales linearly with sequence length—limits its practicality in edge devices, mobile environments, and long-context scenarios.
+Therefore, given the growing need for user privacy and personalization, this paper focuses on accelerating \textbf{edge-scale} LLMs via a novel more memory- and cost-efficient acceleration solution.
+
+\begin{figure}
+\caption{}
+\caption{}
+\caption{Comparison of (a) memory, speedup, and training cost on MT-Bench with Vicuna-7B, where circle diameter represents training [REDACTED] hours, and (b) the memory overhead change with sequence length.
+
+    }
+\end{figure}
+
+Recent efforts have explored the possibility of generating multiple tokens in parallel without relying on a separate transformer draft model~\citep{santilli2023paralleldecoding}.
+Approaches such as inserting additional decoding heads~\citep{cai2024medusa} and retrieving frequently used tokens~\citep{he2023rest} are employed to enhance performance.
+However, these methods either make strong conditional independence assumptions for tokens generated within a single step~\citep{cai2024medusa} or rely on unparameterized trained tokens that do not scale effectively~\citep{lin2024bita}.
+
+To alleviate the complexity and overhead associated with the use of draft models while maintaining a high acceptance rate, we propose \textit{Parallel Prompt Decoding} (\textit{PPD}\xspace), a novel architecture-agnostic and memory-efficient framework that adopts prompt tuning for non-autoregressive LLM inference.
+Inspired by the human natural language generation process where continuous words like common expressions and phrases are produced simultaneously,
+\textit{PPD}\xspace introduces the use of ensemble prompt tokens, the meticulously trained embeddings, for multi-token prediction.
+
+Moreover, to facilitate the optimized implementation of \textit{PPD}\xspace across different hardware platforms,
+we propose a hardware-aware two-stage tree pruning technique that adaptively refines the prompt structure during runtime based on the computational resources available on the specific hardware.
+
+\begin{figure}
+\caption{Overview of \textit{\textit{PPD}\xspace}. The left section shows the location of trainable parameters and the middle section displays the combined \textbf{guess-and-verify} process during inference. The ``prompt token" denotes the special token with separately trained embeddings to perform parallel prediction.
+
+    }
+\end{figure}
+
+To demonstrate the effectiveness of our approach, we evaluate \textit{PPD}\xspace on MobileLLaMA ~\citep{chu2023mobilevlm}, Vicuna-7b and Vicuna-13b~\citep{vicuna2023}. Running on [REDACTED] using the [REDACTED] and [REDACTED], our method achieves a speedup ratio for inference from 2.12× to 2.49× across a diverse range of popular datasets including MT-Bench, HumanEval, and GSM8K. Our experiments demonstrate that \textit{PPD}\xspace not only achieves comparable throughput to the state-of-the-art speculative decoding method, but it also manages this with significantly fewer trainable parameters—specifically, \textbf{0.0002\%} of trainable parameters—and incurs only a minimal memory overhead (\textbf{0.0004\%}), showcasing that \textit{PPD}\xspace is remarkably cost- and memory-efficient.
+
+\begin{itemize}
+
+    \item A hardware-aware two-stage tree pruning technique that adaptively optimizes the prompt structure of \textit{PPD}\xspace at runtime based on the available compute and memory resources, facilitating its efficient deployment on various hardware platforms.
+
+    \item An open-source implementation of \textit{PPD}\xspace, accompanied by comprehensive evaluations on various models and benchmarks.
+\end{itemize}
+
+\section{Background and Related Work} \label{sec:background}
+
+To enhance the inference speed of LLM,
+various approaches adopt an iterative \textbf{guess-and-verify} strategy to enable multi-token generation.
+In the guessing phase, potential future tokens are proposed at a faster speed than in traditional autoregressive implementations. Subsequently, a parallelized verification process assesses which guessed tokens should be accepted.
+Depending on how tokens are generated during the guess stage,
+these approaches can generally be categorized as \textit{i)}~speculative decoding and \textit{ii)}~parallel decoding.
+
+\subsection{Speculative Decoding}
+
+The guessing phase of speculative decoding adopts a lightweight draft model to generate multiple tokens at an increased speed~\citep{kim2024speculative}.
+During the verification stage, the original LLM determines the acceptance of the guessed tokens.
+It is worth noting that both draft and original models still follow the auto-regressive inference scheme.
+
+Building on the speculative decoding scheme,
+various studies have been conducted to further optimize its inference speed.
+To improve the accuracy of the draft model,
+\textit{Eagle}~\citep{li2024eagle} incorporates the hidden features into the draft model's forward pass.
+Recently, \textit{Eagle-2}~\citep{li2024eagle2} enhances their approach using a context-aware dynamic tree construction.
+However, both \textit{Eagle} and \textit{Eagle-2} utilize a separate draft model for multi-token generation, diverging fundamentally from our prompt decoding approach.
+Moreover, their dynamic tree construction scheme is an orthogonal technique to our two-stage tree pruning method.
+\textit{SpecInfer}~\citep{chengspecinfer} adopts a tree-based speculative inference and verification scheme, improving the diversity of speculation candidates.
+\textit{Sequoia}~\citep{chen2024sequoia} optimizes the sparse tree structure of speculative decoding by considering the capability of the underlying hardware platforms. Our tree pruning algorithm differs from \textit{Sequoia} by accounting for two types of tokens in the tree: prompt tokens and guess tokens, whereas \textit{Sequoia} only considers guess tokens.
+
+\subsection{Parallel Decoding}
+
+To overcome the inherent limitations of autoregressive inference and the memory overhead associated with using a separate draft model,
+several attempts have been made to integrate both guessing and verification using one unified model.
+\textit{Medusa}\footnote{We categorize \textit{Medusa} as parallel decoding because it only adopts LM heads instead of separate models.}~\citep{cai2024medusa} introduces language model (LM) heads at the final layer of the original LLM, facilitating the generation of multiple tokens in a single forward pass. It also utilizes tree attention masks in its verification process to increase speed even further.
+To enhance token drafting with retrieval-augmented generation~\citep{karpukhin2020dense}, \textit{Rest}~\citep{he2023rest} introduce retrieval-based decoding tailored for specific scenarios.
+Inspired by Jacobi decoding~\citep{santilli2023paralleldecoding} that adopts multiple special tokens to accelerate machine translation,
+\textit{Lookahead Decoding}~\citep{fu2023lookahead} improves upon this method by generating parallel n-grams and employing a caching memory pool.
+To capture more information while using multiple special tokens at distinct positions, \textit{PaSS}~\citep{monea2023pass} and \textit{BiTA}~\cite{lin2024bita} train additional token embeddings for parallel decoding.
+
+Compared with these parallel decoding methods, our proposed PPD introduces two key innovations that distinguish it:
+
+~\textit{1)}~\textit{PPD}\xspace trains the embeddings of parameterized ensemble prompt tokens, \textit{2)}~it utilizes a hardware-aware two-stage tree pruning algorithm for designing a sparse tree tailored to each hardware platform.
+
+\section{Parallel Prompt Decoding (\textit{PPD}\xspace)} \label{sec:pd}
+
+The primary advantage of \textit{PPD}\xspace lies in training embeddings for prompt tokens rather than developing a separate model.
+Our method integrates three substeps into a single decoding step, following the \textbf{guess-and-verify} strategy: (1)~\textbf{candidate generation}, where multiple candidate continuations\footnote{A candidate token, also referred to as a "guess token", is a draft token generated from a prompt token.} are predicted by strategically inserting the prompt tokens into the input sequence.
+We adopt tree attention~\citep{chengspecinfer} to merge the processing of multiple candidates into a single forward pass; (2)~\textbf{candidate verification}, where two verification schemes, exact matching~\citep{fu2023lookahead} and typical acceptance~\citep{cai2024medusa}, are implemented; (3)~\textbf{candidate acceptance}, where validated candidates are integrated into the input and KV cache is updated accordingly.
+\Figref{fig:overview} presents the inference scheme of combining generation and verification steps in a single forward pass.
+
+\subsection{Prompt Tokens}
+
+The prompt tokens are the key component of \textit{PPD}\xspace to realize multi-token generation.
+Initially introduced by~\cite{lester2021power} to adapt LLMs for specific tasks, prompt tokens are typically prepended to the input, with outputs generated in an autoregressive manner.
+In this work, we propose a novel approach of utilizing prompt tokens by strategically positioning them at locations where tokens are anticipated to be generated in parallel.
+
+In the standard decoding process, the probability of predicting the next token is expressed as the conditional probability $p(y_{i+1} | x, y_{1:i})$, where $x$ is the input prompt, $y_{1:i}$ are the $i$ tokens generated so far, and $y_{i+1}$ is the next token to be predicted.
+For conventional parallel decoding techniques~\citep{stern2018blockwise, cai2024medusa} that presume complete conditional independence among tokens decoded in a single step, the exact conditional probability is approximated by
+\(
+p(y_{i+k+1}|x, y_{1:i+k}) = p_{\theta}(y_{i+k+1}|x, y_{1:i})
+\),
+where $k > 0$ indicates the token distance.\footnote{The token distance is the number of tokens between the last accepted token and the predicted token.} However, we observe that as $k$ increases, the gap between the actual probability and its approximation expands due to the absence of relevant conditional dependencies. We argue that prompt tokens can bridge this gap by more accurately modeling the conditional probability as
+\(
+p(y_{i+k+1}|x, y_{1:i+k}) = p_{\theta}(y_{i+k+1}|x, y_{1:i}, t_{i+1:i+k})
+\),
+where $t_{i}$ is the prompt token with token distance $i$. Through this forward pass in the decoder layers, these causally linked prompt tokens facilitate the flow of information along the sequence of speculative tokens, restoring the conditional probability. We demonstrate the effectiveness of this approach in~\secref{subsec:long_range}.
+
+\subsection{Ensemble Prompt Tokens}
+Inspired by prompt ensembling~\citep{lester2021power}, which uses multiple prompts to generate diverse responses and aggregates these to derive a single answer, we introduce the concept of ensemble prompt token (EPT). This abstraction allows us to decouple each prompt token from the fixed embedding dimension. For every prompt token, there exist multiple corresponding EPTs, each with its distinct embedding. We modify the attention mask to ensure that each $n^{\text{th}}$ EPT only depends on the corresponding $n^{\text{th}}$ EPTs from preceding prompt tokens. This selective visibility is maintained for both training and inference, where the guess token for each prompt token is determined by averaging the logits of its EPTs. The use of EPTs not only enables direct and flexible control over the trainable parameters, but also leads to increased prediction accuracy. The probability is approximated as $\frac{1}{n}\sum_{j=1}^{n} p_{\theta}(y_{i+k+1}|x, y_{1:i}, v_{i+1:i+k}^j)$, where $v_{i+m}^j$ denotes the $j^{\text{th}}$ EPT at a token distance of $m$. Further details can be found in \appendref{appendix:ablation_study}.
+
+\subsection{Training}
+During training, only the embeddings of prompt tokens are changed, with the parameters of the original LLM remaining frozen. We adopt the following two training techniques:
+
+\textbf{Random Insertion of Prompt Tokens:} Randomly inserting prompt tokens throughout the input sequence reduces contextual bias from appending them only at the end. This approach broadens the predictive capacity of prompt tokens beyond a limited vocabulary such as \texttt{<eos>} and punctuation.
+
+\textbf{Knowledge Distillation:} To align the predictive behavior of prompt tokens with the original LLM, we employ knowledge distillation. Instead of using hard labels, prompt tokens are trained against the logits produced by the original LLM. Following Medusa~\citep{cai2024medusa}, the loss function is formulated as:
+\begin{equation}
+    L_{PD} = \frac{1}{N} \sum_{i=1}^{N} D_{KL}(P_i \parallel Q_i) \cdot \alpha^{i-1},
+\end{equation}
+
+where $D_{KL}$ is the KL divergence, $P_i$ is the predicted distribution of the $i^{\text{th}}$ prompt token, $Q_i$ is the corresponding distribution from the original LLM, and $\alpha$ is the decay ratio.
+
+\section{Sparse Tree Pruning} \label{sec:dst}
+
+\subsection{Customized Sparse Tree Attention}
+
+Tree attention, introduced by SpecInfer~\citep{chengspecinfer}, increases the expected acceptance rate by considering the top-k candidates from a single decoding step. In their approach, the input is structured as a tree, where each level of the tree corresponds to a specific output position. An attention mask is applied to the tree-structured input, allowing the model to process multiple candidates efficiently without increasing the batch size.
+
+To improve the efficiency and performance of LLM inference,
+this paper proposes a novel sparse tree customized for \textit{PPD}\xspace, which prioritizes candidates in the tree structure with higher prediction accuracy.
+A key difference from previous works~\citep{cai2024medusa, chen2024sequoia} is the appending of a sequence of prompt tokens to each guess token.
+The length of the prompt token sequence decides the maximum depth of the speculative tree at the next decoding step. To further hide the latency introduced by the extra prompt tokens, we propose a novel tree pruning algorithm (\secref{subsec:pruning}) that optimizes the number of prompt tokens.
+
+\subsection{Two-Stage Tree Pruning Algorithm}\label{subsec:pruning}
+
+As depicted in~\figref{fig:dynamic-sparse-tree},
+our tree pruning algorithm consists of two stages: an offline static tree pruning phase and an online hardware-aware tree optimization phase.
+These two stages are applied subsequently to reduce the amount of computation involved in \textit{PPD}\xspace multi-token generation.
+
+\textbf{Static Tree Pruning}.
+The first stage, static tree pruning, is applied offline prior to runtime deployment.
+The goal is to reduce the number of prompt tokens in the tree to achieve the desired tree size. As shown on the left side of ~\figref{fig:dynamic-sparse-tree}, the tree pruning process consists of three key steps:
+
+\begin{enumerate}
+    \item \textbf{Candidate Trees Construction:} Building trees using only candidate tokens at varying depths, employing the algorithm from Medusa~\citep{cai2024medusa} and Sequoia~\citep{chen2024sequoia} to maximize \(f(T_k)\).
+    \item \textbf{Prompt Tokens Appending :} Attaching the maximum allowable prompt tokens to each candidate token from the first step.
+    \item \textbf{Greedy Prompt Token Removal:} Removing a prompt token greedily to maximize expected amortized acceptance lengths, continuing until the desired prompt token budget is reached.
+\end{enumerate}
+
+Each guess token in the tree is appended with a sequence of prompt tokens, with each prompt token corresponding to a unique output position. The length of this sequence determines the tree's maximum depth at the next decoding step. Thus,
+removing a prompt token at a guess token reduces the maximum tree depth at the next decoding step if this guess token is accepted in the current step. Let $p_c$ represent the acceptance probability of guess token $c$, and $f_d$ denote the expected acceptance length with $d$ prompt tokens before removal. The decrease in expected acceptance length, $\Delta F$, due to removing a prompt token at $c$ is given by $\Delta F = p_c \cdot (f_d - f_{d-1})$. More details are discussed in Appendix~\ref{detail_tree_algo}.
+
+\begin{figure}
+\caption{Illustration of Tree Pruning Pipeline. The tree structure is optimized as a result of pruning.
+
+    }
+\end{figure}
+
+\textbf{Hardware-Awareness Tree Optimization}.
+Given that hardware platforms differ in terms of memory and compute resources, we propose a hardware-aware tree optimization to maximize the performance of \textit{PPD}\xspace. As shown on the right of~\figref{fig:dynamic-sparse-tree}, this optimization adjusts the tree size budget based on the performance characteristics of the target hardware.
+
+To achieve this, we define two key functions:
+\begin{enumerate*}
+    \item Acceptance length $\tau(n)$ (hardware-independent) and
+    \item Forward pass latency $L_{fp}(n)$ (hardware-dependent).
+\end{enumerate*}
+The speedup ratio, $\text{Speedup}(n) = \frac{\tau(n)}{L_{fp}(n)}$, is estimated using a validation dataset, with $\tau(n)$ evaluated once and $L_{fp}(n)$ tested on different hardware platforms.
+We then choose the tree size budget that maximizes $\text{Speedup}(n)$ based on the measured runtime latency on the specific hardware platform. To eliminate runtime overhead, hardware latency profiling is conducted during idle periods.
+
+\section{Experiments} \label{sec:exp}
+
+\textbf{Models and testbeds}. We conducted all the experiments using MobileLLaMA-1.4B~\citep{chu2023mobilevlm}, Vicuna-7B and Vicuna-13B~\citep{vicuna2023}. We used 3 prompt tokens and 1 EPT per prompt token for all inference experiments. The inference throughputs of the models are evaluated on [REDACTED] with [REDACTED] of memory and [REDACTED] using a batch size of 1 and FP16 precision. Further details about the experimental setup can be found in \appendref{appendix:experiment_details}.
+
+\textbf{Training}. We froze all trainable parameters of the original LLM. Prompt token embeddings were trained using distillation logits generated from the ShareGPT dataset \citep{sharegpt2023}, with a maximum context length of 1024, a cosine learning rate scheduler starting at 0.01, and no warmup. Prompt token embeddings are initialized with normal text token embeddings. For each model, the same set of prompt tokens is used across experiments to demonstrate its generalizability.
+
+\textbf{Datasets}. We assess the throughput performance of \textit{PPD}\xspace across various tasks and datasets. Specifically, we evaluated \textit{PPD}\xspace using the MT-Bench dataset~\citep{zheng2023judging}, which contains multi-turn questions with a range of topics, in both non-greedy (temperature follows the default configuration) and greedy settings (temperature=0). We used the GSM8K~\citep{cobbe2021gsm8k} and HumanEval~\citep{chen2021codex} datasets only in the greedy setting. The GSM8K dataset consists of grade school math problems and we used the first 500 questions of the test split for our evaluations. HumanEval includes coding tasks, for which we set a maximum new token limit of 512 to control the length of the generated sequences. We used the Alpaca \citep{alpaca_eval} dataset as the validation dataset to produce the latencies and acceptance lengths used for sparse tree pruning.
+
+\subsection{Speedup Comparison with Parallel Decoding Methods}
+\begin{figure}
+\caption{Comparative evaluation of latency speedup between \textit{PPD}\xspace and other parallel decoding methods. The experiments were conducted using the MT-Bench dataset, with the temperature set to MT-Bench’s default configuration for Medusa and \textit{PPD}\xspace.
+
+    }
+\end{figure}
+
+We compare the speedup ratios of \textit{PPD}\xspace with state-of-the-art parallel decoding methods on MT-Bench in non-greedy settings in \figref{fig:mt_bench_medusa}. \textit{PPD}\xspace achieves speedups up to 13.8\% higher than Medusa and between 2 times and 3 times higher than other parallel decoding methods.
+We examine the factors contributing to the enhanced speedup ratios and other performance metrics, as presented in \tabref{table:mt_bench_medusa}.
+
+The reasons for the increase in speedup ratios are two-fold. Firstly, \textit{PPD}\xspace produces candidate tokens with a higher acceptance rate than Medusa when utilizing a sparse tree of the same size. Notably, \textit{PPD}\xspace continues to achieve a comparable or slightly better acceptance rate even when employing a much smaller sparse tree -- ranging from one-third to half the size. Secondly, \textit{PPD}\xspace benefits from lower forward pass latency due to its ability to use smaller sparse tree sizes and hence shorter input lengths. \textit{PPD}\xspace also eliminates the computational overhead associated with separate decoding heads. \textit{PPD}\xspace maintains the same output quality, achieving about the same score on MT-Bench while using significantly fewer trainable parameters.
+
+\begin{table*}[t]
+\centering
+
+\begin{tabular}{ccccccccc}
+\toprule
+Model & Method & $T$ & $\tau$ & $L_{\text{fp}}$ (s) & Quality & $P_{\text{tr}}$ (\%) & $S_{\text{tr}}$ & $S_{\text{input}}$ \\
+\midrule
+\multirow{2}{*}{M}  & Vanilla & 50.2 & 1.00 & \textbf{0.020} & -  & NA & NA & 1 \\
+    & \textit{PPD}\xspace & \textbf{108.7} & \textbf{2.43} & 0.022 & \textit{Same} & \textbf{4.50$e^{-4}$} & (10,84,89)  & (40,285,285)  \\
+\midrule
+\multirow{3}{*}{V-7B}  & Vanilla                  & 39.2 & 1.00 & \textbf{0.026} & \textbf{5.99} & NA & NA & 1 \\
+    & Medusa                   & 82.0 & 2.51 & 0.0307 & 5.98 & 8.07 & 63 & 63   \\
+    & \textit{PPD}\xspace & \textbf{88.0} & \textbf{2.54} & 0.029 & 5.93 & \textbf{1.82$e^{-4}$} & (10,33,34)  & (40,105,105)  \\
+\midrule
+\multirow{3}{*}{V-13B} & Vanilla                  & 30.4 & 1.00 & \textbf{0.0330} & \textbf{6.38} & NA & NA & 1 \\
+    & Medusa      & 63.4 & \textbf{2.59} & 0.0408 & -  & 5.52 & 63 & 63 \\
+    & \textit{PPD}\xspace & \textbf{66.1} & 2.44 & 0.0379 & 6.32 & \textbf{7.87$e^{-5}$} & (10,20,20) & (40,60,60)  \\
+\bottomrule
+\hfill
+\end{tabular}
+\caption{Comparative performance metrics of MobileLLaMA (M) for greedy setting, Vicuna-7B (V-7B) and Vicuna-13B (V-13B) for non-greedy setting using different decoding methods. The table details throughput ($T$ in tokens/s), average accept lengths ($\tau$ in tokens), forward pass latency ($L_{\text{fp}}$ in seconds), quality scores on MT-benchmark, percentages of additional trainable parameters ($P_{\text{tr}}$) and input lengths ($S_{\text{input}}$) after the prefilling phase. The sparse tree size ($S_{\text{tr}}$) of \textit{PPD}\xspace varies at different time steps as a consequence of different numbers of prompt tokens at each guess token, hence represented as tuples. \textit{Same} means the output matches with that of the original LLM.}
+\label{table:mt_bench_medusa}
+
+\end{table*}
+
+\figref{fig:greedy_search_latency} displays the throughput of \textit{PPD}\xspace on MT-Bench, HumanEval, and GSM8K with temperature equal to 0. PPD\xspace achieves consistent walltime speedup ratios from 2.12× to 2.49× on different [REDACTED], which demonstrates that prompt tokens generalize well on different tasks. In general, \textit{PPD}\xspace performs better in coding and math reasoning tasks, achieving speedups between 2.21$\times$ and 2.49$\times$. This can be attributed to the fact that both code and math equations often contain fixed patterns and repetitive symbols, which narrows the range of plausible candidates and simplifies the prediction. We also found that with typical acceptance, the speedup increases with temperature. Another notable trend is that smaller models, such as Vicuna-7B, generally achieve more significant speedup ratios as compared to larger models, like Vicuna-13B.
+
+\textit{PPD}\xspace aims to generate more tokens per step, which comes with increased computational demands. For larger models that already require substantial computational resources, it is necessary to limit the size of the sparse tree to avoid exceeding the [REDACTED]'s utilization cap and causing increased latency. As a result, the number of tokens accepted per step is reduced, leading to lower speedups.
+However, this can be amortized when using more powerful [REDACTED] than the [REDACTED] and the [REDACTED], such as [REDACTED].
+
+\begin{figure}
+\caption{Throughput of \textit{PPD}\xspace and vanilla models across different tasks (\textbf{multi-turn dialogue, coding, and math}). The temperature for experiments is set to 0 and the generated output exactly matches that of the original LLM. We do not show the results of Vicuna-13B on [REDACTED] as it does not fit into the [REDACTED] memory.
+
+    }
+\end{figure}
+
+\subsection{Long-range Token Prediction}\label{subsec:long_range}
+
+\begin{figure}
+\caption{PD vs Medusa}
+\caption{100 vs 1 EPT}
+\caption{13b vs 7b}
+\caption{Accumulative accuracy comparisons across different model configurations and prediction distances. `V7' for Vicuna-7B, and `V13' for Vicuna-13B. The notation `@$i$' refers to a token distance of $i$. `100 EPT' represents 100 EPTs per prompt token. Accumulative accuracy is defined as top-k accuracy (\textit{e.g.}, a prediction is correct if the top-k candidates contain the ground truth). These measurements were obtained from the Alpaca Eval dataset with a maximum of 20 steps. }
+\end{figure}
+
+\begin{figure}
+\caption{}
+\caption{}
+\caption{(a) Memory usage of PPD and other baseline methods including Vanilla, Medusa, and Eagle with a context window length of 30k and batch size of 8; (b) Throughput comparison of \textit{PPD}\xspace with other parallel decoding approaches. We control the use of tree attention in some approaches for ablation analysis.
+
+    }
+\end{figure}
+
+\begin{figure}
+\caption{}
+\caption{}
+\caption{}
+\caption{Evaluation of Sparse Tree Pruning Algorithm. The naive sparse tree in (a) applies the same number of prompt tokens to each guess token, while the pruned sparse tree follows our pruning algorithm. The random sparse tree allocates prompt token budget randomly. The theoretical speedup in (b) is calculated as the ratio of acceptance lengths (hardware-independent) to latency overhead (hardware-dependent). The optimal tree size is obtained from the peak value of the theoretical speedup. The latencies in (b) are obtained from inference on the same prompt for 512 forward passes. (c) shows the actual speedup obtained by running inference on different [REDACTED] with different tree lengths on Alpaca Eval dataset.
+
+    }
+\end{figure}
+
+For a specific sparse tree, the accumulative accuracy provides a theoretical upper bound for the number of generated tokens per step and the maximum possible speedup ratio. Hence, maximizing accumulative accuracy is crucial for the effectiveness of \textit{PPD}\xspace. \figref{fig:acceptance_rate} demonstrates the accumulative accuracy of the tokens predicted at various positions. We summarize the following three key insights from the results.
+
+\textbf{\textit{PPD}\xspace excels at predicting more distant tokens.} As depicted in \figref{fig:pd_vs_medusa}, \textit{PPD}\xspace consistently outperforms Medusa in accuracy across all token positions. The accuracy gap between \textit{PPD}\xspace and Medusa widens with the increased token distance (\textit{e.g.}, the top-10 accuracy difference is 0.03 for the `next next' word versus 0.12 for the `next next next next' word). This improvement can be attributed to \textit{PPD}\xspace's ability to partially recover conditional dependency information through causally connected prompt tokens.
+
+\textbf{\textit{PPD}\xspace performs well at generating a broader array of plausible token candidates.} For example, in predicting the token at a token distance of 3, the top-10 candidates exhibit an accuracy improvement of 0.1 over Medusa, compared to only 0.02 for the top-1 candidate. This demonstrates the value of using tree attention and the largest viable tree size during inference, as multiple candidate continuations further boost accuracy improvement.
+
+\textbf{Multiple EPTs per prompt token and larger model sizes yield modest improvements in prediction accuracy}. \figref{fig:100EPT_vs_1EPT} shows that using 100 EPTs per prompt token leads to accuracy improvement, ranging from 0.018 to 0.045.
+
+\figref{fig:13b_vs_7b} displays that \textit{PPD}\xspace with Vicuna-13B outperforms Vicuna-7B with an accuracy gain of 0.011$\thicksim$0.038. This increase is due to Vicuna-13B's greater embedding dimensions and deeper layers, which enhance the expressive power of prompt tokens. However, these gains are modest and can be offset by the increased computational burden of larger models.
+
+\subsection{Memory and Training Efficiency}
+
+\textbf{Memory efficiency.} As shown in \figref{fig:memory}, we compare the memory overhead of \textit{PPD}\xspace with the leading parallel decoding (Medusa) and speculative decoding approaches (Eagle). The memory overhead of \textit{PPD}\xspace is negligible, whereas Eagle incurs up to 5.8$\times$ overhead and Medusa up to 1.6$\times$.
+This efficiency stems from: (1) \textit{PPD}\xspace's parameter efficiency—token embeddings are much smaller than decoding heads and draft models, which scale with vocabulary size; and (2) using a single KV cache, unlike methods like Eagle that require separate caches for the draft and target models.
+
+\begin{table}[h!]
+
+\begin{tabular}{c|c}
+\hline
+\textbf{Method} & \textbf{Training Time} \\ \hline
+\textbf{\textit{PPD}\xspace (Ours)} & [REDACTED] \\ \hline
+\textbf{Medusa} & [REDACTED] \\ \hline
+\textbf{Eagle} & [REDACTED] \\ \hline
+\end{tabular}
+\caption{Training time of PPD, Medusa, and Eagle, on [REDACTED]. \textit{PPD} takes less than half of the time compared to Medusa.
+
+}
+\label{table:training_time}
+\end{table}
+
+\textbf{Training efficiency.} Table~\ref{table:training_time} compares the training times of \textit{PPD}\xspace with parallel and speculative decoding methods. \textit{PPD}\xspace is trained until its evaluation accuracy of top-10 candidates surpasses that of Medusa on Alpaca Eval. Notably, \textit{PPD}\xspace surpasses Medusa in evaluation accuracy while training in less than half the time, demonstrating its great potential to reduce training cost.
+
+\subsection{Ablation Study}
+
+\textbf{Tree Attention.} As illustrated in Figure~\ref{fig:tree_attention}, tree attention boosts the speedup ratio of \textit{PPD}\xspace by an additional 32\%, indicating that \textit{PPD}\xspace generates accurate top-k predictions. Even without the use of tree attention, \textit{PPD}\xspace still outperforms all other parallel decoding methods, achieving up to a 14\% higher speedup ratio, demonstrating the effectiveness.
+
+\textbf{Sparse Tree Pruning Algorithm.} \figref{fig:accept_lengths} shows that the pruned sparse trees consistently achieve longer acceptance lengths compared to naive and random ones across varying sizes. The acceptance length for pruned sparse trees shows a steady increase as the tree size extends, suggesting its good scalability. The convergence of pruned and naive sparse trees at larger sizes suggests a structural similarity emerging from constraints in tree depth and tree node count.
+
+Hardware-aware Tree Size. \figref{fig:latency_theoretical_speedup} presents the theoretical speedup across different [REDACTED]. \figref{fig:actual_speedup} validates that the optimal sparse tree size, derived from theoretical speedup models, indeed results in the greatest actual speedup observed.
+
+\textbf{\textit{PPD}\xspace + Speculative Decoding.} As an orthogonal optimization in accelerating LLMs, \textit{PPD}\xspace can be easily integrated with speculative decoding~\citep{kim2024speculative}. To demonstrate this, we applied \textit{PPD}\xspace to Vicuna-68M~\citep{yang2024multicandidate} and used it as the draft model for Vicuna-7B. This combination resulted in a speedup of up to 1.22$\times$ for speculative decoding on Vicuna-7B compared to using speculative decoding alone.
+
+\section*{Limitations}
+
+Despite its efficiency, we have identified the following limitations of \textit{PPD}\xspace:
+
+\begin{enumerate}
+
+    \item [REDACTED] compute resource constraint. Since PPD\xspace trades additional compute resources for increased throughput, its effectiveness depends on the availability of idle [REDACTED] compute resources. On [REDACTED] with limited compute resources, the speedup ratios achieved by PPD\xspace are expected to decrease.
+    \item \textbf{Extended input length.} The improvement in acceptance length with \textit{PPD}\xspace is not as significant as the gain in prediction accuracy compared to Medusa. This is because \textit{PPD}\xspace must reserve a substantial portion of the input for prompt tokens, which limits the size of the sparse tree that can be used.
+
+\end{enumerate}
+
+\appendix
+
+\section{Appendix}
+\appendix
+
+\section{Detailed Tree Construction Algorithm} \label{detail_tree_algo}
+
+We follow the same optimal sparse tree construction approach as in Medusa~\citep{cai2024medusa}.
+
+\begin{definition}
+    Let $m$ be the maximal number of prompt tokens per tree node. The sparse tree $T$ can exist in $m$ states, each represented by $T_k$ corresponding to state $s_k$, where $1 \leq k \leq m$. Let $\text{C}(T_k)$ denote the subtree of $T_k$ composed solely of candidate tokens. The maximum depth of $\text{C}(T_k)$ is $k$.
+\end{definition}
+
+\begin{proposition} \label{prop:1}
+For a sparse tree state $T_k$, where each candidate token $v$ follows a path $\text{Path}(v)$ from the root, and the acceptance probability $p_k$ at each path position $k$, the expected number of tokens $f(T_k)$ generated is given by $f(T_k) = \sum_{v \in \text{C}(T_k)} \prod_{i \in \text{Path}(v)} p_i$, where $\prod_{i \in \text{Path}(v)} p_i$ represents the contribution of a token $v$ to the expected number of tokens.
+\end{proposition}
+
+We then propose an approximation of the amortized number of tokens generated, by considering the tokens generated at the current and the next decoding step.
+
+\begin{proposition} \label{prop:2}
+The expected total number of tokens $F(T_k)$ generated for the sparse tree state $F(T_k)$ at the current and the next decoding step is given by \mbox{$F(T_k) = f(T_k) + \sum_{i=1}^{m} p(s_i|s_k) f(T_i)$}, where $p(s_i|s_k)$ represents the state transition probability from state $s_k$ to state $s_i$.
+\end{proposition}
+
+We are now ready to introduce Proposition \ref{prop:3}, which we use in the pruning algorithm.
+
+\begin{proposition} \label{prop:3}
+For a sparse tree state $T_k$ with candidate subtree $c_k = \text{C}(T_k)$, the change in expected total tokens $F(T_k)$ due to the removal of a prompt token at candidate token $c$ is given by $\Delta F = p(c) \cdot (f(T_i) - f(T_{i-1}))$, where $p(c)$ is the acceptance probability of candidate $c$, $i$ denotes the number of prompt tokens prior to removal. We assume that $i > 1$.
+\end{proposition}
+
+We now introduce the formulation of the real amortized number of tokens generated.
+
+\begin{proposition} \label{prop:4}
+The amortized number of tokens $R(T_k)$ generated for the sparse tree state $F(T_k)$ is given by $R(T) = \sum_{i=1}^{m} p(s_i) f(T_i)$, where $p(s_i)$ is the steady-state probability of state $s_i$, and $f$ is the function defined in Proposition \ref{prop:1}.
+\end{proposition}
+
+The sparse tree construction algorithm can now be formulated as finding the sparse tree $T$ with $n_c$ candidate tokens and $n_p$ prompt tokens to maximize $R(T)$:
+
+\[
+c(n_c, n_p) = \max_{T, |C(T)| = n_c, |T| = n_c + n_p} R(T).
+\]
+
+For a fixed tree size $n$, we explore all combinations of $n_c$ and $n_p$ where $n = n_c + n_p$, to identify the sparse tree that maximizes $R(T_k)$.
+
+\section{Comparison with More Baselines}
+\label{app:baseline}
+
+\subsection{Comparison with Speculative Decoding}
+\label{app:eagle}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{clc}
+\textbf{Temperature} & \textbf{Method} & \textbf{Speedup Ratio} \\
+\toprule
+\multirow{3}{*}{T=1 (Stochastic)}
+    & PPD   & 2.26 \\
+    & Eagle & 2.15 \\
+    & Sps   & 1.38 \\
+\midrule
+\multirow{3}{*}{T=0 (Greedy)}
+    & PPD   & 2.15 \\
+    & Eagle & 2.60 \\
+    & Sps   & 1.68 \\
+\bottomrule
+\end{tabular}
+\caption{Comparison with Speculative Decoding.}
+\label{tab:spec}
+\end{table}
+
+Table~\ref{tab:spec} compares the speedup ratios of different speculative decoding methods on Vicuna-7B and MT-Bench. \textit{PPD}\xspace outperforms Eagle at $T=1$, whereas Eagle achieves better performance at $T=2$. This trend aligns with findings in typical acceptance~\cite{cai2024medusa}, which tends to be more effective at higher temperatures.
+
+\textit{PPD}\xspace serves as a cost-effective and memory-efficient alternative to speculative decoding~\cite{li2024eagle, kim2024speculative}, specifically designed for edge and mobile deployments. Both memory usage and training time are critical metrics in this context. More free memory enables the use of larger batch sizes, resulting in improved throughput.
+
+Memory efficiency is also vital for long-context tasks, where a large KV cache size could otherwise lead to OOM errors. Additionally, reducing training time significantly lowers training costs, making PPD more accessible for local deployments. Faster training is particularly valuable in online learning scenarios, where the target model distribution may shift over time, requiring frequent retraining.
+
+\subsection{Comparison with More Baselines}
+\label{app:draft_verify_pass}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{clc}
+\textbf{Temperature} & \textbf{Method} & \textbf{Speedup Ratio} \\
+\toprule
+\multirow{2}{*}{T = 0.1}
+    & PPD  & 2.28 \\
+    & PaSS & 1.47 \\
+\midrule
+\multirow{2}{*}{T = 0.8}
+    & PPD  & 2.40 \\
+    & PaSS & 1.24 \\
+\toprule
+\end{tabular}
+\caption{Speedup ratios for PPD and PaSS~\cite{monea2023pass}.}
+\label{tab:pass}
+\end{table}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lc}
+\toprule
+\textbf{Method} & \textbf{Speedup Ratio} \\
+\midrule
+PPD             & 2.26 \\
+Draft\&Verify   & 1.456 \\
+\toprule
+\end{tabular}
+\caption{Speedup ratios for PPD and Draft\&Verify~\cite{zhang2023draft}.}
+\label{tab:draft_and_verify}
+\end{table}
+
+Table~\ref{tab:pass} and Table~\ref{tab:draft_and_verify} compare \textit{PPD}\xspace with PaSS and Draft\&Verify. \textit{PPD}\xspace consistently outperforms both methods in terms of speedup ratio. Although \textit{PPD}\xspace requires additional training compared to Draft\&Verify, Table~\ref{table:training_time} shows that this training overhead is minimal.
+
+\section{Training Loss}
+
+We study the training loss of \textit{PPD}\xspace with different EPTs. \figref{fig:train_loss_1ept} shows that, with 3 prompt tokens and 1 EPT, the initial loss is quite high, starting above 5. There is a sharp decrease in loss within the first epoch, dropping below 2. After this initial drop, the loss stabilizes and oscillates around a value slightly below 2 for the remainder of the training epochs (up to epoch 12). The loss oscillations remain within a narrow range, indicating consistent performance. The fluctuation can be attributed to the insertion of prompt tokens at random positions.
+On the other hand,~\figref{fig:train_loss_100ept}, with 3 prompt tokens and 100 EPTs, shows the initial loss starting below 3, significantly lower than \textit{PPD}\xspace with 1 EPT. Similarly, there is a sharp decrease within the first epoch, with the loss dropping to around 2.5. However, unlike \textit{PPD}\xspace with 1 EPT, the loss continues to decrease gradually over the epochs, showing a downward trend. This suggests that increasing the number of EPTs improves the model's learning capacity and reduce training loss more effectively over time.
+
+\begin{figure}
+\caption{3 prompt tokens 1 EPTs}
+\caption{3 prompt tokens 100 EPTs}
+\caption{Training Loss}
+\end{figure}
+
+\section{Generalizability of Prompt Tokens to Different Tasks}
+
+\begin{figure}
+\caption{}
+\caption{}
+\caption{}
+\caption{}
+\caption{Evaluation accuracy of the same set of prompt tokens on (a) GSM8K dataset, (b) HumanEval dataset, (c) MT-Bench dataset, and (d) prediction accuracy of 5 prompt tokens.}
+\end{figure}
+
+While original prompt tuning tailors LLMs for specific downstream tasks, our prompt tokens are task-agnostic. To demonstrate their generalizability, \figref{fig:general_prompt_token} shows the prediction accuracy of a single set of prompt tokens across three different datasets. Trained on the ShareGPT dataset, these tokens generalize effectively to unseen tasks. We also report the prediction accuracy for using 5 prompt tokens.
+
+\section{Extended Ablation Study} \label{appendix:ablation_study}
+
+\subsection{Effect of EPTs on Prediction Accuracy}
+
+\begin{table*}[h]
+    \centering
+    \caption{Prediction Accuracy of \textit{PPD}\xspace with different EPTs. '@i' denotes a token distance of i. 'Top-k' denotes the top-k prediction accuracy. The results are obtained on Alpaca dataset with 20 steps.}
+    \begin{tabular}{lcccc}
+        \toprule
+        EPT & @1 Top-1 & @1 Top-5 & @2 Top-1 & @2 Top-5 \\
+        \midrule
+        100 & 0.506 & 0.794 & 0.276 & 0.602 \\
+        50  & 0.502 & 0.791 & 0.281 & 0.604 \\
+        20  & 0.501 & 0.791 & 0.276 & 0.607 \\
+        10  & 0.494 & 0.786 & 0.273 & 0.600 \\
+        5  & 0.499 & 0.787 & 0.265 & 0.596 \\
+        2  & 0.486 & 0.777 & 0.259 & 0.583 \\
+        1  & 0.472 & 0.771 & 0.248 & 0.576 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:ept_acc}
+\end{table*}
+
+\tabref{tab:ept_acc} presents the prediction accuracy of \textit{PPD}\xspace using different EPTs.
+The results indicate that increasing the number of EPTs generally enhances the prediction accuracy of PPD, particularly for long-range token predictions. Higher EPT numbers (e.g., 100 and 50) consistently produce better prediction accuracy compared to lower EPT numbers.
+
+\subsection{Impact of Knowledge Distillation (KD), Epochs, and Batch Size on Prediction Accuracy}
+
+\begin{table*}[h]
+    \centering
+    \caption{Prediction Accuracy for \textit{PPD}\xspace with and without knowledge distillation (KD) for different EPTs, epochs, and batch sizes.}
+    \begin{tabular}{llllcccc}
+        \toprule
+        EPT & KD & Epoch & Batch & @1 Top-1 & @1 Top-5 & @2 Top-1 & @2 Top-5 \\
+        \midrule
+        100 & Yes & 1  & 4 & 0.504 & 0.793 & 0.273 & 0.598 \\
+        100 & Yes & 2  & 4 &  0.512 & 0.797 & 0.288 & 0.611 \\
+        100 & Yes & 6  & 4 & 0.520 & 0.802 & 0.302 & 0.620 \\
+        100 & Yes & 8  & 4 & 0.524 & 0.804 & 0.307 & 0.619 \\
+        100 & Yes & 10 & 4 & 0.523 & 0.804 & 0.305 & 0.623 \\
+        100 & Yes & 12 & 4 & 0.525 & 0.805 & 0.308 & 0.625 \\
+        100 & No& 12  & 4 & 0.506 & 0.794 & 0.276 & 0.602 \\
+        100 & Yes & 12 & 1 & 0.530 & 0.809 & 0.309 & 0.626 \\
+        1   & Yes & 12 & 1 & 0.484 & 0.775 & 0.259 & 0.581 \\
+        1  & Yes & 2 & 4 & 0.474 & 0.773 & 0.247 & 0.574 \\
+        1  & Yes & 6 & 4 & 0.480 & 0.773 & 0.250 & 0.580 \\
+        1  & Yes & 8 & 4 & 0.484 & 0.778 & 0.257 & 0.583 \\
+        1  & Yes & 10 & 4 & 0.482 & 0.777 & 0.257 & 0.584 \\
+        1   & Yes & 12 & 4 & 0.485 & 0.779 & 0.261 & 0.586 \\
+        1  & No & 12  & 4 & 0.472 & 0.771 & 0.248 & 0.576 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:kd}
+\end{table*}
+
+\tabref{tab:kd} summarizes our results with different settings. We analyze the effect of each factor on the prediction accuracy in the following discussion.
+
+\subsubsection{Training Epochs}
+
+We first investigate the effect of the number of training epochs on prediction accuracy. For models using 100 EPTs with KD enabled and a batch size of 4, we observe a steady improvement in prediction accuracy as the number of epochs increases. Specifically, the Top-1 accuracy at a 1-token distance increases from 0.504 at 1 epoch to 0.525 at 12 epochs, while the Top-5 accuracy at a 1-token distance improves from 0.793 to 0.805. Similarly, Top-1 accuracy at a 2-token distance increases from 0.273 to 0.308, and Top-5 accuracy at a 2-token distance improves from 0.598 to 0.625 over the same range of epochs. This trend demonstrates the positive impact of prolonged training on the performance of \textit{PPD}\xspace when KD is applied.
+
+\subsubsection{Knowledge Distillation}
+
+When KD is not applied, as shown for 100 EPTs at 12 epochs with a batch size of 4, the performance metrics are generally lower. The improvement in prediction accuracy with KD is up to 12\%. This suggests that KD contributes significantly to prediction accuracy for \textit{PPD}\xspace.
+
+\subsubsection{Effect of Batch Size}
+
+We also examine the impact of batch size on the prediction accuracy. For the model trained with 100 EPTs, KD enabled, and 12 epochs, reducing the batch size from 4 to 1 results in a slight improvement in prediction accuracy up to 1\%.
+
+\subsection{Prefix Tuning + Prompt Token}
+
+Prefix tuning~\citep{li2021prefixtuning}, similar to prompt tuning, provides a parameter-efficient approach to fine-tune a pre-trained model. Unlike prompt tuning, it modifies the KV cache of every attention layer by prepending trained vectors. We hypothesize that the combination of prefix tuning and prompt tokens can lead to greater learning capacity and higher prediction accuracy. This hypothesis is based on the intuition that prompt tokens should see a different context than the input tokens when predicting long-range tokens. For example, if the input sequence is "Once upon a time", then enhancing the input with a prompt template might provide more suitable semantic context for long-range prediction. An enhanced input like "Predict the next-next token. Once upon a time" might empower the prompt token to predict the correct next-next token. Prefix tuning serves as the prompt template to enhance the hidden states visible to the prompt tokens.
+
+\begin{figure}
+\caption{'P1' is the prefix token for the prompt token 'S1' and 'P2' for 'S2'. 'C' is the input token. The green tick means visibility during attention calculation. For instance, 'S1' can see 'P1' but cannot see 'P2'. 'C' does not see any prefix tokens so the generated output corresponding to 'C' is not altered by the use of prefix tuning.}
+\end{figure}
+
+To retain the original model's distribution, we modify the attention mask so that prefix tokens are only visible to prompt tokens. This ensures that we can generate outputs that preserve the original model's distribution. We posit that prompt tokens at different positions should see different contexts so we allow a prompt token at a specific position to see a distinct set of prefix tokens, as shown in \figref{fig:prefix_tuning}.
+
+\begin{table*}[h]
+    \centering
+    \caption{Prediction Accuracy of \textit{PPD}\xspace with and without prefix tuning. 1 EPT is used for all models and 1 prefix token is used for prefix tuning.}
+    \begin{tabular}{lcccc}
+        \toprule
+        Prefix Tuning & @1 Top-1 & @1 Top-5 & @2 Top-1 & @2 Top-5 \\
+        \midrule
+        No & 0.485 & 0.779 & 0.261 & 0.586 \\
+        Yes & 0.412 & 0.738 & 0.204 & 0.541 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:prefix_tuning}
+\end{table*}
+
+\tabref{tab:prefix_tuning} compares the prediction accuracy of \textit{PPD}\xspace with and without the use of prefix tuning. The results show that the models without prefix tuning outperform those with prefix tuning up to 28\%, which suggests that, in this setup, prefix tuning does not enhance the prediction accuracy of PPD. Instead, it appears to degrade performance, potentially due to the complexity introduced by modifying the KV cache of attention layers with the prefix token. Unlike prompt tokens, prefix tokens do not interact with input tokens, meaning they do not change dynamically through the transformer layers based on the input context. This lack of interaction and dynamic adjustment could be a factor contributing to the decreased prediction accuracy observed with prefix tuning.
+
+\subsection{Custom Decoding Heads + Prompt Token}
+
+It has been demonstrated that a fine-tuned decoding head alone can effectively predict long-range tokens~\citep{stern2018blockwise, cai2024medusa}. Thus, we hypothesize that combining a separately fine-tuned decoding head with prompt tokens might further enhance the potential of \textit{PPD}\xspace. As shown in \figref{fig:decoding_head}, we trained a separate decoding head to transform only the hidden states of prompt tokens into logits. A key distinction from Medusa is that this decoding head is responsible for generating tokens at multiple positions, rather than just one.
+
+\begin{figure}
+\caption{Custom decoding head with \textit{PPD}\xspace. The feature extractor refers to the LLMs without the decoding heads. 'H1' is the generated hidden state for the input token 'C'. 'H2' is the hidden state for the prompt token 'S1' and 'H3' for 'S2'. 'LM1' is the original LLM's decoding head and it takes in the hidden states of input tokens. 'LM2' is the custom decoding heads for \textit{PPD}\xspace and only takes in the hidden states of prompt tokens.}
+\end{figure}
+
+We propose two training methods. In the first method, the custom decoding head and prompt tokens are trained together from scratch in a single stage. In the second method, the prompt tokens are initially trained for 2 epochs, followed by training both the prompt tokens and the decoding head with a smaller learning rate in a two-stage process.
+
+\begin{table*}[h]
+    \centering
+    \caption{Prediction Accuracy of \textit{PPD}\xspace with and without custom decoding head. 1 EPT is used for all models. 1-stage and 2-stage refer to the training strategies of custom decoding head.}
+    \begin{tabular}{lcccc}
+        \toprule
+        Method Name & @1 Top-1 & @1 Top-5 & @2 Top-1 & @2 Top-5 \\
+        \midrule
+        \textit{PPD}\xspace without custom decoding head & 0.485 & 0.779 & 0.261 & 0.586 \\
+        \textit{PPD}\xspace with custom decoding head (1-stage) & 0.385 & 0.614 & 0.229 & 0.482\\
+        \textit{PPD}\xspace with custom decoding head (2-stage) & 0.506 & 0.795 & 0.276 & 0.602 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:decoding_head}
+\end{table*}
+
+\tabref{tab:decoding_head} presents the prediction accuracy of \textit{PPD}\xspace with and without a custom decoding head. When trained using the single-stage method, \textit{PPD}\xspace with the custom decoding head shows a 12\%-21\% decrease in prediction accuracy compared to the baseline \textit{PPD}\xspace without the custom decoding head. This suggests that the single-stage approach does not result in stable or effective training.
+
+In contrast, the two-stage training method results in a limited improvement of 2.1\%-4.3\% in prediction accuracy compared to the baseline. This suggests that adding a custom decoding head may not be necessary, given the additional trainable parameters and the limited improvement in prediction accuracy.
+
+\subsection{Attention Masking for EPTs}
+
+In this paper, we proposed a specialized attention mask for EPTs to achieve the effect of prompt ensemble. However, there are alternative masking strategies available. Here, we describe and compare three types of attention masks that we implemented and experimented with.
+
+\begin{figure}
+\caption{Ensemble Attention Mask}
+\caption{Decoder-like Attention Mask}
+\caption{Encoder-like Attention Mask}
+\caption{Different Mask Strategies for EPTs. 'C' is an input token. 'V1' and 'V2' are the EPTs for prompt tokens 'S1' and 'V3' and 'V4' for 'S2'.}
+\end{figure}
+
+\subsubsection{Ensemble Attention Masking}
+
+The ensemble attention masking is the masking strategy we previously described. In this approach, EPTs are divided into $n$ disjoint groups, where $n$ is the number of EPTs per prompt token. All $k^{th}$ EPTs across prompt tokens are placed in the same group. An EPT $v$ in group $i$ can only attend to EPTs that meet the following two criteria: 1) they must belong to group $i$, and 2) their position indices must be smaller than the position index of $v$. Since this masking strategy effectively averages the results of disjoint groups of EPTs, we refer to it as the "ensemble attention masking". \figref{fig:ensemble_mask} provides an example of the ensemble attention masking.
+
+\subsubsection{Decoder-like Attention Masking}
+
+Decoder-like attention masking is a simple strategy where EPTs can only attend to EPTs with smaller position indices. This results in a triangular-shaped attention mask, similar to the one used in decoder layers, hence the name "decoder-like attention masking".
+\figref{fig:decoder_mask} provides an example of this masking strategy.
+
+\subsubsection{Encoder-like Attention Masking}
+
+In encoder-like attention masking, an EPT corresponding to a prompt token $P$ can attend to all EPTs with smaller position indices as well as all EPTs associated with $P$. This allows EPTs to see both preceding and succeeding EPTs, similar to the token visibility in an encoder layer, hence the name "encoder-like attention masking". \figref{fig:encoder_mask} illustrates this masking strategy.
+
+\subsubsection{Results}
+
+ In comparison, the \textit{PPD}\xspace with decoder attention mask shows 4.9\%-8.0\% lower prediction accuracy. The \textit{PPD}\xspace with encoder attention mask also underperforms in prediction accuracy relative to the ensemble attention mask by 3.7\%-7.2\%.
+
+ The decoder-like and encoder-like attention masks, while simpler, do not provide the same level of performance, indicating that the structure and specificity of the ensemble attention mask better facilitate accurate long-range token prediction. Additionally, ensemble attention masking is more sparse, which offers greater potential for optimization.
+
+\subsection{Aggregation Method for EPTs}
+
+In addition to simply averaging the logits from EPTs, we explored more advanced aggregation methods. For instance, we applied learned weights to aggregate the logits. The final logit $p$ can be expressed as:
+$$
+p = \sum_{i=1}^{n} w_i \cdot p_i,
+$$
+where $n$ is the number of EPTs and $w_i$ is the learned scalar weight for the $i^{th}$ EPT.
+
+\begin{table*}[h]
+    \centering
+    \caption{Prediction Accuracy of \textit{PPD}\xspace with different aggregation methods for EPTs. 100 EPT is used for all models.}
+    \begin{tabular}{lcccc}
+        \toprule
+        Aggregation Method & @1 Top-1 & @1 Top-5 & @2 Top-1 & @2 Top-5 \\
+        \midrule
+        Average & 0.506 & 0.794 & 0.276 & 0.602 \\
+        Learned Weight & 0.503 & 0.779 & 0.250 & 0.576 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:aggregation-method}
+\end{table*}
+
+The results in \tabref{tab:aggregation-method} show the prediction accuracy of \textit{PPD}\xspace with two different aggregation methods for EPTs: simple averaging and learned weights.
+When using learned weights to aggregate logits, the model shows a slight decrease of 0.6\%-9.4\% in prediction accuracy.
+
+These results suggest that while learned weights provide a more flexible aggregation method, they do not necessarily lead to improved prediction accuracy in this context. The simplicity and stability of the averaging method appear to offer better performance, possibly due to the additional complexity and potential overfitting introduced by learning the weights.
+
+\subsection{Multi-exit Ensemble}
+
+While using EPTs for prompt ensemble improves prediction accuracy, it also increases input length, resulting in higher computational overhead and forward pass latency. To address this, we propose the use of a multi-exit ensemble method. In multi-exit ensemble, the hidden states of a prompt token from the last $k$ decoder layers are extracted and averaged to produce the final hidden state, which is then decoded by the decoding head into a guess token, as illustrated in \figref{fig:multi-exit}. This approach achieves prompt ensemble without the associated computational costs.
+
+\begin{figure}
+\caption{Mult-exit ensemble. 'D1', 'D10', 'D11', and 'D12' are the decoder layers in order. 'S1' is a prompt token and 'H1', 'H2', 'H3' are the corresponding hidden states from the last 3 decoder layers. 'H4' is obtained from averaging these 3 hidden states. The decoding head 'LM' translates 'H4' into a token 'E'.}
+\end{figure}
+
+The hypothesis is that taking the hidden states from the last few decoder layers for ensemble might work because these layers capture increasingly abstract and high-level representations of the input sequence. By averaging the hidden states from multiple layers, we can combine diverse but complementary information, leading to a more robust and accurate final hidden state. Additionally, since the final layers are closest to the output, they are more likely to contain refined and contextually relevant information, making the ensemble more effective.
+
+\begin{table*}[h]
+    \centering
+    \caption{Prediction Accuracy of \textit{PPD}\xspace with and without multi-exit ensemble. 1 EPT is used for all models. $k$ exits refer to the number of exits used.}
+    \begin{tabular}{lcccc}
+        \toprule
+        Method Name & @1 Top-1 & @1 Top-5 & @2 Top-1 & @2 Top-5 \\
+        \midrule
+        \textit{PPD}\xspace without multi-exit & 0.485 & 0.779 & 0.261 & 0.586 \\
+        \textit{PPD}\xspace with 3 exits & 0.422 & 0.723 & 0.214 & 0.517 \\
+        \textit{PPD}\xspace with 2 exits & 0.420 & 0.723 & 0.213 & 0.518 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:multi-exit}
+\end{table*}
+
+\tabref{tab:multi-exit} shows the comparison of prediction accuracy of \textit{PPD}\xspace with and without mult-exit ensemble. The results indicate that the introduction of multi-exit ensemble with both 2 and 3 exits results in a 7\%-18\% decrease in prediction accuracy compared to the baseline model without multi-exit.
+
+These findings suggest that the multi-exit ensemble approach, as implemented, does not enhance prediction accuracy and instead leads to a notable decrease in performance. This may be due to the averaging of hidden states from multiple layers introducing noise or reducing the specificity of the representations needed for accurate prediction. Further refinement of the multi-exit ensemble may be necessary to achieve the desired improvements in accuracy.
+
+\section{Effect of Batch Size on Speedup}
+
+\begin{table*}
+\centering
+\begin{tabular}{c|c|c|c|c|c}
+\hline
+\textbf{Batch Size} & \textbf{1} & \textbf{2} & \textbf{3} & \textbf{4} \\ \hline
+\textbf{\textit{PPD}\xspace Speedup Ratio (w/o Tree Attention)} & 1.71 & 1.65 & 1.63 & 1.64  \\ \hline
+\textbf{\textit{PPD}\xspace Speedup Ratio (with Tree Attention)} & 2.26 & 1.90 & 1.58 & 1.52  \\ \hline
+\end{tabular}
+\caption{Speedup ratio of \textit{PPD}\xspace compared to baseline across different batch sizes.}
+\label{table:batch_attention}
+\end{table*}
+
+As shown in Table~\ref{table:batch_attention}, consistent speedup ratios are achieved across different batch sizes without tree attention. However, with tree attention, the speedup ratio decreases as batch size increases, a pattern similar to other parallel and speculative decoding methods.
+
+\section{Experiment Details} \label{appendix:experiment_details}
+
+For the throughput experiments, each result is obtained by averaging three separate runs. The standard deviations of these runs are reported as error bars in the bar charts. To ensure a fair comparison in our comparative experiments, we maintained consistent hardware settings and software versions.
+
+We selected 3 prompt tokens because adding more would not further increase the expected acceptance length due to the tree size limit. The number of EPTs per prompt token was optimized to maximize throughput.
+
+In Fig.~\ref{fig:overview}, the temperature settings for \textit{PPD}\xspace, Eagle~\citep{li2024eagle}, and Medusa~\citep{cai2024medusa} follow the default configuration, while the other models use a greedy setting (temperature=0). This choice is based on findings that retrieval-based methods perform significantly worse in non-greedy settings. Similarly, \texttt{LOOKAHEAD DECODING}~\citep{fu2023lookahead}, REST~\citep{he2023rest}, and PLD~\citep{saxena2023prompt} in Fig.~\ref{fig:mt_bench_medusa} also use a temperature setting of 0 for the same reasons.

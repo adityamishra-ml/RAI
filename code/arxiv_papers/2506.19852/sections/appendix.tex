@@ -1,0 +1,326 @@
+% \part{Appendix} % Start the appendix part
+% \parttoc % Insert the appendix TOC
+
+
+\renewcommand{\thetable}{\Alph{table}}
+\renewcommand{\thefigure}{\Alph{figure}}
+\setcounter{table}{0}
+\setcounter{figure}{0}
+
+\section{Derivations and Proofs}
+\lblapp{Derivations and Proofs}
+
+\subsection{Complexity}
+\lblapp{Complexity}
+In this section, we provide the detailed complexity derivation in \eqn{derivation}, which scales as $\mathcal{O}(n\log n)$. Since the computational cost of masked attention is proportional to the number of zeros in the attention mask $\tilde \mM$, we only need to derive an $\mathcal{O}(n\log n)$ upper bound for the latter.
+
+\myparagraph{Central band\&attention sink.}
+Firstly, recall from \fig{patterns}(a) that we apply dense attention on these frame-to-frame attention blocks within the central band and attention sink. The attention sink refers to the pattern that every token attends to all tokens in the first frame. Using the same notation as in \sect{Method}, where $n$ is the total number of tokens, $s$ is the number of tokens per frame, and $f$ is the number of frames (so $n = fs$), we define the attention mask for this region as $\tilde \mM^{(1)} \in \{-\infty, 0\}^{f\times f \times s \times s}$:
+\begin{equation}
+    \tilde M^{(1)}_{i,j,k,l} = \begin{cases}
+    0, & \text{if }|i-j|\le1 \text{ or }j=0 \\
+    -\infty. & \text{otherwise}
+    \end{cases}
+\end{equation}
+Here, $\tilde M^{(1)}_{i,j,k,l}$ indicates whether the $k$-th token in frame $i$ is allowed to attend to the $l$-th token in frame $j$, with $0$ denoting allowed attention and $-\infty$ indicating disallowed attention. Since the attention sink spans $f$ blocks and the central band includes at most $3f$ blocks, the total number of nonzero entries in this region is bounded by:
+\begin{equation}
+    \text{\#zeros in }\tilde \mM^{(1)} \le 4\cdot f\cdot s^2=4s^2f\lbleqn{first region}.
+\end{equation}
+
+\myparagraph{Bands with diagonal width $\ge 1$.} The second part is those bands with diagonal width $\ge1$, except the central band. The mask for this region can be defined as $\mM^{(2)}\in \{-\infty, 0\}^{f\times f \times s \times s}$:
+\begin{equation}
+    \tilde M^{(2)}_{i,j,k,l} = \begin{cases}
+    0, & \text{if }2^{\lfloor \log_2\max(|i-j|,1) \rfloor} \le s \text{ and } |k - l| + 1 \le \frac{s}{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}} \\
+    -\infty. & \text{otherwise}
+\end{cases}
+\end{equation}
+
+Thus, since there are at most $\lfloor \log_2s \rfloor$ bands in this region, the number of zeros in these bands is bounded by:
+
+\begin{align}
+     \text{\#zeros in }\tilde \mM^{(2)} & \le \sum_{r=1}^{\lfloor \log_2s\rfloor}\underbrace{2^{r+1}sn}_{\text{area bound for band $\pm r$}}\cdot \underbrace{{2}/{2^r}}_{\text{compute density bound of band }\pm r} \\
+     & \le \sum_{r=1}^{\lfloor\log_2 s\rfloor} \frac{2^{r+2}s^2f}{2^r} \\
+     & = 4s^2f\cdot\lfloor\log_2s\rfloor\lbleqn{second region}.
+\end{align}
+
+\myparagraph{Bands with diagonal width $< 1$.} The last part is those bands with $\frac{s}{2^{\lfloor\ \log_2{\max(|i-j|, 1)} \rfloor}}<1$, where we reduce the frequency of diagonals. The mask for this region $\mM^{(3)} \in \{-\infty, 0\}^{f\times f \times s \times s}$ is given by:
+
+\begin{equation}
+    \tilde M^{(3)}_{i,j,k,l} = \begin{cases} 
+    0, & \text{if }  |i-j| \bmod \lceil\frac{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}{s}\rceil =0 \text{ and }k = l\\
+    -\infty. & \text{otherwise}
+\end{cases}
+\end{equation}
+
+Since there are at most $(\lceil\log_2{f}\rceil - 1) -(\lfloor{\log_2{s}}\rfloor + 1)$ bands satisfying this condition, we have the number of zeros in these bands bounded by: 
+
+\begin{align}
+     \text{\#zeros in }\tilde \mM^{(3)}
+     & \le \sum_{r=\lfloor\log_2 s\rfloor+1}^{\lceil\log_2f\rceil-1}\underbrace{2^{\lfloor \log_2 s\rfloor+1}}_{\text{number of diagonals}}\cdot\underbrace{n}_{\text{area bound of each diagonal}}\\
+     & \le (\lfloor\log_2f\rfloor-\lfloor\log_2{s}\rfloor)4s^2f\lbleqn{third region}.
+\end{align}
+
+Combining \eqn{first region}, \eqn{second region}, and \eqn{third region} together, we have the aggregate upper bound of the number of zeros in \method's mask:
+
+\begin{align}
+     \text{\# of zeros in }\tilde \mM &\le 4s^2f\cdot \lfloor\log_2f\rfloor\le4s\cdot n(\log_2n-\log_2s),
+\end{align}
+which scales $\bOnlogn$ with the number of frames $f$ for long video generation.
+
+\subsection{Error Bound}
+\lblapp{Error Bound}
+The design of \method is inspired by the spatial-temporal structure in video. In this section, we formulate this intuition by theoretically bounding the asymptotic approximation error of \method with respect to the decay speed of the attention value in the spatial and temporal dimensions.
+
+We focus on bounding the approximation error of a single row of the attention matrix. We fix a reference query token at position $k_0$ of frame $i_0$, and write the unnormalized row of the attention matrix as
+\[
+    a_{j,l}\;=\;\exp(\mQ_{i_0s+k_0}\,\mK_{js+l}^\top).
+\]
+where $\mQ_{i_0s+k_0}$ refers to the query vector at position $k_0$ in frame $i_0$, $\mK_{js+l}$ refers to the key vector at position $l$ in frame $j$, and $s$ refers to the number of tokens per frame.
+\paragraph{Assumptions}
+\begin{enumerate}[label=(A\arabic*)]
+\item \textbf{Relative exponential decay.} To capture the intuition that the closer frames have a stronger correlation and each token typically attends to tokens in other frames at similar spatial positions, we assume there exist $C_{\mathrm{rel}}>0$ and $(\alpha,\beta)>0$ such that
+      \[
+            0\;\le\;a_{j,l}\;\le\;
+               C_{\mathrm{rel}}\,
+               e^{-\alpha|j-i_0|-\beta|l-k_0|}\,a_0,
+            \quad
+            a_0 := a_{i_0,k_0}>0.
+      \]
+where $\alpha$ characterizes the temporal decay rate and $\beta$ characterizes the spatial decay rate.
+
+\looseness=-1
+\item \textbf{Infinite temporal grid \& finite spatial grid.}
+To conduct asymptotic analysis, we let $j\in\mathbb Z$ (temporal) but keep $l\in\{1,\dots ,s\}$ (spatial). Extending $j$ to $\mathbb Z$ only enlarges the sums we bound.
+\end{enumerate}
+
+\paragraph{Notation}
+
+\[
+   Z   := \sum_{j\in\mathbb Z}\;\sum_{l=1}^{s} a_{j,l},
+   \qquad
+   Z_{\mathrm{keep}}
+      := \!\!\sum_{\substack{(j,l)\;:\;\tilde \mM_{i_0,j,k_0,l}=0}}\!\! a_{j,l},
+   \qquad
+   Z_{\mathrm{out}} := Z-Z_{\mathrm{keep}} .
+\]
+Exact and masked softmax rows:
+\(p_{j,l}=a_{j,l}/Z,\;
+  \tilde p_{j,l}=a_{j,l}\mathbf 1_{\{\tilde \mM=0\}}/Z_{\mathrm{keep}}\).
+The total variation error can be calculated as follows by standard algebraic argument,
+\[
+   \bigl\|\tilde p-p\bigr\|_1
+   \;=\;2\,\dfrac{Z_{\mathrm{out}}}{Z}.
+   \tag{1}
+\]
+Because $a_0$ itself is in the sum, \(Z\ge a_0\).  Hence
+\[
+   \frac{Z_{\mathrm{out}}}{Z}
+   \;\le\;
+   \frac{Z_{\mathrm{out}}}{a_0}.
+   \tag{2}
+\]
+
+\paragraph{Mask geometry}
+
+For a temporal offset $\Delta t:=|j-i_0|\ge0$,
+define the bandwidth
+\[
+    w(\Delta t)
+    \;:=\;
+    \frac{s}{2^{\lfloor\log_2\max(\Delta t,1)\rfloor}}
+    \;\in\{1,2,4,\dots ,s\}.
+\]
+The mask keeps a spatial index $l$ iff
+\(|l-k_0|\le w(\Delta t)\) and the frame is one of the
+sub‑sampled frames; otherwise
+\(\tilde \mM_{i_0,j,k_0,l}=-\infty\).
+
+Two kinds of approximation errors, therefore, appear:
+
+(i) Spatial tails inside kept frames
+
+For each \(\Delta t\), the discarded spatial part satisfies
+\[
+   \sum_{d>w(\Delta t)} e^{-\beta d}
+   \;\le\;
+   \frac{e^{-\beta(w(\Delta t)+1)}}{1-e^{-\beta}}.
+\]
+Because \(w(\Delta t)\ge \tfrac{s}{2}\) when \(\Delta t\le s\),
+\[
+   T_1
+   := 2C_{\mathrm{rel}}a_0
+      \sum_{\Delta t\ge0}
+        e^{-\alpha\Delta t}\!
+        \sum_{d>w(\Delta t)} e^{-\beta d}
+   \;\le\;
+   \frac{4C_{\mathrm{rel}}a_0}{(1-e^{-\alpha})(1-e^{-\beta})}\,
+   e^{-\beta\bigl(\frac{s}{2}+1\bigr)}.
+   \tag{3}
+\]
+
+(ii) Frames skipped by the subsampling rule
+
+For \(\Delta t>s\), only every  
+\(K(\Delta t)=\left\lceil2^{\lfloor\log_2\Delta t\rfloor}/s\right\rceil\)
+frame is kept; the remainder contributes
+
+\[
+   T_2
+   := 2C_{\mathrm{rel}}a_0
+      \frac{1+e^{-\beta}}{1-e^{-\beta}}
+      \sum_{\Delta t>s} e^{-\alpha\Delta t}
+   \;\le\;
+   \frac{2C_{\mathrm{rel}}a_0\,(1+e^{-\beta})}{(1-e^{-\beta})(1-e^{-\alpha})}\,
+   e^{-\alpha(s+1)}.
+   \tag{4}
+\]
+
+\paragraph{Total variation error}
+
+Combine all equations above:
+
+\[
+   \boxed{%
+     \bigl\|\tilde p-p\bigr\|_1
+     \;\le\;
+     C_{\mathrm{rel}}\,
+     \Biggl[
+       \frac{8\,e^{-\beta\bigl(\frac{s}{2}+1\bigr)}}
+            {(1-e^{-\alpha})(1-e^{-\beta})}
+       \;+\;
+       4\,\frac{1+e^{-\beta}}{1-e^{-\beta}}\,
+          \frac{e^{-\alpha(s+1)}}{1-e^{-\alpha}}
+     \Biggr] = O(C_{\mathrm{rel}}e^{-\min\{\beta/2,\alpha\}s})
+   }.
+\]
+This characterizes how the decay rates affect the approximation error.
+
+\section{Additional Implementation Details}
+\lblapp{Additional Implementation Details}
+
+% For text-to-video generation at the default length, we follow SVG~\cite{xi2025sparse} by retaining dense attention during the first 12 denoising timesteps for both HunyuanVideo~\cite{kong2024hunyuanvideo} and Wan2.1~\cite{wan2025}. Additionally, for Wan2.1, we keep dense attention in the first DiT block to maintain generation quality.
+%following SVG~\cite{xi2025sparse}, we keep the first 12 timesteps with dense attention denoising for both HunyuanVideo~\cite{kong2024hunyuanvideo} and Wan2.1~\cite{wan2025}. For Wan2.1, we also keep the first DiT block with dense attention to preserve the quality.
+
+In terms of our LoRA fine-tuning for longer-video generation, we fine-tune HunyuanVideo~\cite{kong2024hunyuanvideo} and Mochi 1~\cite{genmo2024mochi} at a global batch size of 1 with sequence parallelism, and train Wan 2.1~\cite{wan2025} with a global batch size of 8. All tuning experiments are conducted on 8 H100 GPUs. During training, we keep the first two DiT blocks with dense attention. Since there are 60, 48, and 40 blocks for HunyuanVideo, Mochi 1, and Wan2.1-14B, this only incurs negligible overhead. We train HunyuanVideo for 2× and 4× length video generation for 2400 and 1200 steps, respectively. We train Mochi 1 for 5000 steps for both 2× and 4× length video generation. We train Wan2.1-14B for 2500 steps for 2× length video generation. The LoRA rank is 128 for all training tasks. 
+
+\section{Visualization of the generated videos}
+
+In this section we compare \method against various baselines in video quality, and list our speedup in both training and inference.
+
+\subsection{Default Video Length}
+\lblapp{Visual Results}
+
+We provide a visual comparison between the original dense attention, STA~\cite{zhang2025fast}, and our \method on HunyuanVideo~\cite{kong2024hunyuanvideo} and Wan2.1-14B~\cite{wan2025}. We conduct experiments under 768p, 117 frames settings for HunyuanVideo, and 768p, 69 frames settings for Wan2.1-14B. As shown in \fig{hunyuan_1x} and \fig{wan_1x}, \method has higher PSNR compared to STA~\cite{zhang2025fast}, effectively maintaining the high fidelity of the original videos.
+
+\subsection{Longer-video Length}
+\lblapp{Long Visual Results}
+We provide a visual comparison between the aforementioned baselines and \method on HunyuanVideo~\cite{kong2024hunyuanvideo}, Mochi 1~\cite{genmo2024mochi}, and Wan2.1-14B~\cite{wan2025}. We conduct experiments under the default resolution settings, which are 720p for HunyuanVideo and Wan2.1-14B, and 480p for Mochi 1. Moreover, we generate videos at 4× longer length for HunyuanVideo (21 seconds, 509 frames) and Mochi 1(22 seconds, 667 frames), and 2× longer length for Wan2.1-14B (10 seconds, 161 frames). We use Vision Reward~\cite{xu2024visionreward} to evaluate the generated videos. \fig{hunyuan_4x}, \fig{mochi_4x}, and \fig{wan_2x} demonstrate that \method achieves the highest average Vision Reward score compared to the baselines, well preserving the video quality even at longer-video settings.
+
+\subsection{LoRA Compatibility Visual Results}
+\lblapp{LoRA Visual Results}
+As illustrated in \fig{lora_compat}, combining our extended-length LoRA with existing style LoRAs preserves visual quality while enabling longer-video generation. We observe that the content style generated by the merged LoRA exhibits subtle differences from the original LoRAs. This discrepancy is primarily attributed to the relatively small dataset used for training the extended-length LoRA, which may introduce a slight style bias that interacts with the style LoRA. We expect that training the length-extension LoRA on a more comprehensive dataset would help mitigate this issue.
+
+\input{table_texts/ablation}
+
+\section{Ablations on Initial Dense-Attention Layers and Steps}
+\lblapp{More Ablations}
+We provide additional ablation studies to justify our design choices, including how many dense-attention timesteps and blocks we use to deliver the best video quality with the same computation budget, as well as the design of our $\mathcal{O}(n\log n)$ attention mask.
+
+\subsection{Ablation on Initial Dense-Attention Steps}
+
+For default-length video generation, we follow SVG~\citep{xi2025sparse} to apply full attention to the first 25\% of timesteps (12 steps) as a warmup for all methods. We ablate this setting in Table~\ref{tab:warmup_steps_default}. For fair comparison, we match the overall computation of all settings by adjusting the sparsity of our \method mask. The 12-step warmup achieves the best video quality across all metrics.
+
+\renewcommand \arraystretch{1.}
+\begin{table}[t]
+    \setlength{\tabcolsep}{4pt}
+    \caption{
+        Ablation on the number of initial full-attention (warmup) steps for default-length video generation of Wan2.1-14B model. The 12-step warmup achieves the best performance across all metrics.
+    }
+    \label{tab:warmup_steps_default}
+    \scriptsize \centering
+    \begin{tabular}{llccc}
+    \toprule
+    Model & \#Warmup Steps & PSNR ($\uparrow$)  & SSIM ($\uparrow$) & LPIPS ($\downarrow$) \\
+    \midrule
+    \multirow{6}{*}{Wan2.1-14B (69 frames)}
+    & 0              & 12.8  & 0.486 & 0.522 \\
+    & 4              & 18.5  & 0.693 & 0.267 \\
+    & 8              & 21.7  & 0.778 & 0.183 \\
+    & 11             & 23.2  & 0.813 & 0.151 \\
+    & \cellcolor{mitblue}\textbf{12 (Ours)} & \cellcolor{mitblue}\textbf{23.6} & \cellcolor{mitblue}\textbf{0.823} & \cellcolor{mitblue}\textbf{0.146} \\
+    & 13             & 23.5  & 0.819 & 0.150 \\
+    \bottomrule
+    \end{tabular}
+    \vspace{-10pt}
+\end{table}
+
+For 4$\times$ longer video generation, we apply full attention to the first 2 steps as a warmup during inference. The impact of different warmup steps on HunyuanVideo is shown in Table~\ref{tab:warmup_steps_long}. Computation is matched across all configurations. Using 2 warmup steps achieves the highest Vision Reward.
+
+\subsection{Ablation on Initial Dense-Attention Layers}
+
+To better capture global information, we keep the first two layers as full attention during training. Table~\ref{tab:dense_layers} reports results on HunyuanVideo when using 0, 1, 2, or 3 dense layers, under the same computation budget. Our choice of using 2 full-attention layers delivers the best video quality.
+
+\vspace{0.5em}
+\noindent
+\begin{minipage}{0.48\linewidth}
+\renewcommand \arraystretch{1.}
+\begin{table}[H]
+    \setlength{\tabcolsep}{4pt}
+    \caption{
+        Ablation on the number of warmup steps for 4$\times$ longer video generation. Two warmup steps yield the best Vision Reward.
+    }
+    \label{tab:warmup_steps_long}
+    \scriptsize \centering
+    \begin{tabular}{llc}
+    \toprule
+    Model & \#Warmup Steps & Vision Reward ($\uparrow$) \\
+    \midrule
+    \multirow{4}{*}{HunyuanVideo (117 frames)}
+    & 0              & 0.154 \\
+    & 1              & 0.160 \\
+    & \cellcolor{mitblue}\textbf{2 (Ours)} & \cellcolor{mitblue}\textbf{0.163} \\
+    & 3              & 0.157 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+\end{minipage}
+\hfill
+\begin{minipage}{0.48\linewidth}
+\renewcommand \arraystretch{1.}
+\begin{table}[H]
+    \setlength{\tabcolsep}{4pt}
+    \caption{
+        Ablation on the number of initial full-attention (dense) layers during training. Using two full-attention layers yields the highest Vision Reward.
+    }
+    \label{tab:dense_layers}
+    \scriptsize \centering
+    \begin{tabular}{llc}
+    \toprule
+    Model & \#Dense Layers & Vision Reward ($\uparrow$) \\
+    \midrule
+    \multirow{4}{*}{HunyuanVideo (117 frames)}
+    & 0              & 0.139 \\
+    & 1              & 0.156 \\
+    & \cellcolor{mitblue}\textbf{2 (Ours)} & \cellcolor{mitblue}\textbf{0.163} \\
+    & 3              & 0.157 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+\end{minipage}
+
+
+\subsection{Comparison with Other $\bOnlogn$ Sparsity Patterns}
+We additionally conduct an ablation study to validate the effectiveness of the sparsity pattern in our proposed $\mathcal{O}(n\log n)$ attention mask. Specifically, we compare \method with the Harmonic Series Decay Attention (HS), which features a computed diagonal width inversely proportional to its distance from the main diagonal. \tbl{ablation_1x} presents quantitative results comparing \method with HS, demonstrating the superiority of \method.
+
+\section{Broader Impacts}
+\lblapp{Broader Impacts}
+\method significantly reduces computational costs for video diffusion models, enabling longer-video generation with minimal fine-tuning efforts while maintaining quality. This paves the way for high-quality video creation tools for education and creative arts. Since \method accelerates self-attention to $\mathcal{O}(n\log n)$ complexity, it can accelerate video diffusion models and decrease energy consumption, leading to greener AI applications. This also helps the popularization of generative models. However, malicious users can misuse our method to create deepfakes and spread misinformation. The technology may also exacerbate the digital divide between those with and without access to the minimal necessary computational resources. To address these concerns, we advocate for responsible deployment, adherence to ethical standards, and the development of effective detection methods. We encourage the research community to continue advancing both efficient generation techniques and safeguards to ensure these powerful tools benefit society while minimizing potential harms. We will explicitly specify the usage permission of our code and models with proper licenses.
+
+\section{License}
+\lblapp{License}
+
+Here, we show all the licenses for our used assets. \href{https://github.com/Wan-Video/Wan2.1/}{Wan 2.1}~\cite{wan2025}, \href{https://github.com/genmoai/mochi}{Mochi 1}~\cite{genmo2024mochi}, \href{https://github.com/huggingface/diffusers}{Diffusers}, and \href{https://github.com/hao-ai-lab/FastVideo}{STA}~\cite{zhang2025fast} are under \href{https://www.apache.org/licenses/LICENSE-2.0}{Apache-2.0 license}. The license of \href{https://github.com/Tencent-Hunyuan/HunyuanVideo}{HunyuanVideo}~\cite{kong2024hunyuanvideo} is \href{https://github.com/Tencent-Hunyuan/HunyuanVideo?tab=License-1-ov-file#readme}{here}. \href{https://github.com/svg-project/Sparse-VideoGen}{SVG}~\cite{xi2025sparse} and \href{https://github.com/NJU-PCALab/OpenVid-1M}{OpenVid-1M} do not have an explicit license.
+
+\newpage
+\input{figure_texts/visualization_result}
+\newpage

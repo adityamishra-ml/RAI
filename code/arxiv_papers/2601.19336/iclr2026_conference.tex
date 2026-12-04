@@ -1,0 +1,1208 @@
+
+\documentclass{article} % For LaTeX2e
+\usepackage{iclr2026_conference,times}
+
+% Optional math commands from https://github.com/goodfeli/dlbook_notation.
+\input{math_commands.tex}
+\usepackage{mathtools}
+\usepackage[colorlinks]{hyperref}
+\hypersetup{
+ colorlinks=True,
+linkcolor=[RGB]{218,16,16}, 
+ citecolor=[RGB]{64,192,64},
+ urlcolor=[RGB]{64,64,192}}
+\definecolor{nhred}{HTML}{D62727}
+\usepackage{url}
+\usepackage{titletoc}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{makecell}
+\usepackage{subcaption}
+\usepackage{amsmath}
+\usepackage{amsthm}
+\usepackage{booktabs} 
+\usepackage{xcolor}         % colors
+\usepackage[capitalize]{cleveref}
+\usepackage{algorithm,algorithmic}
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{wrapfig}
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+\newcommand{\algorithmicbreak}{\textbf{break}}
+\newcommand{\BREAK}{\STATE \algorithmicbreak}
+\newcommand{\blue}[1]{\textcolor{blue}{#1}}
+
+\crefname{figure}{Figure}{Figures}
+\captionsetup[figure]{labelfont={default},labelformat={default},labelsep=period,name={Figure}}
+\title{From Observations to Events: Event-Aware World Model for Reinforcement Learning }
+
+% Authors must not appear in the submitted version. They should be hidden
+% as long as the \iclrfinalcopy macro remains commented out below.
+% Non-anonymous submissions will be rejected without review.
+
+\author{Zhao-Han Peng$^{1}$, Shaohui Li$^{2}$, Zhi Li$^{1}$, Shulan Ruan$^{1}$, Yu Liu$^{3}$\thanks{Corresponding to Yu Liu (\texttt{liuyu\_thu@mail.tsinghua.edu.cn}).} , You He$^{3}$\\
+$^{1}$Shenzhen International Graduate School, Tsinghua University\\
+$^{2}$College of Information Science and Electronic Engineering, Zhejiang University\\
+$^{3}$Department of Electronic Engineering, Tsinghua University
+}
+
+% The \author macro works with any number of authors. There are two commands
+% used to separate the names and addresses of multiple authors: \And and \AND.
+%
+% Using \And between authors leaves it to \LaTeX{} to determine where to break
+% the lines. Using \AND forces a linebreak at that point. So, if \LaTeX{}
+% puts 3 of 4 authors names on the first line, and the last on the second
+% line, try using \AND instead of \And before the third author name.
+
+\iclrfinalcopy % Uncomment for camera-ready version, but NOT for submission.
+\begin{document}
+% Humans partition continuous sensory streams into behaviorally relevant discrete units and capture key events before decision-making. This process entails humans to adapt and resistance to distractions from irrelevant details like textures and color shifts. Inspired by neurobiological evidence on event-driven responses in the superior colliculus,
+
+\maketitle
+
+\begin{abstract}
+While model-based reinforcement learning (MBRL) improves sample efficiency by learning world models from raw observations, existing methods struggle to generalize across structurally similar scenes and remain vulnerable to spurious variations such as textures or color shifts. From a cognitive science perspective, humans segment continuous sensory streams into discrete events and rely on these key events for decision-making. Motivated by this principle, we propose the Event-Aware World Model (EAWM), a general framework that learns event-aware representations to streamline policy learning without requiring handcrafted labels. EAWM employs an automated event generator to derive events from raw observations and introduces a Generic Event Segmentor (GES) to identify event boundaries, which mark the start and end time of event segments. Through event prediction, the representation space is shaped to capture meaningful spatio-temporal transitions. Beyond this, we present a unified formulation of seemingly distinct world model architectures and show the broad applicability of our methods. Experiments on Atari 100K, Craftax 1M, and DeepMind Control 500K, DMC-GB2 500K demonstrate that EAWM consistently boosts the performance of strong MBRL baselines by 10\%–45\%, setting new state-of-the-art results across benchmarks. Our code is released at \href{https://github.com/MarquisDarwin/EAWM}{https://github.com/MarquisDarwin/EAWM}.
+\end{abstract}
+
+\section{Introduction}
+
+Historically, policy learning in complex environments within model-free reinforcement learning requires millions of interactions with environments~\citep{jaderberg2017auxitask}, which limits its real-world applications. MBRL algorithms utilize world models to capture the dynamics of the environment~\citep{ha2018recurrent}, learn representations from high-dimensional observations~\citep{ebert2018visual, hafner2019arssm, zhang2019solar}, and imagine future frames~\citep{ hafner2019dream, 2020simple}. Once the world model is established, the policy can be optimized on imagined trajectories, reducing reliance on real-world interaction and thereby improving sample efficiency.
+
+
+Existing MBRL approaches focus on learning world models that predict future states through self-supervised learning in the observation space. As a notable example, DreamerV3~\citep{hafner2025dreamerv3} estimates distributions over prior states (before observations) and posterior states (after observations) to handle stochasticity. Transformer world models like TWISTER~\citep{burchi25twister}, RetNet-based~\citep{sun2023retentive} models like Simulus~\citep{cohen2025simulus}, and diffusion models~\citep{24diamond} were exploited to generate precise future observations. However, the training objectives in the observation space result in inaccuracy of long-horizon prediction~\citep{li2025open} and redundant information for policy learning. Moreover, predicting raw observations in stochastic environments is inherently ill-posed: for example, one cannot predict the outcome of a coin flip before it occurs. 
+% Therefore, Training world models to generate precise future observations under such uncertainty is unnecessary for policy learning.
+%TODO
+
+In contrast, biological systems treat events as fundamental units of perception and action~\citep{wahlheim2025memory}. Inherent advantages of processing events include lower power consumption and lower latency, and theoretical optimality for decision-making~\citep{butz2021event}. Recent advances~\citep{gonzalez2024kinetic,lu2024detecting} in neurobiology have revealed that the superior colliculus (SC) contains neurons that respond exclusively to changes in visual scenes (e.g., looming predators or moving targets), enabling rapid behavioral responses. In addition, SC neurons align sensory inputs with motor commands in vector space, not just spatial coordinates. This allows real-time interception of moving objects by mapping dynamic sensory features like velocity to action trajectories~\citep{hunt2025diverse}. These findings suggest that animals often respond directly to dynamic events rather than relying solely on static observations. Consider, for instance, a scenario where a large, unfamiliar creature rapidly approaches in a forest: a human would instinctively flee without waiting to fully identify the creature. In contrast, current world models, driven primarily by observation reconstruction, are prone to failure in such scenarios, particularly when faced with novel objects or dynamics absent from the training data. They put too much emphasis on observation predictions, leading to poor generalization and ineffective policy learning. Nevertheless, humans' brains only make predictions of events rather than predictions of future observations~\citep{ben2021hippocampal}. This highlights the need for building world models that capture kinetic features for robust agent control—a direction that has been largely neglected in prior MBRL research. 
+\begin{figure}[!t]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=0.84\linewidth]{figures/boxing_frame_9.pdf}
+    \end{center}
+    \caption{Imagined frames and event predictions under the framework of EAWM at imagination step 9. The first two rows show ground-truth and imagined images, while the third row highlights their pixel-wise differences. Each column corresponds to a distinct trajectory. Notably, although the imagined frames may deviate from the ground truth in object positions, the event predictor consistently localizes spatial boundaries accurately.}
+    \label{fig:boxingpred}
+\end{figure}
+% events capture the critical changes in the environment that drive behavior—such as the onset or offset of interactions, object motions, or boundary crossings. 
+
+
+To that end, we present a unified framework called Event-Aware World Model (EAWM), which introduces a generally applicable method that learns compact kinetic features from raw observations in the environment. Yet how SC neurons process kinetic features remains to be explored. We argue that event prediction is an effective way to construct an event-aware agent within a computational framework, instead of building a complicated system to filter out noise and take events as inputs~\citep{gehrig2024low}. Because event prediction intrinsically constrains the representation space to meaningful spatio-temporal transitions through information bottleneck optimization. As illustrated in Figure~\ref{fig:boxingpred}, we find that event prediction is inherently less complex than observation prediction, since it abstracts away redundant information or low-level variation. We conduct experiments and demonstrate the strong performance and adaptability of EAWM for diverse scenarios, as shown in Figure~\ref{fig:intro}. We observe that EAWM enhances the performance of base world models by a large margin in tasks requiring event-aware reactions, for example, with improvements of 55\% in \textit{Breakout} and 115\% in \textit{Acrobot Swingup}. The main contributions of this work are summarized as follows:
+
+% Any existing world models that incorporate this mechanism can be deemed event-aware. 
+
+\begin{itemize}
+
+\item  To the best of our knowledge, this paper, for the first time, systematically analyzes the advantages of kinetic features for policy learning and introduces a general framework to learn concise latent representations of events without requiring any manual labels.
+\item We design a generic event segmentor (GES) to identify event boundaries, which enable robust representation learning responsive to the critical events for multimodal observations. 
+
+\item We show the broad applicability of our methods through a unified formulation of seemingly distinct world model architectures, as demonstrated by our implementations of EADream and EASimulus.
+\item With minimal tuning, we show that our methods improve the baseline world models by 10\%--45\%, setting new records across diverse established MBRL benchmarks. 
+\end{itemize}
+
+\begin{figure}[!t]
+\centering  %图片全局居中
+    \begin{subfigure}[c]{0.31\textwidth}
+    \centering 
+    \includegraphics[width=\linewidth,height=0.41\textwidth]{figures/intro_mean.pdf}
+    \caption{Atari 100K}
+    \label{fig:introatari}
+    \end{subfigure}
+        \hfill
+    \begin{subfigure}[c]{0.152\textwidth}
+    \centering 
+    \includegraphics[width=\linewidth]{figures/barcraftax.pdf}
+    \caption{Craftax 1M}
+    \label{fig:introcraft}
+    \end{subfigure}
+\hfill
+    \begin{subfigure}[c]{0.25\textwidth}
+    \centering 
+    \includegraphics[width=1\linewidth]{figures/bardmc.pdf}
+    \caption{DeepMind Control 500K}
+    \label{fig:introDMC}
+    \end{subfigure}
+   \hfill
+        \begin{subfigure}[c]{0.25\textwidth}
+        \centering 
+    \includegraphics[width=1\linewidth]{figures/bardmcgb.pdf}
+    \caption{DMC-GB2 500K}
+    \label{fig:introDMCGB2}
+    \end{subfigure}
+\caption{\textbf{Overview}. EAWM surpasses existing model-free and model-based RL across 55 test tasks, encompassing both continuous and discrete control, as well as multi-modal observations. (a) Mean human-normalized scores and the $95\%$ stratified bootstrap confidence intervals~\citep{agarwal2021metric} on the 26 tasks of Atari 100K. (b) Percentage of scores against the maximum score in Craftax. (c) Mean returns on 10 challenging tasks from DeepMind Control Suite. (d) Mean returns over 6 tasks on 3 test environments from DMC-GB2.} 
+\label{fig:intro}
+\end{figure}
+\section{Background}
+\label{gen_inst}
+
+\subsection{Reinforcement Learning}
+Reinforcement learning in the real world can be formalized as a Partially Observable Markov Decision Process (POMDP)~\citep{98pomdp} with observations $\mathbf{o}_t \in {\Omega} $, actions $\mathbf{a}_t \in \mathcal{A}$, rewards $\displaystyle r_t \in \mathbb{R}$, states $\mathbf{s}_t \in \mathcal{S}$, and a discount factor $\gamma \in (0,1]$. An agent takes an action according to the policy $\pi(\cdot |\mathbf{o}_{\leq t}, \mathbf{a}_{<t})$, which is a mapping from the history of past observations and actions to a probability distribution on actions to take. The object is to learn a policy $\pi$ that maximizes the expected value of accumulated discounted reward $\mathbb{E}_{\pi}[\sum_{t=0}^{\infty}\gamma^tr_t|\mathbf{s}_0=\mathbf{s}]$.
+
+ \subsection{Event Definition}\label{sec:eventdef}
+ Events are fundamentally defined as a segment of time at a given location that is perceived by an observer to possess a distinct commencement and termination~\citep{zacks2001event}. Extensive research has established that events are encoded, perceived, and cognitively processed in the human brain~\citep{wahlheim2025memory}.
+
+\textbf{Visual Inputs}. Within visual sensing, an event constitutes a localized variation in the logarithm of brightness~\citep{gallego2020event}. Herein, the brightness $I_t(x_i,y_i)$ is proportional to the irradiance hitting the pixel $(x_i,y_i)$ at the 2D camera plane at temporal point $t$. Let $L_t(x_i,y_i)\doteq \log I_t(x_i,y_i)$. An event $e^\text{vis}_{t,i}=(x_i,y_i,t,p_i)$ is triggered at pixel $(x_i,y_i)$  when the magnitude of change attains a predetermined temporal contrast threshold~\citep{chakravarthi2024recent}, denoted $C_I$: 
+\begin{equation} p_i =\left\{ \begin{array}{ll} +1, &\text{if } L_t(x_i,y_i) - L_{t-1}(x_i,y_i) > C_I \\
+-1, &\text{if } L_t(x_i,y_i) - L_{t-1}(x_i,y_i)< -C_I 
+\\ 0, &\text{otherwise} \end{array}\right. \end{equation}  
+$p_i(\neq0)$ denotes the existence of events, and the sign of the brightness change denotes the direction of the event. Consequently, events can be derived algorithmically via established computational frameworks. 
+
+\textbf{Ordinal Data vs. Nominal Data}. Regarding ordinal data possessing inherent ordering characteristics (e.g., proprioceptive vectors), the event $e^\text{ord}_{t, i}=(i,t,p_i)$ is defined as follows:  
+\begin{equation} p_i =\left\{ \begin{array}{ll} +1, &\text{if } (o_t(i)-o_{t-1}(i))/\text{Range(}o_i) > C_o \\ -1, &\text{if } (o_t(i)-o_{t-1}(i))/\text{Range(}o_i) < -C_o \\ 0, &\text{otherwise} \end{array}\right. \end{equation}  
+where $o_t(i)$ is the value of the $i$-th ordinal data at time $t$ and $\text{Range}(o(i))$ is the range of ordinal data $o(i)$. From the above equations, event generation becomes straightforward once the threshold $C_o$ is specified~\citep{hunt2025diverse}. For nominal data comprising mutually exclusive categories, we define an event $e^\text{nom}_{t,i}$ as a change in the category of the corresponding observation. As listed in Table~\ref{tab:multi-events}, the threshold for each modality is fixed across benchmarks.
+
+ \section{Methods}\label{sec:methods}
+ 
+ \subsection{EAWM Framework}\label{sec:Framework}
+
+
+\begin{figure}[!t]
+\begin{center}
+%\framebox[4.0in]{$\;$}
+\includegraphics[width=0.82\linewidth]{figures/EAWM.pdf}
+\end{center}
+\caption{EAWM architecture that predicts the next observations and events. Given the length of the trajectory segment $k$, the sequence model outputs $\mathbf{y}_t$, which summarizes the embeddings $\mathbf{Z}_{t-1}=[\mathbf{z}_{t-k},...,\mathbf{z}_{t-1}]$ and $\mathbf{A}_{t-1}=[\mathbf{a}_{t-k},...,\mathbf{a}_{t-1}]$. The observation predictor predicts the next observation $\hat{\mathbf{o}}_t$ via the outputs of the sequence model $\mathbf{y}_t$ and the outputs of the dynamics predictor $\hat{\mathbf{z}}_t$. The representation model combines observation encodings with hidden states $\mathbf{h}_t$ to obtain embeddings $\mathbf{z}_t$. The generic event segmentor identifies event boundaries, the starting and ending points of meaningful segments of the observation stream.}
+\label{Fig:EAWM}
+\end{figure}
+
+
+\textbf{Components } Given trajectory segments of observations $\mathbf{O}_{t}=[\mathbf{o}_{t-k+1},...,\mathbf{o}_{t}]$, segments of actions $\mathbf{A}_{t}=[\mathbf{a}_{t-k+1},...,\mathbf{a}_{t}]$, rewards $r_t$, continuation flags of episodes $c_t$, and events $\mathbf{e}_t$, world models can be trained in a self-supervised manner. The general formulation of each component of EAWM is outlined below:
+\begin{equation}\label{Eq:components}
+\setlength{\tabcolsep}{1pt}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{rllrl}
+\raisebox{1.5ex}{\multirow{7}{*}{WM $\begin{dcases} \\ \\\\\\\\ \end{dcases}$}}
+    & Sequence Model: & \hspace{1em}& $\mathbf{h}_t,\mathbf{y}_{t}$ & $=\mathbf{F}_{\theta}(\mathbf{h}_{t-1},\mathbf{Z}_{t-1}, \mathbf{A}_{t-1})$    \\
+ & Representation Model: &  & $\mathbf{z}_{t}$ & $\sim q_{\theta}(\mathbf{z}_{t}\ |\mathbf{o}_{t},\mathbf{h}_{t})$  \\
+         & Dynamics Predictor: & & $\mathbf{\hat{z}}_{t}$ & $\sim p_{\theta}(\mathbf{\hat{z}}_{t}\ |\mathbf{y}_{t})$ \\
+    & Reward Predictor: & & $\hat{r}_t$&$\sim p_{\theta}(\hat{r}_t|\mathbf{y}_t,\mathbf{z}_{t})$ \\
+    & Continuation Predictor: & &$\hat{c}_t$&$\sim p_{\theta}(\hat{c}_t|\mathbf{y}_t,\mathbf{z}_{t})$\\
+      & Observation Predictor: & &$\mathbf{\hat{o}}_t$&$\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{y}_{t},\mathbf{\hat{z}}_{t})$\\
+    \raisebox{1.5ex}{\multirow{3}{*}{EA  $\begin{dcases} \\\\ \end{dcases}$}}
+
+  
+    & Event Predictor: & & $\mathbf{\hat{e}}_t$& $\sim p_{\theta}(\mathbf{\hat{e}}_t|\mathbf{y}_{t},\mathbf{y}_{t+1},\mathbf{\hat{z}}_{t},\mathbf{z}_{t})$\\
+ & Generic Event Segmentor: & &$\mathbf{\hat{g}}_t$&$= g_{\theta}(\mathbf{o}_t,\mathbf{\hat{o}}_t,\mathbf{e}_t)$\\
+\end{tabular}
+\end{equation}
+where $\mathbf{h}_t$ is the hidden state, $\mathbf{y}_t$ the output of the sequence model, and $\mathbf{z}_t$ the embeddings of observations. The tilde here indicates random variables sampled from their
+corresponding distribution. The WM part of Equation~\ref{Eq:components} is a general summary for modern world models, and almost all of them~\citep{ seo2023mwm,robine2023twm,zhang2024storm,burchi25twister,hafner2025dreamerv3} have included these five components shown above since they do exactly what needs to be done in MBRL. Notably, the EA part can be predicted with the output of the WM part. Hence, our event-aware representation learning in Section~\ref{sec:Event-awareRL} can be incorporated with these world models without theoretical difficulty. That is to say, our proposed framework is generally applicable, even to model-free RL.
+
+
+
+\textbf{Behavior Learning } Our agent learns behaviors entirely from imagined trajectories generated by the world model, without requiring additional interactions with the external environment. If world models generated precise predictions of future observations and events in the environment, they would inherently learn robust and compact representations of history. We define the agent’s state $\mathbf{s}_t$ as the integration of the sequence model outputs $\mathbf{y}_t$ with the observation embeddings $\mathbf{z}_t$. This latent state serves as the input to standard reinforcement learning algorithms such as REINFORCE~\citep{sutton1999reinforce}, enabling policy optimization within the imagined environment. Importantly, the prediction of events or observations has no direct influence on policy training; that is to say, the computational overhead of the observation predictor and the event predictor can be avoided during policy learning.
+\subsection{Multi-modal Events}\label{sec:Multi-modalities}
+
+
+\textbf{Automated Event Generator} To capture kinetic features explicitly, we introduce an automated process for event generation, thereby eliminating the need for manual labeling. As aforementioned, the notion of an event depends on the modality of the observations. For visual inputs, instead of using the primitive definition of events, we employ Adaptive Gaussian Mixture Models (AGMMs)~\citep{zivkovic2006efficient} to reduce false alarms from noise or gradual changes in brightness. That is, we treat the event as a statistically significant deviation from a learned multi-modal distribution of each pixel. The model maintains a mixture of $K$ Gaussian components for each pixel: 
+\begin{equation*}
+    p(L_t(x_i,y_i))
+    = \sum_{k=1}^{K} w_{k,t,i} \,
+    \mathcal{N}\big(L_t(x_i,y_i); \mu_{k,t,i}, \Sigma_{k,t,i}\big),
+    \label{eq:mog2-gmm}
+\end{equation*}
+where $w_{k,t,i} \ge 0$ are the mixture weights with $\sum_{k=1}^{K} w_{k,t,i} = 1$,
+${\mu}_{k,t,i}$ are the component means, and $\Sigma_{k,t,i}$ are the
+covariance matrices. We compute the squared Mahalanobis distance $D_{k,i}$ between the next observation $L_{t+1}(x_i,y_i)$  and the component means $\mu_{k,t,i}$ for each component $k$:  
+\begin{equation*}D_{k,i}=(L_{t+1}(x_i,y_i) - \mu_{k,t,i})^\top
+\Sigma_{k,t,i}^{-1}
+(L_{t+1}(x_i,y_i) - \mu_{k,t,i}).
+\end{equation*}
+ If $D_{k,i}$ is larger than the threshold $C_I$, we generate an event $e^\text{vis}_{t+1,i}=(x_i,y_i,t+1,p_i)$ on that pixel and a new component will be generated; otherwise, $L_{t+1}(x_i,y_i)$ matches a Gaussian component, say $k$, and the weight of component $k$ will be increased. We also generate an event $e^\text{vis}_{t+1,i}$ when the matched component exhibits low weight in comparison to other components. To summarize, events are generated at spatio-temporal locations where the model is either surprised (large $D_{k,i}$) or uncertain (low weight), which aligns well with event-based systems~\citep{muir2025road} that concentrate computation on informative changes rather than on every frame and every pixel. As a result, the event stream is sparse yet information-rich, and less sensitive to irrelevant noise and slow illumination changes than the raw observations.
+    
+As described in Section~\ref{sec:eventdef}, for ordinal data such as joint angles and velocity, an event $e^\text{ord}_{t, i}=(i,t,p_i)$ will be generated whenever the magnitude of change reaches the threshold $C_o$. For nominal data like tokenized inputs, an event $e^\text{nom}_{t, i}$ occurs whenever the type of information changes.
+This modular event-generation process enables our model to flexibly accommodate diverse observation modalities. Full implementation details and configurations are provided in Appendix~\ref{app:multi-events}.
+
+\textbf{Notations } For multi-modal observations $\mathbf{o}_t=\{{\mathbf{o}_t^{(m)}}\}^M_{m=1}$, where ${\mathbf{o}_t^{(m)}}$ denotes the features of the $m$-th modality and $M$ represents the number of modalities, embeddings $\mathbf{z}_t=\{\mathbf{z}^{(m)}_t\}$ can be directly obtained from $m$-th modality of observations and $\mathbf{y}_t$, that is, $ \mathbf{z}^{(m)}_t\sim q_{\theta}(\mathbf{z}^{(m)}_t|\mathbf{o}_t^{(m)},\mathbf{y}_t)$. Correspondingly, the distribution of the observations of the $m$-th modality is $p_{\theta}^{(m)}(\mathbf{\hat{o}}_t|\mathbf{y}_{t},\mathbf{\hat{z}}^{(m)}_{t})$ and the distribution of the events of the $m$-th modality is $p_{\theta}^{(m)}(\mathbf{\hat{e}}_t^{(m)}|\mathbf{y}_{t},\mathbf{y}_{t+1},\mathbf{\hat{z}}_{t}^{(m)},\mathbf{z}_{t}^{(m)})$. 
+\subsection{Event-Aware Representation Learning}\label{sec:Event-awareRL}
+
+
+
+\textbf{Event Predictor } To learn event-aware representations for world models, we design the event predictor to capture events in the observations. For each modality of events $\mathbf{\hat{e}}_t^{(m)}$, we design a separate decoder network to estimate $p^{(m)}(\hat{e}_{t,i}^{(m)}|\text{sg}(\mathbf{y}_{t}),\mathbf{y}_{t+1},\mathbf{\hat{z}}_{t}^{(m)},\mathbf{z}_{t}^{(m)}) \in [0,1]$, the probability of the class of every event $e_{t,i}^{(m)}$. To avoid spikes in the loss and encourage representations to be more meaningful and predictable, the stop gradient operator sg(·) is used to prevent the gradients of targets from being backpropagated.  
+
+ As aforementioned, we categorize the observations into three types, \emph{i.e.}, visual inputs $\mathcal{D}_I$, ordinal data $\mathcal{D}_o$, and nominal data $\mathcal{D}_n$. If the modality of observations falls into ordinal data, the cross-entropy loss is applied. If the modality of observations falls into nominal data like visual inputs, the focal loss~\citep{17focal} is applied:
+ \begin{equation}\label{Eq:eventloss}
+\setlength{\tabcolsep}{1pt}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{rlrrl}
+    \raisebox{1.6ex}{\multirow{3}{*}{$\mathcal{L}^{(m)}_{\text{e}}(\theta)=$$\begin{dcases} \\ \\ \end{dcases}$}}
+        & $\sum_{i=1}^{N^m}\text{CrossEntropy}(p_{i}^{(m)},\hat{p}_{i}^{(m)}) $  & if $m$& $\in \mathcal{D}_o$&\multirow{2}{*}{,}
+        \\& $\sum_{i=1}^{N^m}\text{Focal}(p_{i}^{(m)},\hat{p}_{i}^{(m)})$ &if $m\in $  $\mathcal{D}_I$&$\cup\text{ }\mathcal{D}_n$&\\
+ 
+\end{tabular}
+\end{equation}
+
+where $N^m$ denotes the dimensionality (size) of the observation for the $m$-th modality. The total loss of event prediction is the weighted sum of the prediction loss of each modality:
+\begin{equation}\label{Eq:allealoss}
+     \mathcal{L}'_{\text{e}}(\theta)\doteq\sum_{m=1}^{M}\beta^{(m)}_{\text{e}}\mathcal{L}^{(m)}_{\text{e}}(\theta),
+\end{equation}
+where the constant $\beta^{(m)}_{\text{e}}$ controls the scale of the event prediction loss of the $m$-th modality.
+
+\textbf{Generic Event Segmentor }
+Excessive focus on transient fluctuations can divert attention from critical events, just as humans struggle to read when there is a sudden jolt~\citep{katsuki2012early}. The start or end time of a meaningful slice of an observation stream, such as the jolt, is referred to as the event boundary~\citep{zacks2007event}. Human comprehension systems tend to form future prediction within event boundaries, whereas humans' ability of prediction and memory decreases at the event boundaries~\citep{radvansky2017event}. Motivated by this, we develop a generic event segmentor (GES) that automatically detects event boundaries. For each modality $m$, we notice that the number of events $\alpha^{(m)}_t=\sum_{i=1}^{N^m}\frac{1}{N^m}\mathbb{I}(e_{t,i}^{(m)} \text{ occurs})$ can serve as an intuitive indicator of event boundaries. To keep the method computationally efficient, we do not introduce any additional trainable parameters into the GES. Instead, we implement the GES as a deterministic function of the events $\mathbf{e}^{(m)}_t$:
+\begin{equation}\label{eq:ges}
+    g_{\theta}(\mathbf{o}^{(m)}_t,\mathbf{\hat{o}}^{(m)}_t,\mathbf{e}^{(m)}_t)\doteq g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)}),
+\end{equation}
+ where $\alpha_{\text{thr}}^{(m)}$ denotes the threshold of the percentage of events that determines whether the agent should attend to events in the $m$-th modality. If $g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})=0$, we say that an event boundary is detected. In this case, event prediction is devoid of meaning and should be suppressed. Therefore, Equation \ref{Eq:eventloss} with GES turns into: 
+\begin{equation}\label{eq:geseloss}
+    \mathcal{L}_{\text{e}}(\theta)=\sum_{m=1}^{M}\beta^{(m)}_{\text{e}}g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})\mathcal{L}^{(m)}_{\text{e}}(\theta).
+\end{equation}
+ Furthermore, world models should prioritize dynamic events over static observations so as to improve accuracy on informative parts of the observations, rather than uniformly over all observations. However, when GES detects an event boundary where the priority of dynamic events is not suitable, the world model should reallocate attention from events to raw observations and focus on modeling raw observations. We implement this via an event-aware observation loss:
+\begin{equation}\label{eq:gesobloss}
+    \mathcal{L}_{\text{o}}(\theta)\doteq \mathcal{L}'_{\text{o}}(\mathbf{o}_{t},\hat{\mathbf{o}}_{t})+
+    \sum_{m=1}^{M}\sum_{i=1}^{N^m}\omega g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})\left[\mathbb{I}(e_{t,i}^{(m)}  \text{ occurs})-1\right]\mathcal{L}'_{\text{o}}(o_{t,i},\hat{o}_{t,i}),
+\end{equation}
+where $\omega \in [0,1]$ is the event-aware weight to balance attention of the overall observations and the part of the observations where events take place. $\mathcal{L}'_{\text{o}}$ denotes the loss function of observations given by base world models by default if it exists. Otherwise, the mean square error of observations is calculated. Overall, the total loss of the EAWM is 
+\begin{equation}\label{eq:totloss}
+    \mathcal{L}_(\theta)\doteq\mathcal{L}_{\text{WM}}(\theta)+\mathcal{L}_{\text{EA}}(\theta)=\mathcal{L}_{\text{WM}}(\theta)+\beta_o\mathcal{L}_o(\theta)+\beta_e\mathcal{L}_e(\theta),
+\end{equation}
+where $\mathcal{L}_{\text{WM}}(\theta)$ denotes the loss functions of the base world model except the loss for observations.
+
+\section{Experiments}
+\label{sec:experiments}
+We aim to evaluate the effectiveness and the generality of our proposed framework in this section. Details for benchmarks and baselines are included in Section~\ref{sec:setups}. To demonstrate the adaptability of our event-aware representation learning, we conduct experiments on two outstanding world models that were based on quite different architectures, \emph{i.e.}, DreamerV3 and Simulus, yielding EADream and EASimulus, respectively. A comprehensive evaluation of these world models is presented in Section~\ref{sec:results}. Ablation studies of the key elements proposed for EAWM are shown in Section~\ref{sec:ablationstudies}. 
+\begin{table}[!t]
+    \centering
+    \caption{Game scores and human normalized aggregate metrics on the 26 games of the Atari 100K benchmark. We highlight the highest and the second highest scores among all baselines in bold and with underscores, respectively. The results on Atari 100k are based on the established re-implementation of the original version of DreamerV3~\citep{hafner2023mastering} in PyTorch using the default hyperparameters. We follow the official implementation of Simulus~\citep{cohen2025simulus} and reproduce the results based on the suggested hyperparameters. All results of our experiments are reported over 5 seeds.}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lrrrrrrrrr} 
+\toprule
+Game&    Random&Human&REM &DIAMOND&DreamerV3 &HarmonyDream&EADream(Ours)& Simulus&EASimulus(Ours)\\ 
+\midrule
+Alien & 227.8 & 7127.7 & 607.2 &744.1 &\underline{1024.9}&\textbf{1179.3}& 776.4 & 691.8 &740.0\\ 
+Amidar & 5.8 & 1719.5 & 95.3 &\textbf{225.8 }&130.8 &\underline{166.3}& 144.2& 104.7 &148.2 \\ 
+Assault & 222.4 & 742.0 & \underline{1764.2} &1526.4 &723.6&701.7& 883.4 & 1528.8 &\textbf{2112.7} \\
+Asterix & 210.0 & 8503.3 & \underline{1637.5} &\textbf{3698.5 }&1024.2&1260.2& 1096.9 & 1477.3 &1590.3 \\
+Bank Heist & 14.2 & 753.1 & 19.2 &19.7 &\textbf{1018.9}&627.1& \underline{742.6} & 283.1 &524.9 \\ 
+Battle Zone & 2360.0 & 37187.5 & 11826 &4702.0 &11246.7&11563.3& \underline{13372.0}& 10142.3 &\textbf{14348.1} \\
+Boxing & 0.1 & 12.1 & \underline{87.5} &86.9 &84.8 &86.0& 85.4& \textbf{91.2} &87.4 \\ 
+Breakout & 1.7 & 30.5 & 90.7 &132.5 &26.9 &34.9& 71.8 &\underline{153.4}  &\textbf{236.5} \\ 
+Chopper Command & 811.0 & 7387.8 & 2561.2 &1369.8 &709.7 &627.0& 904.0& \textbf{4593.6} &\underline{3446.3} \\ 
+Crazy Climber &   10780.5 &35829.4 &76547.6 &\textbf{99167.8} &81414.7 &54687.3&\underline{89038.6} & 77456.3 &79274.4 \\ 
+Demon Attack& 152.1 &1971.0 &\textbf{5738.6} &288.1 &226.5 &267.0&152.2&\underline{5045.9}  &\textbf{5081.9 }\\ 
+Freeway& 0.0 &29.6 &32.3 &\textbf{33.3 }&9.5&0.0&0.0& 31.2 &\underline{32.4} \\ 
+Frostbite&   65.2 &4334.7 &240.5 &274.1 &251.7 &\textbf{1937.9}&\underline{692.6}& 264.2 &579.5 \\ 
+Gopher& 257.6 &2412.5 &5452.4&\underline{5897.9 } &4074.9&\textbf{9564.7}&4415.8 & 4414.2 &5300.0 \\ 
+Hero& 1027.0 &30826.4 &6484.8 &5621.8 &4650.9 &\textbf{9865.3}&\underline{8801.8} & 6626.9 &7273.4\\ 
+James Bond & 29.0 &302.8 &\underline{391.2} &427.4 &331.8 &327.8&337.2
+&\textbf{677.3}&\underline{612.4}\\
+Kangaroo & 52.0 &3035.0&467.6 &5382.2&3851.7&5237.3&3875.6& \textbf{7858.0 }&\underline{7569.6 }\\ 
+Krull & 1598.0 &2665.5 &4017.7 &8610.1 &7796.6 &7784.0&\underline{8729.6} & 7385.7 &\textbf{9065.0} \\ 
+Kung Fu Master & 258.5 &22736.3 &\textbf{25172.2} &18713.6 &18917.1&22131.7&\underline{23434.6}& 20463.1 &19456.2 \\ 
+Ms Pacman &307.3 &6951.6 &962.5 &\underline{1958.2} &1813.3&\textbf{2663.3}&1580.7& 1331.9 &1430.5 \\ 
+Pong& -20.7 &14.6 &18.0 &\textbf{20.4} &17.1 &20.0&\underline{20.1} & 19.1 &20.0 \\ 
+Private Eye & 24.9 &69571.3 &99.6 &\textbf{114.3}&47.4 &-198.6&-472.5 & 58.7 &\underline{100.0} \\ 
+Qbert & 163.9 &13455.0 &743 &\textbf{4499.3} &873.2 &1863.3&1664.4 & 2234.0 &\underline{3649.2}\\ 
+Road Runner& 11.5 &7845.0 &14060.2 &20673.2 &14478.3 &12478.3&12518.6& \textbf{26325.0 }&\underline{20748.5}\\ 
+Seaquest& 68.4 &42054.7 &1036.7 &551.2 &479.1 &540.7&557.9 & \textbf{1602.7} &\underline{1405.9} \\ 
+Up N Down & 533.4 &11693.2 &3757.6 &3856.3 &\underline{20183.2} &10007.1&\textbf{28408.2} & 3609.9 &5742.4 \\ 
+\midrule
+\#Superhuman($\uparrow$)& 0  &N/A&\textbf{12} 
+&11&10 &9&\textbf{12} & \textbf{12} &\textbf{12}\\ 
+ Mean($\uparrow$)&   0.000&1.000&1.222
+&1.459 &1.150  &1.200&1.290 & \underline{1.609}&\textbf{1.818} \\ 
+ Median($\uparrow$)&   0.000&1.000&0.280 &0.373 &0.575  &0.634&0.651 &\underline{0.737}&\textbf{0.773 }\\ 
+ IQM($\uparrow$)& 0.000& 1.000& 0.673& 0.641& 0.521& 0.561& 0.593& \underline{0.913}&\textbf{1.004}\\
+ Optimality Gap($\downarrow$)& 1.000& 0.000& 0.482& 0.480& 0.501& 0.473& 0.474& \underline{0.424}&\textbf{0.394}\\
+  \bottomrule
+\end{tabular}
+}
+\label{tab:atari100K}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{Scores achieved across ten challenging tasks from DeepMind Control Suite with a budget of 500K interactions. We highlight the highest and the second highest scores among all baselines in bold and with underscores, respectively. }
+\resizebox{1\linewidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Task&  CURL&
+DrQ-v2&TD-MPC2&DreamerV3 &EADream(Ours)\\ \midrule
+Acrobot Swingup&5.1 &128.4 &\underline{241.3}&210.0&\textbf{452.1}\\
+Cartpole Swingup Sparse&236.2&706.9&790.0 &\underline{792.9}&\textbf{825.8}\\
+Cheetah Run&  474.3 &691.0 &537.3 &\underline{728.7}  &\textbf{874.3} \\
+Finger Turn Easy&  338.0 &448.4 &\underline{820.8} &787.7  &\textbf{916.6}\\
+Finger Turn Hard&  215.6 &220.0 &\underline{865.6} &810.8  &\textbf{921.5} \\
+Hopper Hop&  152.5 &189.9 &267.6 &\textbf{369.6}  &\underline{311.5} \\
+Hopper Stand&  786.8 &893.0 &790.3 &\underline{900.6}  &\textbf{926.2}\\
+Quadruped Run&  141.5 &\underline{407.0} &283.1 &352.3  &\textbf{648.7}\\
+Quadruped Walk& 123.7 & \textbf{660.3} & 323.5 &352.6  &\underline{580.3}\\
+Walker Run& 376.2 & 517.1 & 671.9 &\underline{757.8}  &\textbf{784.8}\\
+\midrule
+ Mean($\uparrow$)& 285.0 & 486.2 & 559.2&\underline{606.3}&\textbf{723.8}\\
+ Median($\uparrow$)& 225.9 & 482.8 & 604.6 &\underline{743.3} &\textbf{805.3}\\
+\bottomrule
+\end{tabular}
+}
+\label{tab:dmcv}
+\end{table}
+
+\subsection{Benchmarks and Baselines}\label{sec:setups}
+\textbf{Atari 100K Benchmark} is comprised of 26 different Atari video games~\citep{bellemare2013ale} across a diverse range of genres. The benchmark challenges general algorithms to sample-efficient learning within 100K interactions with 4 repeated actions, equivalent to 2 hours of human gameplay. The scores for each task are computed by conducting 100 evaluation episodes at the end of training. Standard measurement for a game is human-normalized score (HNS)~\citep{mnih2015dqn}, calculated as $\text{HNS}=\frac{\text{agent score}-\text{random score}}{\text{human score}-\text{random score}}$. 
+
+\textbf{Craftax} is a recently released benchmark~\citep{matthews2024craftax} that features an open-world environment like Minecraft. It challenges agents’ capacity to conduct deep exploration, craft resources, and survive in complex scenarios. Multimodal observations consist of an egocentric map and state information.
+
+\textbf{DeepMind Control Suite} provides a collection of classical continuous control tasks ~\citep{tunyasuvunakool2020dm_control} widely used in robotics and reinforcement learning research. In our experiments, we restrict algorithm inputs to high-dimensional image observations. Following established convention~\citep{tdmpc2}, the number of environment steps is 1M, which amounts to 500K interactions with 2 repeated actions. We evaluate EADream on the hard task group introduced by~\citet{hubert2021harddmc}, which are listed in Table~\ref{tab:dmcv}. 
+
+\textbf{DMC-GB2}, as an extension of the DMControl Generalization Benchmark~\citep{hansen2021dmcgb}, consists of six continuous control tasks~\citep{almuzairee2024dmcgb2}. Agents are trained in a fixed environment but evaluated across visually distinct test environments. We evaluate our EADream on the hard test set, including randomized colors and random substitutions of the original background for videos. Please refer to Appendix~\ref{app:dmcgb2} for visualizations of various test environments.
+
+We choose competent baselines for the three benchmarks. On Atari 100K, besides DreamerV3~\citep{hafner2025dreamerv3} and Simulus~\citep{cohen2025simulus}, world models include REM~\citep{cohen2024rem}, DIAMOND~\citep{24diamond}, and HarmonyDream~\citep{ma2024harmonydream}. On Craftax 1M, we include the best model of TWM (Best-TWM)~\citep{dedieu2025improvingtwm}. On DeepMind Control 500K, apart from DreamerV3 and TD-MPC2~\citep{tdmpc2}, recent model-free RL methods, CURL~\citep{laskin2020curl} and DrQ-v2~\citep{22drqv2}, are also included. On DMC-GB2, we include SVEA~\citep{hansen2021svea} and SADA~\citep{almuzairee2024dmcgb2}, specially designed algorithms on the benchmark that need pairs of original images and augmented images. For a fair comparison~\citep{zhang2024storm,cohen2025simulus}, here we exclude lookahead search methods. Nevertheless, lookahead search techniques can be integrated with EAWMs at the expense of computational burden. 
+
+\begin{figure}[!t]
+\centering  %图片全局居中
+    \begin{subfigure}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{figures/ablation_atari100k_noeventpred.pdf}
+    \caption{No event predictor}
+    \label{fig:noevent}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{figures/ablation_atari100k_noges.pdf}
+    \caption{No GES}
+    \label{fig:noges}
+    \end{subfigure}
+\caption{Ablation studies on key components of EAWMs with 5 random seeds over 6 Atari games: \textit{Assault}, \textit{Breakout}, \textit{Gopher}, \textit{Krull}, and \textit{Ms Pacman}, \textit{Up N Down}. The results show Simulus with the solid lines and EADream with the dashed lines.}
+\label{fig:ablation_atari}
+\end{figure}
+\subsection{Implementation Details and Results}\label{sec:results}
+\textbf{EADream} Our observation predictor $\mathbf{\hat{o}}_t\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{h}_{t},\mathbf{\hat{z}}_{t})$ is slightly different from the observation decoder $\mathbf{\hat{o}}_t\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{h}_{t},\mathbf{z}_{t})$ in DreamerV3~\citep{hafner2025dreamerv3}. EADream predicts future observations directly from the prior states $\mathbf{z}_{t}$, and thus we name this dynamic model RSSM-OP. To achieve compututational efficiency, we implement a simple form of GES: $g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})=\mathbb{I}(\alpha_t^{(m)}<\alpha_{\text{thr}}^{(m)})$. Please refer to Appendix~\ref{app:EADream} for more details. As Table~\ref{tab:dmcv} displays, EADream reaches a mean score of 723.8 and a median score of 805.3, setting new state-of-the-art results among all RL methods on these challenging tasks from DeepMind Control Suite. On DMC-GB2, EADream outperforms DreamerV3 by a large margin, highlighting its robustness to visual distractors and generalization across visual variations. Beyond our expectations, EADream even outperforms SADA, an algorithm specifically designed for the benchmark. Unlike SADA, EAWM does not rely on paired original and augmented images, demonstrating that strong generalization can be achieved without additional supervision.
+
+\textbf{EASimulus } Integrating Simulus into EAWM is straightforward, requiring only the integration of the event predictor and GES. Specifically, the output of the GES increases as events become sparser, allowing them to be better highlighted:  $g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})=\mathbb{I}(\alpha_t^{(m)}<\alpha_{\text{thr}}^{(m)})/{\text{arsinh}\left[\text{clip}\left ( \frac{\alpha_t^{(m)} }{\alpha_{\text{thr}}^{(m)}},\epsilon_{\alpha},1 \right )\right]}$, where $\epsilon_{\alpha}> 0$ is a coefficient to smooth the curve of $\alpha_t^{(m)}$ and stablize the training process. Other details are provided in Appendix~\ref{app:easimulus}. Remarkably, EASimulus obtains a mean human-normalized score of 1.818, setting a new record and reaching a superhuman IQM score for the first time among MBRL methods. In addition, EAWM provides a boost to the performance of the state-of-the-art method Simulus
+ and reaches a score of 7.23\% in Craftax 1M, indicating that multi-modal event awareness facilitates policy learning.
+\subsection{Ablation Studies}\label{sec:ablationstudies}
+
+We discuss the effectiveness of key components of EAWM. We randomly select 6 games from Atari, as illustrated in Figure~\ref{fig:ablation_atari}, and 4 tasks from DeepMind Control Suite, as shown in Figure~\ref{fig:ablation_dmc}. 
+
+% \begin{figure}[!t]
+%     \begin{center}
+%     %\framebox[4.0in]{$\;$}
+%     \includegraphics[width=0.6\linewidth]{figures/ablation_dmc.pdf}
+%     \end{center}
+%     \caption{Ablation studies on key components of EAWMs on DeepMind Control Suite.}\label{fig:ablation_dmc}
+% \end{figure}
+\begin{wrapfigure}{tr}{0.5\textwidth}
+    \centering
+    \includegraphics[width=0.5\textwidth]{figures/ablation_dmc.pdf}
+    \caption{Ablation studies on key components of EAWM on DeepMind Control Suite.}\label{fig:ablation_dmc}
+\end{wrapfigure}
+\textbf{No Event Predictor }
+  In this case, the GES influences the loss function for observation prediction in Equation ~\ref{eq:gesobloss}. Figure~\ref{fig:noevent} shows the decrease in mean HNS scores of both world models by about 0.4 without the event predictor. We observe that representation learning from event prediction plays an essential role in environments where events provide sufficient information for reward prediction, such as \textit{Breakout} and \textit{Krull}. Furthermore, these results show how kinetic features reshape and accelerate policy learning.
+  
+\textbf{No GES }
+ The GES stabilizes the training process of world models and provides robust event-aware representations for policy learning. As shown in Figure~\ref{fig:noges}, the median HNS scores grow slowly and display large fluctuations in the absence of GES. This stability is particularly critical in continuous control robotics tasks, where recovering from a single erroneous action often requires executing a long sequence of corrective steps.
+%Figure~\ref{fig:ablation_dmc} illustrates a pronounced decline in the mean and median scores of EADream without the GES on DeepMind Control 500K. 
+
+\textbf{Without Observation Prediction }
+We notice a performance drop if EAWM is configured to make observation reconstruction. Specifically, the mean score of four tasks declines from $737.2$ to $519.5$, as shown by the orange line in Figure~\ref{fig:ablation_dmc}. In addition, we conduct an experiment on DreamerV3 with RSSM-OP in Table~\ref{tab:rssmopdream}, demonstrating that the performance improvement of EAWM mainly stems from the joint modeling of observations and events, not from RSSM-OP alone. These results imply that event prediction and observation prediction are tightly coupled in event-aware representation learning. 
+
+\section{Related Work}
+\textbf{Model-based Reinforcement Learning} Sample efficiency has become increasingly important in reinforcement learning, especially for real-world applications~\citep{DynaSutton91,hafnerbenchmark2022}. The first world model~\citep{ha2018recurrent} showed that combining latent dynamics with a generative observation model enables agents to plan through imagination, sparking broad interest in MBRL~\citep{moerland2023mbrlsurvey}.
+Dreamer, a notable series of methods~\citep{hafner2019dream, hafner2020dreamerv2, hafner2025dreamerv3}, which is based on the recurrent state-space model, constructed dynamics models in latent space. Descendants of RSSM~\citep{gumbsch2023crssm,2024hrssm}, were proposed to learn hierarchical and robust latent representations. Encouraged by the huge success of Transformer architecture~\citep{vaswani2017attention}, several works~\citep{chen2022transdreamer,micheli2022iris,seo2023mwm,robine2023twm,zhang2024storm,burchi25twister} attempted to use a transformer-based world model to learn the dynamics in environments. In parallel, TD-MPC2~\citep{tdmpc2} predicts future states rather than observations, achieving strong performance in state space but struggling when applied directly to image-based environments. Following REM~\cite{cohen2024rem}, Simulus~\cite{cohen2025simulus} surpasses previous methods on Atari 100K and Craftax 1M benchmarks. DyMoDreamer~\citep{zhang25dymodreamer} is the most closely related work to our approach, which enhances DreamerV3~\citep{hafner2025dreamerv3} by encoding differential observations obtained via an inter-frame differencing mask, demonstrating the effectiveness of dynamic features. Instead of treating inter-frame differences as inputs, we train EAWM to predict both future observations and future events. Furthermore, our method is totally distinct from the above methods --- EAWM is not a standalone architecture, but a general framework that can endow different world models with a general understanding of more abstract events.
+
+\textbf{Representation Learning for Reinforcement Learning}
+Representation learning is key to sample-efficient deep RL~\citep{BiasinRL22,wang2024goodrepresentations}, yet non-stationary targets and bootstrapping destabilize training~\citep{voelcker24doesSelf-Prediction}. Early methods such as UNREAL~\citep{jaderberg2017auxitask} introduced specialized auxiliary tasks, while contrastive methods~\citep{laskin2020curl,stooke2021atc,you2022integrating,eysenbach2022contrastive} and image augmentations~\citep{yarats2021drq,22drqv2} improved consistency and robustness. Recent work~\citep{wu2023prewild,kim2024pretrained} also explores pretraining models with abundant videos for downstream visual control tasks. 
+With increasing empirical~\citep{ni24bridging,fang24predictive,kwon2025empiricalstudypowerfuture} and theoretical~\citep{Uehara2022Provably,liu2023optimistic} evidence proving the benefit of using predictive auxiliary tasks, next-observation prediction has become a common choice for modern MBRL. However, these methods often struggle to extract the task-relevant structure in high-dimensional inputs~\citep{zhang2024focus}. Alternatives like depth~\citep{poudel2024recore} or motion prediction help, but they remain limited to static visual inputs and require additional labels. In contrast, our work introduces event prediction as a label-free auxiliary task, enabling agents to capture task-relevant dynamics and structure without reliance on manual annotations.
+\section{Conclusion}
+In this paper, we have introduced EAWM, a general framework that enables world models to capture key events from the environments. EAWMs master tasks across different domains for control, be it discrete or continuous. Specifically, EAWM achieves a 13\%, 10\%, 19\%, and 45\% performance boost on Atari 100K, Craftax 1M, DeepMind Control 500K, and DMC-GB2 500K, respectively. Moreover, EAWMs have established new state-of-the-art results across these benchmarks. Overall, EAWM paves the way for building RL agents that react to events rather than static images.
+
+We identify three limitations of our work for future research. First, as this is the initial attempt to integrate event segmentation into world models for policy learning, our implementation of GES is deliberately simple for efficiency. Prior approaches to event boundary detection, such as using changes in reconstruction error of video snippets~\citep{CoSeg24}, are more specialized but contain substantial redundancy~\citep{zheng2024rethinking}. Future work may consider modeling the function of GES directly with neural networks to achieve both efficiency and expressiveness. Second, although EADream and EASimulus are trained with fixed hyperparameters across domains, developing a unified model capable of solving multiple tasks by effectively sharing common knowledge is still challenging~\citep{sridhar25regent}. Finally, another promising direction is to combine EAWM with large pretrained vision-language models, which could enhance generalization and enable more flexible grounding across modalities~\citep{LLaVA-OneVision-1.5,chen2025blip3,yang2025qwen3}. 
+% \subsubsection*{Author Contributions}
+\newpage
+\subsubsection*{Reproducibility Statement}  
+We have made every effort to ensure the reproducibility of our work. We include theoretical proofs of our EADream in Appendix~\ref{app:revae} and~\ref{app:elboprove}. The architectures of EADream and EASimulus are fully specified in Appendix~\ref{app:EADreamarchitecture} and~\ref{app:EAsimulusarchitecture}, with hyperparameters provided in Appendix~\ref{app:EADreamhyperparameters} and~\ref{app:easimulushyperparameters}. Pseudocode for the training protocol of EAWM is included in Appendix~\ref{app:algorithm}, and the configurations of multi-modal event prediction are in Appendix~\ref{app:multi-events}. Extended results, including Atari 1M and all tasks from DeemMind Control Suite, are provided in Appendix~\ref{app:atariresadd} and~\ref{app:dmcv20task}. More experimental settings, including baselines and computational resources, are described in Section~\ref{app:baseline} and~\ref{app:computation}. For transparency, training curves are shown in the Appendix~\ref{app:ataricurves} and~\ref{app:dmccurves}. In addition, results and visualizations are included in the supplementary materials. We will release our code and checkpoints to facilitate replication of our experiments.
+
+
+
+
+\bibliography{references}
+\bibliographystyle{iclr2026_conference}
+
+\newpage
+
+\appendix
+\section*{Appendices}
+\startcontents[appendices]
+\printcontents[appendices]{l}{0}{\setcounter{tocdepth}{1}}
+\newpage
+
+\section{EADream}\label{app:EADream}
+\subsection{Framework}\label{app:EADreamFramework}
+\textbf{Components } With the length of trajectory segments set to 1, segments of observations $\mathbf{O}_t$ and actions $\mathbf{A}_t$ in Section~\ref{sec:Framework} degenerate into $\mathbf{o}_t$ and $\mathbf{a}_t$, respectively. DreamerV3~\cite{hafner2025dreamerv3} uses the hidden state $\mathbf{h}_t$ as the output $\mathbf{y}_t$ of the sequence model in Equation \eqref{Eq:components}. That is to say, $\mathbf{y}_t=\mathbf{h}_t$. Consequently, the formulation of each component turns into:
+\begin{equation}
+\setlength{\tabcolsep}{1pt}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{rllrl}
+\raisebox{1.5ex}{\multirow{7}{*}{DreamerV3 $\begin{dcases} \\ \\\\\\ \\\end{dcases}$}}
+    & Sequence Model: & & $\mathbf{h}_{t}$ & $= \mathbf{F}_{\theta}(\mathbf{h}_{t-1},\mathbf{z}_{t-1}, \mathbf{a}_{t-1})$    \\
+ & Encoder Network: & \hspace{1em} & $\mathbf{z}_{t}$ & $\sim q_{\theta}(\mathbf{z}_{t}\ |\mathbf{o}_{t},\mathbf{h}_{t})$  \\
+         & Dynamics Predictor: & & $\mathbf{\hat{z}}_{t}$ & $\sim p_{\theta}(\mathbf{\hat{z}}_{t}\ |\mathbf{h}_{t})$ \\
+    & Reward Predictor: & & $\hat{r}_t$&$\sim p_{\theta}(\hat{r}_t|\mathbf{h}_t,\mathbf{z}_{t})$ \\
+    & Ending Predictor: & &$\hat{e}_t$&$\sim p_{\theta}(\hat{e}_t|\mathbf{h}_t,\mathbf{z}_{t})$\\
+    & Observation Predictor: & &$\mathbf{\hat{o}}_t$&$\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{h}_{t},\mathbf{\hat{z}}_{t})$\\
+    \raisebox{1.6ex}{\multirow{3}{*}{EA $\begin{dcases} \\ \\\end{dcases}$}}& Event Predictor: & & $\mathbf{\hat{e}}_t$& $\sim p_{\theta}(\mathbf{\hat{e}}_t|\mathbf{h}_{t},\mathbf{\hat{z}}_{t},\mathbf{z}_{t})$\\
+    &Generic Event Segmentor: & &$\mathbf{\hat{g}}_t$&$= g_{\theta}(\mathbf{o}_t,\mathbf{\hat{o}}_t,\mathbf{e}_t)$\\
+    \end{tabular}
+\end{equation}
+The first five components above are the same as that of DreamerV3~\cite{hafner2025dreamerv3}. Notice that our observation predictor $\mathbf{\hat{o}}_t\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{h}_{t},\mathbf{\hat{z}}_{t})$ is different from the observation decoder of DreamerV3~\citep{hafner2025dreamerv3} denoted by $\mathbf{\hat{o}}_t\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{h}_{t},\mathbf{z}_{t})$. EADream predicts the next observations $\mathbf{\hat{o}}_t$ without access to them, while DreamerV3 makes a reconstruction of the observations from $\mathbf{z}_{t}$. Due to the subtle change in the formulation, it is necessary to reinterpret the related models and the training objectives proposed by DreamerV3, as we do in Appendix~\ref{app:revae} and Appendix~\ref{app:elboprove}.
+
+\textbf{Loss Functions } For DreamerV3, we implement a simple form of GES: 
+\begin{equation}
+    g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})=\mathbb{I}(\alpha_t^{(m)}<\alpha_{\text{thr}}^{(m)}),
+\end{equation}
+From Equation~\eqref{eq:gesobloss}, the event-aware prediction loss for observations is:
+\begin{equation}
+    \mathcal{L}_t^{\text{o}}(\theta)=\boldsymbol{\epsilon}_t+\omega \mathbb{I}(\alpha_t^{(m)}<\alpha_{\text{thr}}^{(m)})(\mathbf{e}_t-\mathbf{1})\odot \boldsymbol{\epsilon}_t,
+\end{equation}
+where $\boldsymbol{\epsilon}_t=(\epsilon_{t,1},...,\epsilon_{t,N})$ and $\epsilon_{t,i}$ is the loss function of $o_{t,i}$ and $\hat{o}_{t,i}$. If every observation changes or the GES is disabled, then observation prediction loss $\mathcal{L}_t^{\text{o}}(\theta)$ is equivalent to the original loss for observations in DreamerV3. 
+\subsection{Reinterpretations of the representation model and dynamics model}\label{app:revae}
+Since the recurrent state space model with observation prediction can be seen as a Markov process as shown in Figure~\ref{pomdp}, the encoder can be formulated as $q(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_{1:T},\mathbf{o}_0)=\prod_{t=0}^{T-1}q(\mathbf{s}_t|\mathbf{o}_{\leq t}, \mathbf{a}_{< t})=\prod_{t=0}^{T-1}q(\mathbf{s}_t|\mathbf{o}_{t},\mathbf{h}_{t})$, where $\mathbf{h}_t=\mathbf{h}(\mathbf{s}_{t-1}, \mathbf{a}_{t-1})$ and $\mathbf{s}_t=\mathbf{s}(\mathbf{h}_{t},\mathbf{z}_{t})$ are deterministic functions. Therefore, the distribution of $\mathbf{s}_t$ can be obtained if we know the distribution of the stochastic state $\mathbf{z}_t$. We parameterize the distribution of $\mathbf{z}_t$ via representation model $q_{\theta}(\mathbf{z}_t|\mathbf{o}_{t},\mathbf{h}_{t})$, where $\mathbf{h}_t=\mathbf{h}(\mathbf{s}_{t-1},\mathbf{a}_{t-1})$ can be implemented as a recurrent neural network. Similarly, we can obtain $p(\mathbf{s}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})$ from $p(\mathbf{z}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})=p(\mathbf{z}_t|\mathbf{h}_t)$, which necessitates the dynamics model $p_{\theta}(\hat{\mathbf{z}}_t|\mathbf{h}_t)$. Furthermore, we have $D_{\text{KL}}(q(\mathbf{s}_{t}|\mathbf{o}_{t},\mathbf{h}_t)||p(\mathbf{s}_{t}|\mathbf{h}_t))=D_{\text{KL}}(q(\mathbf{z}_{t}|\mathbf{o}_{t},\mathbf{h}_t)||p(\mathbf{z}_{t}|\mathbf{h}_t))$ due to the implementation of $\mathbf{s}_t$ in DreamerV3, which is the concatenation of $\mathbf{h}_t$ and $\mathbf{z}_t$.
+% \begin{equation*}
+% \begin{aligned}
+% p(o_{1:T},s_{0:T-1}|a_{0:T-1},o_0)&=\prod_{t=1}^T p(o_t|s_{t-1},a_{t-1},o_0) p(s_{t-1}|s_{t-2},a_{t-2},o_0))\\
+% &=\prod_{t=1}^T p(o_t|s_{t-1},a_{t-1})\prod_{t=2}^Tp(s_{t-1}|s_{t-2},a_{t-2}))p(s_0|o_0)
+% \end{aligned}
+% \end{equation*}
+
+\subsection{Proof of {training Objectives}}\label{app:elboprove}
+Though~\citep{hafner2019arssm} has proved an objective for world model training in Dreamer algorithms, it is unclear what the training objective is to learn a world model utilizing RSSM for observation prediction (RSSM-OP). A direct objective is to maximize the log-likelihood of video data. Therefore, we derive the Evidence Lower BOund (ELBO) of the log-likelihood conditioned on the action sequence and the first frame.
+
+Since we want to predict the next frame conditioned on the current state and action, the latent dynamics model is 
+$p(\mathbf{o}_{1:T},\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_0)=\prod_{t=1}^T p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1},\mathbf{o}_0)p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2},\mathbf{a}_{t-2},\mathbf{o}_0)=\prod_{t=1}^T p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2},\mathbf{a}_{t-2})$, where $p(\mathbf{s}_0|\mathbf{s}_{-1},\mathbf{a}_{-1})$ is defined as $ p(\mathbf{s}_0|\mathbf{o}_0)$. Accordingly, the variational posterior is $q(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_{1:T},\mathbf{o}_0)=\prod_{t=0}^{T-1}q(\mathbf{s}_t|\mathbf{o}_{\leq t},\mathbf{a}_{< t})$, where we define $q(\mathbf{s}_0|\mathbf{o}_{\leq 0},\mathbf{a}_{< 0}) $ as $q(\mathbf{s}_0|\mathbf{o}_0)$. Using importance weighting and Jensen’s inequality, the ELBO of the likelihood of the image conditioned on the first frame and history of actions is:
+\begin{align*}
+    &\ln p(\mathbf{o}_{1:T}|\mathbf{a}_{0:T-1},\mathbf{o}_0)
+    \triangleq  \ln\mathbb{E}_{p(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_0)} \left [\prod \limits_{t=1}^T p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1}) \right] \\
+    &= \ln\mathbb{E}_{q(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_0)} \left [\dfrac{\prod \limits_{t=1}^T p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2},\mathbf{a}_{t-2})}{q(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_0)}\right]
+    \\
+    &= \ln\mathbb{E}_{q(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_0)} \left [\prod \limits_{t=1}^T p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2},\mathbf{a}_{t-2})/q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})\right]\\
+    &\geq\mathbb{E}_{q(\mathbf{s}_{0:T-1}|\mathbf{a}_{0:T-1},\mathbf{o}_0)}\left[\sum_{t=1}^T \ln p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})+\ln p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2},\mathbf{a}_{t-2})-\ln q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})\right]\\
+    &=\sum_{t=1}^T  \mathbb{E}_{q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})}\left[ \ln p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})\right] \\
+    &-\sum_{t=1}^T\mathbb{E}_{q(\mathbf{s}_{t-2}|\mathbf{o}_{< t-1},\mathbf{a}_{< t-2})}\left[ D_{\text{KL}}\left(q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})||p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2},\mathbf{a}_{t-2})\right)\right].
+\end{align*}
+
+For $T \to \infty$, we always minimize the KL divergence of the latent dynamics models $p(\mathbf{s}_{t-1}|\mathbf{s}_{t-2}, \mathbf{a}_{t-2})$ and the variational posterior $q(\mathbf{s}_{t-1}|\mathbf{o}_{< t}, \mathbf{a}_{< t-1})$. Set $t'=t-1$ and then substitute $t'$ for $t$. The second term will be
+\begin{align*}
+\sum_{t=0}^\infty\mathbb{E}_{q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})}\left[ D_{\text{KL}}\left(q(\mathbf{s}_{t}|\mathbf{o}_{\leq t},\mathbf{a}_{< t})||p(\mathbf{s}_{t}|\mathbf{s}_{t-1},\mathbf{a}_{t-1})\right)\right] .
+\end{align*}
+
+\begin{figure}[!t]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=0.7\linewidth]{figures/pomdp.pdf}
+    \end{center}
+    \caption{RSSM with observation prediction.}
+    \label{pomdp}
+\end{figure}
+We sample a batch from episodes, and minimizing the KL divergence helps improve the prediction of future frames across different batches. Therefore, the modified objective is to maximize
+\begin{align*}
+&\sum_{t=1}^T  \left( \mathbb{E}_{q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})}\left[ \ln p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})-D_{\text{KL}}\left(q(\mathbf{s}_{t}|\mathbf{o}_{\leq t},\mathbf{a}_{< t})||p(\mathbf{s}_{t}|\mathbf{s}_{t-1},\mathbf{a}_{t-1})\right)\right] \right)\\
+&- D_{\text{KL}}(q(\mathbf{s}_0|\mathbf{o}_0)||p(\mathbf{s}_0|\mathbf{o}_0)).
+\end{align*}
+ In fact, we can set $q(\mathbf{s}_0|\mathbf{o}_0)\equiv p(\mathbf{s}_0|\mathbf{o}_0)$ to save the hassle of dealing with inputs with different dimensions. Therefore, our training objective for observation prediction is:
+ \begin{equation}
+     \sum_{t=1}^T  \left( \mathbb{E}_{q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})}\left[ \ln p(\mathbf{o}_t|\mathbf{s}_{t-1},\mathbf{a}_{t-1})-D_{\text{KL}}\left(q(\mathbf{s}_{t}|\mathbf{o}_{\leq t},\mathbf{a}_{< t})||p(\mathbf{s}_{t}|\mathbf{s}_{t-1},\mathbf{a}_{t-1})\right)\right] \right),\\
+ \end{equation}
+ which takes the same form as the training objective for observation reconstruction in DreamerV3~\citep{hafner2025dreamerv3}, which is listed below for comparison:
+  \begin{equation}
+     \sum_{t=1}^T  \left( \mathbb{E}_{q(\mathbf{s}_{t-1}|\mathbf{o}_{< t},\mathbf{a}_{< t-1})}\left[ \ln p(\mathbf{o}_t|\mathbf{s}_t)-D_{\text{KL}}\left(q(\mathbf{s}_{t}|\mathbf{o}_{\leq t},\mathbf{a}_{< t})||p(\mathbf{s}_{t}|\mathbf{s}_{t-1},\mathbf{a}_{t-1})\right)\right] \right),\\
+ \end{equation}
+
+\subsection{Architecture}\label{app:EADreamarchitecture}
+The representation model in DreamerV3~\citep{hafner2025dreamerv3} consists of the observation encoder and the representation predictor. Table~\ref{tab:obsencoder} shows the process of the image encoder to obtain embeddings of an image, since we focus on dealing with high-dimensional visual inputs for experiments on EADream. Here, $r$ is the reduction ratio of the ChannelAttention submodule and $k$ is the kernel size of the SpatialAttention submodule. The representation predictor takes as input the embeddings and the deterministic hidden states $\mathbf{h}_t$ to obtain the posterior stochastic hidden states $\mathbf{z}_t$, as described in Table~\ref{tab:reppred}. LayerNorm denotes layer normalization~\citep{ba2016LN}, and SiLU is short for sigmoid-weighted linear units, an activation function which is formulated as $\text{SiLU}(x)=\frac{x}{1+e^{-x}}$. 
+
+\begin{table}[ht]
+    \centering
+    \caption{Structure of the observation encoder}
+    \label{tab:obsencoder}
+    \begin{tabular}{ccc}
+    \toprule
+        Stage name & Output size & Submodule\\
+    \midrule
+ \multirow{2}{*}{CBAM}&\multirow{2}{*}{$64\times64$}&ChannelAttention, $r=1$\\
+ & &SpatialAttention, $k=3$\\
+    \midrule
+ \multirow{2}{*}{Conv1}&\multirow{2}{*}{$32\times32$}&$4\times4$, $32$, stride $2$\\& &LayerNorm $+$ SiLU\\\midrule
+  \multirow{2}{*}{Conv2}&\multirow{2}{*}{$16\times16$}&$4\times4$, $64$, stride $2$\\& &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Conv3}&\multirow{2}{*}{$8\times8$}&$4\times4$, $128$, stride $2$\\& &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Conv4}&\multirow{2}{*}{$4\times4$}&$4\times4$, $256$, stride $2$\\ & &LayerNorm $+$ SiLU\\ \midrule
+ \multirow{2}{*}{CBAM}&\multirow{2}{*}{$4\times4$}&ChannelAttention, $r=2$\\& &SpatialAttention, $k=1$\\  \midrule
+ Flatten & 4096 & the embeddings of image\\ \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+    \centering
+    \caption{Structure of the representation predictor}
+    \label{tab:reppred}
+    \begin{tabular}{ccc}
+    \toprule
+        Stage name & Output size & Submodule\\\midrule
+ Inputs&$4096 + N_\text{deter}$ &Concatenate $h_t$ and the embeddings of image\\\midrule
+\multirow{2}{*}{FC1}& \multirow{2}{*}{$N_\text{hid}$} & Linear\\
+&& LayerNorm $+$ SiLU\\\midrule
+ \multirow{3}{*}{FC2}& \multirow{3}{*}{$Z_\text{num}\times Z_\text{class} $} & Linear\\
+&& LayerNorm $+$ SiLU\\
+&& Reshape\\
+\bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+    \centering
+    \caption{Structure of the observation predictor}
+    \label{tab:obsdecoder}
+    \begin{tabular}{ccc}\toprule
+        Stage name & Output size &  Submodule\\ \midrule
+ Inputs&$N_\text{stoch} + N_\text{deter}$ &Concatenate $h_t$ and $\hat{z}_t$\\ \midrule
+ \multirow{2}{*}{FC1}&\multirow{2}{*}{$4\times4$}&Linear\\ 
+ &&Reshape into tensors of 256 channels\\ \midrule
+ \multirow{2}{*}{Deconv1}&\multirow{2}{*}{$8\times8$}&$4\times4$, $128$, stride $2$\\ & &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Deconv2}&\multirow{2}{*}{$16\times16$}&$4\times4$, $64$, stride $2$\\& &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Deconv3}&\multirow{2}{*}{$32\times32$}&$4\times4$, $32$, stride $2$\\ & &LayerNorm $+$ SiLU\\ \midrule
+  Deconv4&$64\times64$&$4\times4$, $3$, stride $2$\\
+\bottomrule
+    \end{tabular}
+\end{table}
+ Both the observation predictor and the event predictor are expected to output tensors of the same size. To that end, we implement similar networks for observation and event prediction, as depicted in Table \ref{tab:obsdecoder} and Table \ref{tab:eventdecoder}. Table \ref{tab:dreamscalarpred} displays MLP structures of the reward predictor and continuation predictor.
+
+\begin{table}[htbp!]
+    \centering
+    \caption{Structure of the event predictor}
+    \label{tab:eventdecoder}
+    \begin{tabular}{ccc}  \toprule
+        Stage name & Output size &  Submodule\\  \midrule
+ Inputs&$2N_\text{stoch} + N_\text{deter}$ &Concatenate $h_t$ and $\hat{s}_t$\\ \hline
+ \multirow{2}{*}{FC1}&\multirow{2}{*}{$4\times4$}&Linear\\ 
+ &&Reshape into tensors of 256 channels \\ \midrule
+ \multirow{2}{*}{Deconv1}&\multirow{2}{*}{$8\times8$}&$4\times4$, $128$, stride $2$\\ & &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Deconv2}&\multirow{2}{*}{$16\times16$}&$4\times4$, $64$, stride $2$\\& &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Deconv3}&\multirow{2}{*}{$32\times32$}&$4\times4$, $32$, stride $2$\\& &LayerNorm $+$ SiLU\\ \midrule
+  \multirow{2}{*}{Deconv4}&\multirow{2}{*}{$64\times64$}&$4\times4$, $1$, stride $2$\\& &Sigmoid\\ \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[htbp!]
+    \centering
+    \caption{Reward predictor and continuation predictor}
+    \label{tab:dreamscalarpred}
+    \begin{tabular}{ccc}\toprule
+        Details of MLP & Reward predictor & continuation predictor\\\midrule
+ Inputs&$N_\text{stoch}+N_\text{deter}$&$N_\text{stoch}+N_\text{deter}$\\ 
+Hidden units & $N_\text{unit}$& $N_\text{unit}$\\ 
+Outputs units & 255&1\\ 
+Activation function & SiLU &SiLU \\ 
+Normalization & LayerNorm & LayerNorm \\ 
+Layers & 2 &2 \\  \bottomrule
+    \end{tabular}
+\end{table}
+\clearpage
+\subsection{Hyperparameters}\label{app:EADreamhyperparameters}
+Table \ref{tab:EADreamhyperparameter} shows the hyperparameters of EADream. These hyperparameters are fixed on both Atari 100K and DeepMind Control benchmarks.
+
+\begin{table}[ht]
+\caption{Hyperparameters in our world model, EADream. $N_{\text{stoch}}$ de facto denotes the dimension of the flattened version of $\mathbf{z}_t$. That is to say, $N_{\text{stoch}}=Z_\text{num}\cdot Z_\text{class}$ for discrete representations, which is our choice. $N_{\text{stoch}}=Z_\text{num}$ when continuous representations are applied. 
+}
+\renewcommand{\arraystretch}{1.25}
+\label{tab:EADreamhyperparameter}
+\begin{center}
+\begin{tabular}{clc}
+\toprule
+Type & Hyperparameter          & Value        \\ \midrule
+\multirow{6}{*}{\makecell[c]{General}}         
+& Image size  & $64 \times 64 \times 3$\\
+& Batch size  & $16$\\
+& Batch length $T$&   $64$\\
+& Gradient Clipping& $1000$\\
+& Discount factor $\gamma$& $0.997$ \\
+& Lambda $\lambda$& $0.95$         \\
+
+\midrule
+\multirow{16}{*}{\makecell[c]{World model}}& Number of stochastic variables $Z_\text{num}$& $64$\\
+& Classes per stochastic variable $Z_\text{class}$& $32$\\
+& Number of deterministic units $N_\text{deter}$&$512$\\
+& Number of stochastic units $N_\text{stoch}$& $2048$\\
+& Number of MLP units $N_\text{unit}$&   $512$\\
+& Number of RSSM units $N_\text{hid}$& $512$\\
+& Imagination horizon&   $15$\\ 
+& First frame prediction & False\\
+& Event prediction & True\\
+& Updatation per interaction & $1$\\
+& Harmonizers & True\\
+& Optimizer&AdamW \\
+& AdamW episilon $\epsilon$&$1\times 10^{-8}$\\
+& AdamW betas $(\beta_1,\beta_2)$&$(0.9,0.999)$\\
+& Learning rate&$1\times 10^{-4}$\\
+& Gradient clipping&$1000$\\
+\midrule
+\multirow{4}{*}{\makecell[c]{Event-Aware Mechanism}} 
+& Event prediction weight $\beta_{\text{e}}$& $0.5$\\
+& Observation prediction weight $\beta_{\text{o}}$& $1.0$\\
+& Focal loss alpha $\alpha$& $0.15$ \\
+& Focal loss gamma $\gamma$& $4$ \\
+& Event-aware weight $\omega$ & 0.5 \\
+
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+\newpage
+\section{EASimulus}\label{app:easimulus}
+\subsection{Framework}
+\textbf{Components } Simulus~\citep{cohen2025simulus} is a modular world model that separates optimizations of the encoder-decoder network and the other parts of the world model. The sequence model of Simulus is a retentive network~\citep{sun2023retentive} augmented with parallel observation prediction~\citep{cohen2024rem}. We can also derive EASimulus from Equation~\eqref{Eq:components} by omitting $\mathbf{y}_{t}$ in the 
+representation model and making predictions depending only on the output of the sequence model $\mathbf{y}_t$:
+\begin{equation}\label{Eq:easimuluscomponents}
+\setlength{\tabcolsep}{1pt}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{rllrl}
+\raisebox{1.5ex}{\multirow{7}{*}{Simulus $\begin{dcases} \\ \\\\\\\\ \end{dcases}$}}
+    & Sequence Model: & & $\mathbf{h}_t,\mathbf{y}_{t}$ & $= \mathbf{F}_{\theta}(\mathbf{h}_{t-1},\mathbf{Z}_{t-1}, \mathbf{A}_{t-1})$    \\
+ & Representation Model: & \hspace{1em} & $\mathbf{z}_{t}$ & $\sim q_{\theta}(\mathbf{z}_{t}\ |\mathbf{o}_{t})$  \\
+         & Dynamics Predictor: & & $\mathbf{\hat{z}}_{t}$ & $\sim p_{\theta}(\mathbf{\hat{z}}_{t}\ |\mathbf{y}_{t})$ \\
+    & Reward Predictor: & & $\hat{r}_t$&$\sim p_{\theta}(\hat{r}_t|\mathbf{y}_t)$ \\
+    & Continuation Predictor: & &$\hat{c}_t$&$\sim p_{\theta}(\hat{c}_t|\mathbf{y}_t)$\\
+   
+& Observation Predictor: & &$\mathbf{\hat{o}}_t$&$\sim p_{\theta}(\mathbf{\hat{o}}_t|\mathbf{\hat{z}}_{t})$\\
+ \raisebox{1.6ex}{\multirow{3}{*}{EA $\begin{dcases} \\ \\ \end{dcases}$}}
+    & Event Predictor: & & $\mathbf{\hat{e}}_t$& $\sim p_{\theta}(\mathbf{\hat{e}}_t|\mathbf{y}_{t},\mathbf{y}_{t+1})$\\
+   & Generic Event Segmentor: & &$\mathbf{\hat{g}}_t$&$= g_{\theta}(\blue{\mathbf{o}_t,}\mathbf{\hat{o}}_t,\mathbf{e}_t)$\\
+\end{tabular}
+\end{equation}
+In Simulus, the representation model and the observation predictor form a pair of an encoder-decoder network. We follow their training protocol and jointly train the other parts of the world model besides the event predictor.
+
+\textbf{Loss Functions} Intuitively, if events are sparsely distributed, agents should pay more attention to these events. In EASimulus, we implement GES as below:
+\begin{equation}
+    g(\alpha^{(m)}_t,\alpha_{\text{thr}}^{(m)})=\frac{\mathbb{I}(\alpha_t^{(m)}<\alpha_{\text{thr}}^{(m)})} {\text{arsinh}\left[\text{clip}\left ( \frac{\alpha_t^{(m)} }{\alpha_{\text{thr}}^{(m)}},\epsilon_{\alpha},1 \right )\right]},
+\end{equation}
+where $\text{clip}(x,x_\text{min},x_\text{max})$ is a function that limits $x$ within the range $[x_\text{min},x_\text{max}]$, and $\text{arsinh}(x)=\ln(x+\sqrt{1+x^2})$ is the inverse hyperbolic sine function. $\epsilon_{\alpha}> 0$ is a coefficient to smooth the curve of $\alpha_t^{(m)}$ and stablize the training process. Since the embeddings of current observations are learned independently in Simulus, we keep the same prediction loss of observations in EASimulus.
+\subsection{Architecture}\label{app:EAsimulusarchitecture}
+Simulus~\citep{cohen2025simulus} is a token-based world model that maps observations $\mathbf{o}_t$ and actions $\mathbf{a}_t$ into tokens. We denote the number of tokens of observations as $K_o$, the number of tokens of observation as $K_a$, and the embedding dimension as $D$, where $K_o=\sum_{i=1}^M K_o^{(m)}$ and $K_o^{(m)}$ denotes the number of tokens of observations that are in the $m$-th modality. Then the number of tokens in one environment step is $K=K_o+K_a$. To our surprise, the simple structure in Table~\ref{tab:easimuluseventpred} is qualified to make an accurate prediction of events. In addition, Table~\ref{tab:easimulusscalarpred} shows the structure of the reward predictor and the continuation predictor.
+\begin{table}[htbp!]
+    \centering
+    \caption{Event segmentor in EASimulus for the $m$-th modality. }
+    \label{tab:easimuluseventpred}
+    \begin{tabular}{ccc}
+    \toprule
+Type of Data & Ordinal Data & Nominal Data\\
+\midrule
+Inputs&$2\times K_o^{(m)}\times  D$& $2\times K_o^{(m)}\times  D$\\
+Hidden units & $4D$& $4D$\\ 
+Outputs units & 3&1\\ 
+Activation function & SiLU &SiLU \\ 
+Normalization & LayerNorm & LayerNorm \\ 
+Layers & 2 &2 \\ 
+ \bottomrule
+
+    \end{tabular}
+\end{table}
+\begin{table}[htbp!]
+    \centering
+    \caption{Reward predictor and continuation predictor in EASimulus. }
+    \label{tab:easimulusscalarpred}
+    \begin{tabular}{ccc}
+    \toprule
+Details of MLP & Reward Predictor & Continuation Predictor\\
+\midrule
+Inputs&$K\times  D$&$K\times  D$\\ 
+Hidden units & $2D$& $2D$\\ 
+Outputs units & 129&1\\ 
+Activation function & SiLU &SiLU \\ 
+Normalization & Symlog & LayerNorm \\ 
+Layers & 2 &2 \\ 
+ \bottomrule
+
+    \end{tabular}
+\end{table}
+\subsection{Hyperparameters}\label{app:easimulushyperparameters}
+For EASimulus, we only tune hyperparameters that our methods introduce, as listed in Table~\ref{tab:EAsimulushyperparameter}:
+\begin{table}[ht]
+\caption{Hyperparameters in EASimulus.
+}
+\renewcommand{\arraystretch}{1.25}
+\label{tab:EAsimulushyperparameter}
+\begin{center}
+\begin{tabular}{clc}
+\toprule
+Type & Hyperparameter          & Value        \\ \midrule
+
+\multirow{2}{*}{\makecell[c]{World model}}
+& First Observation prediction & False\\
+& Event prediction & True\\
+\midrule
+\multirow{5}{*}{\makecell[c]{Event-Aware Mechanism}} 
+& Event prediction weight $\beta_{\text{e}}$& $1.0$\\
+& Observation prediction weight $\beta_{\text{o}}$& $1.0$\\
+& Focal loss alpha $\alpha$& $0.15$ \\
+& Focal loss gamma $\gamma$& $4$ \\
+
+& Smoothing coefficient $\epsilon_{\alpha}$ & 0.0005\\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+\newpage
+\section{Algorithm}\label{app:algorithm}
+The training process of EAWM is sketched out in Algorithm \ref{algEAWMTrain}.
+\begin{algorithm}[h]
+   \caption{EAWM Training}
+   \label{algEAWMTrain}
+\begin{algorithmic}
+   \STATE {\bfseries Input:} An initialized replay buffer $\mathcal{D}$
+   \REPEAT
+      \STATE $\mathbf{o}_0,r_0,c_0\leftarrow \texttt{env.reset()}$ 
+    \STATE $\text{Initialize parameters of }\texttt{AutomatedProcess}\text{ using }\mathbf{o}_0$ (Section~\ref{sec:Event-awareRL})
+   \FOR{$t=0$ {\bfseries to} $\text{MAX\_STEP}$}
+    \STATE $\mathbf{a}_t\sim \pi(\mathbf{a}_t |\mathbf{o}_{\leq t},\mathbf{a}_{<t})$
+
+ \STATE $\mathbf{o}_{t+1},r_{t+1},c_{t+1} \leftarrow \texttt{env.step}()$
+   \STATE $\mathbf{e}_{t+1}\leftarrow\texttt{AutomatedProcess.generate(}\mathbf{o}_{t+1}\texttt{)}$ 
+    \IF{$c_{t+1} = 0$}
+       \STATE $t_m=t+1$
+    \BREAK
+    \ENDIF
+   \STATE $\text{Sample }B\text{ data of length }T \text{ from }\mathcal{D}$
+
+  \STATE $\text{Predict }\left\{ \hat{o}_t,\hat{m}_t,\hat{z}_t,z_t,\hat{r}_t,\hat{c}_t\right\}_{t=k}^{k+T-1} $ \# Equation~\eqref{Eq:components}
+     \STATE $\text{Compute loss from the base world model } \mathcal{L}_{\text{WM}}(\theta)$
+       \STATE $\text{Compute event prediction loss with GES } \mathcal{L}_{\text{e}}(\theta)$ \# Equation~\eqref{eq:geseloss}
+      \STATE $\text{Compute event-aware prediction loss for observations } \mathcal{L}_{\text{o}}(\theta)$ \# Equation~\eqref{eq:gesobloss}
+    \STATE $\text{Compute total loss }\mathcal{L}(\theta)    $  
+ \# Equation~\eqref{eq:totloss}
+    \STATE $\text{Update parameters } \theta$
+    \STATE $\text{Actor-critic learning in imagined trajectories}$
+   \ENDFOR 
+    \STATE$\mathcal{D}\texttt{.add(}\left\{ \mathbf{o}_t,\mathbf{a}_t,\mathbf{e}_{t},r_t,c_t\right\}^{t_m}_{t=0}\texttt{)}$
+   \UNTIL{Training is stopped}
+\end{algorithmic}
+\end{algorithm}
+
+\section{Multimodal Events}\label{app:multi-events}
+\begin{table}[htbp!]
+    \centering
+    \caption{Settings of related multimodal events }
+    \label{tab:multi-events}
+    \begin{tabular}{ccccc}
+    \toprule
+Modality & Type & Symbol&  Threshold $\alpha_\text{thr}^{(m)}$& Weight Coefficient $\beta_\text{e}^{(m)}$\\
+\midrule
+Image&Visual Inputs &$e^\text{vis}_{t,i}$& 0.5&1.0\\
+Continuous Variables& Ordinal Data &$e^\text{ord}_{t,i}$& 1.0& 0.1\\
+Categorical Variables&Nominal Data &$e^\text{nom}_{t,i}$&0.5&0.1\\ 
+2D Categorical Variables& Nominal Data &$e^\text{nom}_{t,i}$& 0.5& 0.1\\
+ \bottomrule
+    \end{tabular}
+\end{table}
+\section{Baselines}\label{app:baseline}
+\subsection{DreamerV3}\label{app:dreamerv3}
+We used the default parameters and reproduced the results based on the implementation of DreamerV3 in PyTorch, which performs slightly better than the original official implementation of DreamerV3. In the original version of the paper~\citep{hafner2023mastering}, DreamerV3 reported a HNS mean score of 112\%.
+\subsection{HarmonyDream}\label{app:harmonydream}
+Since no hyperparameter is introduced in HarmonyDream~\citep{ma2024harmonydream}, we implemented harmonizers following recommendations from the authors. We reproduced the results based on the aforementioned implementation of DreamerV3 with harmonious loss, as suggested by the authors in their articles.
+\subsection{TD-MPC2}\label{app:tdmpc2}
+Results for eight out of ten tasks from DeepMind Control Suite can be found at the official repository on GitHub, except Hopper Hop and Hopper Stand. We follow the official implementation of TD-MPC2~\citep{tdmpc2}, use the default hyperparameters, and select the default 5M parameters for the single task.
+\subsection{Simulus}\label{app:simulus}
+We follow the official implementation of Simulus~\citep{cohen2025simulus} and reproduce the results based on the default hyperparameters. We reproduce experiments on Atari 100K. 
+\subsection{DreamerV3+RSSM-OP}\label{app:dreamerrssmop}
+\begin{table}[!ht]
+    \centering
+            \caption{Game scores and human normalized mean score for DreamerV3+RSSM-OP on the 6 games from the Atari 100K. }
+    \begin{tabular}{lrrr}
+    \toprule
+        Game & EADream & DreamerV3+RSSM-OP & DreamerV3 \\ \midrule
+        Assault & \textbf{883.4} & 792.5   & 723.6 \\ 
+        Breakout & \textbf{71.8} & 20.8   & 26.9 \\ 
+        Gopher & \textbf{4415.8} & 5287.3  & 4074.9 \\ 
+        Krull & \textbf{8729.6} & 7612.1   & 7796.6 \\ 
+        Ms Pacman & 1580.7 & 1429.3   & \textbf{1813.3} \\ 
+        Up N Down & \textbf{28408.2} & 20696.9   & 20183.2 \\ \midrule
+        \textbf{Mean} ($\uparrow$) & \textbf{2.501} & 1.951   & 1.901 \\ \bottomrule
+    \end{tabular}
+    \label{tab:rssmopdream}
+\end{table}
+
+\newpage
+\section{Hyperparameter analysis}
+In terms of practical effort, tuning the additional hyperparameters required only a small number of validation runs on 6 Atari games that we used in our ablation studies: \textit{Assault, Breakout, Gopher, Krull, Ms Pacman, and Up N Down}. Compared to previous work, such as DreamerV3~\citep{hafner2025dreamerv3}, which tunes the base world model across many hyperparameter settings, this cost is relatively minor. In our experiment, once a reasonable default for the hyperparameters is chosen on these 6 Atari games, the values of the hyperparameters transfer well to tasks across DMC, Craftax, and DMC-GB2.
+
+We posit that a universally applicable configuration exists for diverse scenarios. We use the default values of $C_I=16$ and $\omega=0.5$ for all experiments across benchmarks. As shown in Tables~\ref{tab:CIhyper} and~\ref{tab:whyper}, our EADream consistently outperforms DreamerV3 even if the hyperparameters introduced by our method change significantly.
+\begin{table}[!ht]
+    \centering
+        \caption{Game scores and human normalized mean score for different values of $C_I$ on the 6 games from the Atari 100K. }
+    \begin{tabular}{lrrrr}
+
+    \toprule
+        Game & EADream ($C_I=8$) & EADream ($C_I=16$) & EADream ($C_I=32$) & DreamerV3\\ \midrule
+        Assault & 781.5 & \textbf{883.4} & 821.1 & 723.6 \\ 
+        Breakout & 43.2 & \textbf{71.8} & 23.1 & 26.9 \\ 
+        Gopher & 2997.1 & \textbf{4415.8} & 3316.5 & 4074.9 \\ 
+        Krull & 7043.0 & \textbf{8729.6} & 7575.8 & 7796.6 \\ 
+        Ms Pacman & 1568.6 & 1580.7 & 1566.5 & 1813.3 \\ 
+        Up N Down & 38616.1 & 28408.2 & \textbf{42507.2} & 20183.2 \\ \midrule
+       \textbf{Mean} ($\uparrow$) & 2.082 & \textbf{2.501} & 2.144 & 1.901 \\ 
+\bottomrule
+    \end{tabular}
+\label{tab:CIhyper}
+\end{table}
+\begin{table}[!ht]
+    \centering
+        \caption{Game scores and human normalized mean score for different values of $\omega$ on the 6 games from the Atari 100K.}
+    \begin{tabular}{lrrrr}
+
+    \toprule
+        Game & EADream ($\omega=0$)& EADream ($\omega=0.5$)& EADream ($\omega=1$)& DreamerV3\\ \midrule
+Assault & 942.8 & \textbf{883.4} & 639.1 & 723.6 \\ 
+Breakout & 49.2 & \textbf{71.8} & 16.3 & 26.9 \\ 
+Gopher & 3741.1 & \textbf{4415.8} & 2118.7 & 4074.9 \\ 
+Krull & 8244.2 & 8729.6& \textbf{8759.5}& 7796.6 \\ 
+Ms Pacman & 1751.3 & 1580.7 & \textbf{2027.8}& \textbf{1813.3} \\ 
+Up N Down & 19499.0 & 28408.2 & \textbf{37913.0}& 20183.2 \\
+\midrule
+\textbf{Mean} ($\uparrow$) & 2.132 & \textbf{2.501} & 2.081 & 1.901 \\ 
+\bottomrule
+    \end{tabular}
+    \label{tab:whyper}
+\end{table}
+\newpage
+\section{Atari 1M}
+In this section, we investigate data scaling properties of the EAWM by increasing the number of interactions from 100K to 1M.  To our surprise, our EADream performs much better than DreamerV3, as shown in Table~\ref{tab:atari1M}. This result demonstrates that EAWM could be beyond the sample-efficient regime.
+\begin{table}[htbp!]
+    \centering
+    \caption{Game scores and human normalized aggregate metrics on the Atari 1M. We highlight the highest and the second highest scores among all baselines in bold and with underscores, respectively. The results of DreamerV3(1M) are obtained from the official data of DreamerV3~\citep{hafner2025dreamerv3}, where the agent was trained with a budget of 200M environment steps. }
+\resizebox{\linewidth}{!}{
+\label{tab:atari1M}
+\begin{tabular}{lrrrrr} 
+\toprule
+
+Game&    Random&Human
+&  Ours(100K)& DreamerV3(1M)&Ours(1M) \\ \midrule
+Alien & 227.8&7127.7&776.4&\textbf{1978.2}&\underline{1550.2}\\ 
+Amidar&5.8&1719.5&144.2&\underline{265.5}&\textbf{672.8}\\ 
+Assault&222.4&742.0&883.4&\underline{1949.1} &\textbf{3369.2}\\
+Asterix&210.0&8503.3&1096.9&\underline{2917.3}&\textbf{6605.5}\\
+BankHeist&14.2&753.1&\underline{742.6}&569.5&\textbf{1272.5}\\ 
+BattleZone&2360.0&37187.5&\underline{13372.0}&5261.8&\textbf{39070.0}\\
+Boxing&0.1&12.1&85.4&\textbf{96.6}&\underline{93.6} \\ 
+Breakout&1.7&30.5&\underline{71.8}&25.1&\textbf{416.8}\\ 
+ChopperCommand&811.0&7387.8&\underline{904.0}&\textbf{4442.8}&647.0\\ 
+CrazyClimber&10780.5&35829.4&89038.6&\underline{108468.5}&\textbf{112524.0}\\
+DemonAttack&152.1&1971.0&152.2&\underline{644.4}&\textbf{2323.8}\\
+Freeway& 0.0&29.6&0.0&\underline{7.9} &\textbf{34.0}\\ 
+Frostbite&65.2&4334.7&692.6&\underline{3741.9}&\textbf{3989.1}\\ 
+Gopher&257.6&2412.5&4415.8&\underline{14935.7}&\textbf{83756.6}\\ 
+Hero&1027.0&30826.4&8801.8&\underline{13600.5}&\textbf{20564.1}\\ 
+Jamesbond&29.0&302.8&337.2&\underline{465.6}&\textbf{688.5}\\ 
+Kangaroo&52.0&3035.0&3875.6&\textbf{5432.7} &\underline{5079.0}\\ 
+Krull&1598.0&2665.5&8729.6&\textbf{13389.3}&\underline{11534.0}\\ 
+KungFuMaster&258.5&22736.3&23434.6&\underline{35395.8}&\textbf{46526.0}\\ 
+MsPacman&307.3&6951.6&1580.7&\underline{3165.6}&\textbf{3449.9}\\ 
+Pong&-20.7&14.6&\underline{20.1}& 9.4 &\textbf{21.0}\\ 
+PrivateEye&24.9&69571.3&-472.5&\underline{882.4}&\textbf{5595.0}\\Qbert&163.9&13455.0&1664.4&\underline{5006.7}&\textbf{14411.0}\\ 
+RoadRunner&11.5&7845.0&12518.6&\textbf{21404.0}&\underline{19359.0}\\ 
+Seaquest&68.4&42054.7&557.9&\underline{1580.6}&\textbf{2387.8}\\ 
+UpNDown&533.4&11693.2&28408.2&\underline{115045.3}&\textbf{416219.0} \\ \midrule
+\#Superhuman($\uparrow$)& 0&N/A&12&10&\textbf{17}\\ 
+Mean($\uparrow$)&0.0&1.000& 1.290 &2.213 &\textbf{5.273}\\ 
+Median($\uparrow$)&0.0&1.000&0.651&\underline{0.782}&\textbf{1.188}\\
+\bottomrule\end{tabular}
+}
+\end{table}
+\newpage
+\section{Extended results on DeepMind Control}\label{app:dmcv20task}
+For a more comprehensive evaluation of EAWM, we conducted an extensive experiment on all 20 tasks from the DeepMind Control Suite. As demonstrated in Table \ref{tab:dmcv20task}, EAWM has set a state-of-the-art result on the DeepMind Control Suite. Moreover, EAWM achieves the highest scores on half of the tasks among the baselines and performs consistently well.
+\begin{table}[htbp!]
+\centering
+\caption{Scores achieved for all 20 tasks from DeepMind Control Suite with a budget of 500K interactions. We highlight the highest and the second highest scores among all baselines in bold and with underscores, respectively.}    \label{tab:dmcv20task}
+\begin{tabular}{lccccc}
+\toprule
+Task&  CURL&
+DrQ-v2&DreamerV3&  TD-MPC2&EADream (Ours)\\ \midrule
+Acrobot Swingup&5.1 &128.4 &210.0 & \underline{241.3} &\textbf{452.1} \\
+Cartpole Balance&  979.0 &991.5 &\underline{996.4} & 993.0 &\textbf{999.4} \\
+Cartpole Balance Sparse&  981.0 &996.2 &\textbf{1000.0} & \textbf{1000.0} &\textbf{1000.0} \\
+Cartpole Swingup&  762.7 &\underline{858.9} &819.1 & 831.0 &\textbf{871.4} \\
+Cartpole Swingup Sparse&  236.2 &706.9 &792.9& \underline{790.0} &\textbf{825.8}  \\
+Cheetah Run&  474.3 &691.0 &\underline{728.7}& 537.3 &\textbf{874.3}\\
+Cup Catch&  965.5 &931.8 &\underline{957.1} & 917.5 &\textbf{966.9}\\
+Finger Spin&  877.1 &846.7 &\underline{818.5} & \textbf{984.9} &596.7 \\
+Finger Turn Easy&338.0&448.4&787.7&\underline{820.8}&\textbf{916.6}\\
+Finger Turn Hard&215.6&220.0&810.8&\underline{865.6}&\textbf{921.5}\\
+ Hopper Hop& 152.5 & 189.9 & \textbf{369.6} & 267.6 &\underline{311.5} \\
+ Hopper Stand& 786.8 & 893.0 & \underline{900.6} & 790.3 &\textbf{926.2}\\
+ Pendulum Swingup& 376.4 & \textbf{839.7} & 806.3 & 832.6&\underline{835.0} \\
+ Quadruped Run& 141.5 & \underline{407.0} & 352.3 & 283.1&\textbf{648.7}\\
+ Quadruped Walk& 123.7 & \textbf{660.3} & 352.6 & 323.5&\underline{580.3} \\
+ Reacher Easy& 609.3 & 910.2 & 898.9 & \textbf{982.2} &\underline{937.7}\\
+ Reacher Hard& 400.2 & 572.9 & 499.2 &\textbf{909.6}&\underline{654.9}\\
+ Walker Run& 376.2 & 517.1 & \underline{757.8} & 671.9&\textbf{784.8} \\
+ Walker Stand& 463.5 & \underline{974.1} & \textbf{976.7} & 878.1&966.6\\
+ Walker Walk& 828.8 & 762.9 & \textbf{955.8} & 939.6&\underline{942.6}\\
+\midrule
+Mean($\uparrow$) & 504.7 & 677.4 & 739.6 & \underline{743.0} &\textbf{800.5} \\
+Median($\uparrow$)& 431.8 & 734.9 & 808.5 & \underline{831.8}&\textbf{872.8} \\
+\bottomrule
+    \end{tabular}
+\end{table}
+
+\newpage
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{DMC-GB2}\label{app:dmcgb2}
+DMC-GB2~\citep{almuzairee2024dmcgb2} provides various test environments that are visually distinct from the training environment, as shown in Figure~\ref{fig:cheetah_dmcgb2}, and challenges RL agents to the ability of visual generalization. Algorithms such as SVEA~\citep{hansen2021svea} and SADA~\citep{almuzairee2024dmcgb2} are specifically designed for this setting and require paired original–augmented images. In contrast, EADream is applied to DMC-GB2 directly, without any modifications during migration from DeepMind Control, and is trained under fixed hyperparameters across five random seeds. Besides DreamerV3~\citep{hafner2025dreamerv3}, we compare against DyMoDreamer~\citep{zhang25dymodreamer}, a world model architecture that exploits temporal information via frame differences. As shown in~\cref{tab:color_hard,tab:video_hard,tab:color_video_hard}, EADream even slightly outperforms SADA, the state-of-the-art method tailored for this benchmark—an outcome that exceeds our expectations. We attribute this generalization ability to our Generic Event Segmentor (GES), which can capture event structures and filter out irrelevant events. Unlike purely reconstruction-driven objectives, which tend to overfit to pixel-level variations, GES focuses on changes that correspond to meaningful dynamics in the environment. This enables EAWM to disregard spurious fluctuations in the background—such as texture shifts, lighting changes, or irrelevant object motions—that do not alter the underlying task. By emphasizing task-relevant kinetic features, the model learns to prioritize interactions that matter for control, such as the movement of the agent’s body or objects critical to task success. As a result, EAWM demonstrates robust visual generalization on DMC-GB2, suggesting strong potential for transfer to broader environments and real-world applications where background distractors are pervasive.
+
+\begin{figure}[htbp!]
+    \begin{center}
+    \includegraphics[width=1.0\linewidth]{figures/cheetah_dmcgb2.png}
+    \end{center}
+    \caption{Snapshots of the Cheetah Run task in DMC-GB2~\citep{almuzairee2024dmcgb2}. The test environments consist of Color Easy, Color Hard, Video Easy, Video Hard, Color Video Easy, and Color Video Hard (from left to right). Color refers to environments with randomized colors, while Video refers to the substitution of the original background for video from natural environments. 
+    \label{fig:cheetah_dmcgb2}}
+\end{figure}
+\begin{table}[htbp!]
+\centering
+\caption{Scores achieved in Color Hard test environments.}\label{tab:color_hard}
+\begin{tabular}{lcccccc}
+\toprule
+Task&  DrQ&SVEA&SADA &DreamerV3& DyMoDreamer &EADream (Ours)\\ \midrule
+Cartpole Swingup&441&478&\underline{716} &432 &495&\textbf{774} \\
+Cheetah Run&  178&133&239 &417 &\textbf{593}&\underline{567} \\
+Cup Catch&  520&779&\textbf{961} &93&175&\underline{914} \\
+Finger Spin&  466&\underline{802}&\textbf{868}&218 &681 &576 \\
+Walker Stand&  527&861&963 &957& \textbf{969}&\underline{964} \\
+Walker Walk&  265&667&\textbf{825} &617 &\underline{766} &705\\
+\midrule
+ Mean($\uparrow$)& 400 & 620& \textbf{762}  &456 &613&\underline{750}\\
+ \bottomrule
+ \end{tabular}
+    
+\end{table}
+
+\begin{table}[htbp!]
+\centering
+\caption{Scores achieved in Video Hard test environments.}\label{tab:video_hard}
+\begin{tabular}{lcccccc}
+\toprule
+Task&  DrQ&SVEA&SADA& DreamerV3 & DyMoDreamer &EADream (Ours)\\ \midrule
+Cartpole Swingup&98&259&\underline{363}& 296 &138  &\textbf{449} \\
+Cheetah Run&  25&28&82& \underline{228} &127&\textbf{240} \\
+Cup Catch&  111&\underline{416}&\textbf{662}& 53 & 92&288 \\
+Finger Spin&  7&263&\textbf{566}& 99 & 205 &\underline{400} \\
+Walker Stand&  154&429&702& 816 & \underline{809}&\textbf{872} \\
+Walker Walk&  36&264&270& 569 &\textbf{664}&\underline{613} \\
+\midrule
+ Mean($\uparrow$)& 72 & 277 & \underline{441} & 343 & 339&\textbf{477} 
+\\
+  \bottomrule
+    \end{tabular}
+    
+\end{table}
+\begin{table}[!t]
+\centering
+\caption{Scores achieved in Color Video Hard environments.}\label{tab:color_video_hard}
+\begin{tabular}{lcccccc}
+\toprule
+Task&  DrQ&
+SVEA&SADA& DreamerV3& DyMoDreamer &EADream (Ours)\\ \midrule
+Cartpole Swingup&94&294&\underline{426}& 338 &137  &\textbf{437} \\
+Cheetah Run&  26&44&99& \underline{435} & 356 &\textbf{531} \\
+Cup Catch&  122&484&\textbf{697}& 16 & 87 &\underline{573} \\
+Finger Spin&  2&307&\textbf{633}& 63 & 149 &\underline{398} \\
+Walker Stand&  170&659&906& \underline{946} &837 &\textbf{952} \\
+Walker Walk&  42&421&\underline{686}& 614 & \textbf{778} &648 \\
+\midrule
+ Mean($\uparrow$)& 76 & 368 & \underline{575} & 402 &391 &\textbf{590} \\
+ \bottomrule
+    \end{tabular}
+    
+\end{table}
+\clearpage
+\section{Additional Results on Atari 100K}\label{app:atariresadd}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1\linewidth]{figures/aggregates.pdf}
+    \end{center}
+    \caption{Mean, median, and inter-quantile mean (IQM) human-normalized scores and the optimality gap~\citep{agarwal2021metric} with 95\% stratified bootstrap confidence intervals on the Atari 100K benchmark.}
+    \label{fig:atari100K_aggregates}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=0.55\linewidth]{figures/performance_profile.pdf}
+    \end{center}
+    \caption{Performance profiles~\citep{agarwal2021metric}. The curve of each algorithm shows the proportion of runs in which human-normalized scores are greater than the given score threshold.}
+    \label{atari100K_performance_profile}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=0.55\linewidth]{figures/probability_of_improvement.pdf}
+    \end{center}
+    \caption{Each row represents the probability of improvement~\citep{agarwal2021metric} that our algorithm outperforms the corresponding baseline in a randomly selected task from all tasks with 95\% stratified bootstrap confidence intervals.}
+    \label{atari100K_probability_of_improvement}
+\end{figure}
+\newpage
+\section{Atari 100K Curves}\label{app:ataricurves}
+\subsection{EADream}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/atari100Kdreamcurves.pdf}
+    \end{center}
+    \caption{Training curves of EADream, DreamerV3, and HarmonyDream on the Atari 100K benchmark. 100K interaction data amounts to 400K frames.}
+    \label{fig:atari100Kdreamcurves}
+\end{figure}
+\newpage
+\subsection{EASimulus}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/atari100KSimuluscurves.pdf}
+    \end{center}
+    \caption{Training curves of EASimulus and Simulus on the Atari 100K benchmark. 100K interaction data amounts to 400K frames.}
+    \label{fig:atari100Ksimuluscurves}
+\end{figure}
+\newpage
+\section{DeepMind Control 500K Curves}\label{app:dmccurves}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/dmccurves.pdf}
+    \end{center}
+    \caption{Training curves of EADream and TD-MPC2 on the challenging tasks from DeepMind Control. 1M frames corresponds to 500K interaction data. }
+    \label{fig:dmccurves}
+\end{figure}
+\section{Computational Resources}\label{app:computation}
+\textbf{EADream} Experiments of EADream on Atari 100K were conducted with NVIDIA V100 32GB GPUs. Training on Atari 100K, with three tasks running on the same GPU in parallel, took about 1.2 days, resulting in an average of 0.4 days per environment (+11\% more than DreamerV3). Experiments on DMC were conducted with NVIDIA GeForce RTX 4090 24GB GPUs. Training on DMC, with three
+tasks running on the same GPU in parallel, took 1.8 days, resulting in an average of 0.6 days per
+environment (+13\% more than DreamerV3). On V100 GPUs, training a baseline DreamerV3 on DMC-GB2 cost us 2.3 days, while training an EADream model cost us 2.6 days.
+
+\textbf{EASimulus} Our experimental evaluations of Simulus were finished on NVIDIA GeForce RTX 4090 24GB GPUs. Training a baseline Simulus model on Atari 100K and Craftax 1M required approximately 0.7 day and 6 days per task, respectively. Compared to the training cost of our EASimulus (on Atari 100K and Craftax 1M, approximately 0.8 day and 7 days per task, respectively). 
+
+\section{Visualizations }
+\subsection{Atari 100K}
+\label{app:visualatari}
+We visualize the predictions of observations by our EAWM compared to pretrained video generation models. Since existing models were not pre-trained with low-resolution images, we resize images to $512\times512$ as inputs for pre-trained video generation models. We tried several pre-trained video generation models ~\citep{blattmann2023stable,esser2024sd3} to generate future frames conditioned on the past frames and proper prompts, among which the best results are selected. As shown in Figure~\ref{fig:breakout} and Figure~\ref{fig:pong}, the pre-trained model often misses the moving patterns of small targets, while our EAWM can make fine-grained predictions of future frames.
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/breakout.pdf}
+    \end{center}
+    \caption{Comparison of predicted frames for the game Breakout by our EAWM and pretrained diffusion models. Notably, at time $t=11$, EAWM succeeds in predicting the change of score from 5 to 6 in the upper part of the frame and the color change of the tiny ball. However, the pre-trained Stable Diffusion model even misses information about the tiny ball at time $t=51$.}
+    \label{fig:breakout}
+    
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/pong.pdf}
+    \end{center}
+    \caption{Comparison of predicted frames for the game Pong by EAWM and pretrained diffusion models. EAWM succeeds in predicting the change of score from 3 to 4 in the upper part of the frame at time $t=11$ and has a more accurate estimation of the moving tiny objects than the pre-trained diffusion model.}
+    \label{fig:pong}
+\end{figure}
+\newpage
+\subsection{DMC-GB2}
+We provide empirical evidence to support that observation prediction is much harder to generalize to unseen environments than event prediction on DMC-GB2~\citep{almuzairee2024dmcgb2}. As shown in ~\cref{fig:cup_catch_train_9,fig:cup_catch_train_dreamerv3_9,fig:cup_catch_train_dymodreamer_9}, EAWM, DreamerV3~\citep{hafner2023mastering}, and DyMoDreamer~\citep{zhang25dymodreamer} make satisfactory future predictions during training. However, the observation prediction by these models fails in the unseen test environments. We observe that event prediction generalizes well to unseen test environments where the background may be changing continuously. In addition, these results provide a reasonable rationale for the excellent performance of EADream on DMC-GB2.
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cup_catch_train_9.pdf}
+    \end{center}
+    \caption{Predictions in training environments of \textit{Cup Catch} by EADream at imagination step 9.} 
+    \label{fig:cup_catch_train_9}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cup_catch_train_dremearv3_9.pdf}
+    \end{center}
+    \caption{Predictions in training environments of \textit{Cup Catch} by DreamerV3 at imagination step 9.}
+    \label{fig:cup_catch_train_dreamerv3_9}
+\end{figure}
+
+
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cup_catch_train_dymodreamer_9.pdf}
+    \end{center}
+    \caption{Predictions in training environments of \textit{Cup Catch} by DyMoDreamer at imagination step 9. Given a predefined threshold $\epsilon$, DyMoDreamer defines a mask $\textbf{M}_t$ for the current observation $\textbf{o}_t$, where each element $M_{t,h,w,c}=1$ if $\Vert o_{t,h,w,c}- o_{t-1,h,w,c}\Vert_2 > \epsilon.$ Then, masked images are generated via $\textbf{M}_t\cdot \textbf{o}_t$ and encoded to obtain dynamic features. }
+
+    \label{fig:cup_catch_train_dymodreamer_9}
+\end{figure}
+
+
+
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cup_catch_eval_9.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cup Catch} by EADream at imagination step 9. }
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cup_catch_eval_dremearv3_9.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cup Catch} by DreamerV3 at imagination step 9.}
+    \label{fig:cup_catch_eval_dremearv3_9}
+\end{figure}
+
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cup_catch_eval_dymodreamer_9.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cup Catch} by DyMoDreamer at imagination step 9. Masked images proposed by DyMoDreamer fail to produce sparse dynamic features in environments where the background is changing.} 
+    \label{fig:cup_catch_eval_dymodreamer_9}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cartpole_swingup_3.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cartpole Swingup} by EADream at imagination step 3.}
+    \label{fig:cartpole_swingup_3}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cartpole_swingup_33.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cartpole Swingup} by EADream at imagination step 33.}
+    \label{fig:cartpole_swingup_33}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cartpole_swingup_63.pdf}
+    \end{center}
+    \caption{Predictions in test environments of \textit{Cartpole Swingup} by EADream at imagination step 63.}
+    \label{fig:cartpole_swingup_63}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cheetah_run_3.pdf}
+    \end{center}
+    \caption{Predictions in test environments of \textit{Cheetah Run} by EADream at imagination step 3.}
+    \label{fig:cheetah_run-3}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cheetah_run_33.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cheetah Run} by EADream at imagination step 33.}
+    \label{fig:cheetah_run-33}
+\end{figure}
+\begin{figure}[htbp!]
+    \begin{center}
+    %\framebox[4.0in]{$\;$}
+    \includegraphics[width=1.0\linewidth]{figures/cheetah_run_63.pdf}
+    \end{center}
+    \caption{Predictions in unseen test environments of \textit{Cheetah Run} by EADream at imagination step 63.}
+    \label{fig:cheetah_run-63}
+\end{figure}
+\newpage
+\section{Use of Large Language Models}
+This paper made limited use of large language models (LLMs) as general-purpose writing and editing assistants. Specifically, GPT-5-thinking was used to help refine the clarity, conciseness, and flow of certain sections and to polish technical descriptions for readability. All research ideas, experiments, analyses, and results presented in this paper were conceived, designed, and executed entirely by the authors without assistance from LLMs. The LLM did not contribute to the novelty of the method, experimental design, or interpretation of results, and was not used to generate figures, code, or data.  
+\end{document}

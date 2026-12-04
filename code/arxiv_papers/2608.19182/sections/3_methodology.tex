@@ -1,0 +1,136 @@
+\section{Methodology}
+
+We propose a framework for pretraining foundational dexterity on a generic task objective and post-training for contact-rich downstream tasks as outlined in Fig.~\ref{fig:adept-overview}. Our approach consists of three stages: (1) pretraining a dexterous policy in simulation on a generic object manipulation task, (2) transferring the pretrained behavior through distillation and adapting through massively parallel on-policy RL post-training while preventing catastrophic forgetting through stable policy updates, and (3) teacher-student distillation using a task specialist teacher distilled into a stereo RGB vision-based student that can be zero-shot deployed in the real-world. 
+
+% \todo{Is this sentence necessary I wonder? The next one is very clear.}We distinguish these phases by the nature of interaction: pretraining focuses on arm-hand-object manipulation, while downstream adaptation introduces arm-hand-object-environment interactions required for downstream task completion.
+
+\begin{figure}[h]
+\centering
+  \includegraphics[width=\textwidth]{figures/adept_overview_aug_12.pdf}
+  \caption{\textbf{ADEPT Overview.} (1) Pre-train $(\pi_{\mathrm{pre}}, V_{\mathrm{pre}})$ via PPO on a generic reposing task. (2) Post-train into $(\pi_{\mathrm{post}}, V_{\mathrm{post}})$ for the downstream contact-rich task via BC distillation, frozen actor critic warm-up, and conservative PPO. (3) Distill $\pi_{\mathrm{post}}$ into a perceptive (vision or visuo-tactile) student $\pi_\text{student}$. (4) Deploy $\pi_\text{student}$ zero-shot on the real robot.}
+  % \caption{ADEPT Overview. (1) ADEPT pre-trains on generic object reposing to obtain  
+  % BC actor distillation resolves the observation-space mismatch between pretraining and downstream tasks, critic warm-up recalibrates value estimates under the new reward before policy optimization begins, and conservative PPO updates prevent rapid policy drift during early on-policy learning when both actor and critic remain poorly adapted.}
+  \label{fig:adept-overview}
+\end{figure}
+
+\subsection{Problem Formulation}
+\label{sec:problem_formulation}
+
+We cast dexterous manipulation as a discrete-time Markov decision process (MDP) $\mathcal{M} = (\mathcal{S}, \mathcal{A}, p, r, \gamma)$ with continuous state space $\mathcal{S}$, action space $\mathcal{A} = [-1, 1]^{n_q}$ ($n_q = 23$ for Kuka-Allegro, $29$ for Flexiv-Sharpa), transition dynamics $p$, scalar reward $r$, and discount factor $\gamma$. We learn a stochastic policy $\pi_\theta(a_t \mid o_t)$ that maximizes the expected discounted return $J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta} \left[ \sum_{t=0}^{T} \gamma^t r(s_t, a_t) \right]$ via PPO~\cite{ppo} with an asymmetric actor-critic. ADEPT operates over two MDPs $\mathcal{M}_{\mathrm{pre}}$ and $\mathcal{M}_{\mathrm{post}}$ for the pretraining (Sec.~\ref{sec:pretraining}) and post-training (Sec.~\ref{sec:posttraining}) tasks respectively. They share the action space $\mathcal{A}$ but differ in observation space, dynamics, and reward. $o^{\mathrm{post}}$ adds task-specific receptacle pose $\mathbf{p}_{\mathrm{rec}}$ and contact forces $\mathbf{f}_{\mathrm{or}}$ while removing explicit object pose input from $o^{\mathrm{pre}}$ to reduce the observation gap for sim-to-real transfer (Tabs.~\ref{tab:obs-layout-v2} and
+\ref{tab:obs-layout-rizon-sharpa} in Appx.~\ref{appx:obstable}). We first solve $\mathcal{M}_{\mathrm{pre}}$ with PPO to obtain $(\pi_{\mathrm{pre}}, V_{\mathrm{pre}})$, then BC distill $\pi_{\mathrm{pre}}$ into a new downstream actor and learn $(\pi_{\mathrm{post}}, V_{\mathrm{post}})$ on $\mathcal{M}_{\mathrm{post}}$ through structured post-training. 
+
+% \textcolor{blue}{Should we talk about student obs?}
+
+% ─────────────────────────────────────────────────────────────────────
+% Previous (longer) Problem Formulation. Hidden from compiled output
+% but preserved so existing Overleaf comments stay attached to the
+% original source text.
+\iffalse
+We cast dexterous manipulation as a discrete-time Markov decision process (MDP) $\mathcal{M} = (\mathcal{S}, \mathcal{A}, p, r, \gamma)$ with continuous state space $\mathcal{S}$, continuous action space $\mathcal{A} = [-1, 1]^{n_q}$ (with $n_q = 23$ for the KUKA-iiwa7 + Allegro arm--hand system; the action's interpretation as a relative Cspace target is detailed in Sec.~\ref{sec:cspace_fabrics}), simulator-implemented transition dynamics $p(s_{t+1} \mid s_t, a_t)$, scalar reward $r(s_t, a_t)$, and discount factor $\gamma \in [0, 1)$. We seek a stochastic policy $\pi_\theta(a_t \mid s_t)$ parameterized by $\theta$ that maximizes the expected discounted return $J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta} \left[ \sum_{t=0}^{T} \gamma^t r(s_t, a_t) \right]$, which we optimize with Proximal Policy Optimization (PPO)~\cite{ppo} using an asymmetric actor--critic setup: the policy $\pi_\theta(a_t \mid o_t)$ consumes only observations $o_t$ available at deployment, while the value function $V_\phi(s_t)$ has access to privileged simulator state during training (see Appx.~\ref{appx:fabric_setup} and Table~\ref{tab:obs-layout-v2} for the per-stage observation layouts). Both the post-training transfer step and the vision distillation step additionally pose supervised imitation problems: given a teacher policy $\pi_T$, the student $\pi_\theta$ is trained to match the teacher's action distribution via a behavior-cloning loss, optionally combined with the PPO objective above.
+
+ADEPT specifically operates over two MDPs that share the same robot embodiment and action space $\mathcal{A}$ but differ in observation space, transition dynamics, and reward: a pretraining MDP $\mathcal{M}_{\mathrm{pre}} = (\mathcal{S}_{\mathrm{pre}}, \mathcal{A}, p_{\mathrm{pre}}, r_{\mathrm{pre}}, \gamma)$ for the generic object reposing task (Sec.~\ref{sec:pretraining}), and a post-training MDP $\mathcal{M}_{\mathrm{post}} = (\mathcal{S}_{\mathrm{post}}, \mathcal{A}, p_{\mathrm{post}}, r_{\mathrm{post}}, \gamma)$ for a contact-rich downstream task (Sec.~\ref{sec:posttraining}). The shared action space $\mathcal{A}$ lets a policy trained on $\mathcal{M}_{\mathrm{pre}}$ be directly evaluated and adapted on $\mathcal{M}_{\mathrm{post}}$ without re-mapping. The post-training observation space typically extends the pretraining one with task-specific signals such as receptacle pose and object--receptacle contact force, and the rewards $r_{\mathrm{pre}}$ and $r_{\mathrm{post}}$ encode different objectives at different scales. We first solve $\mathcal{M}_{\mathrm{pre}}$ to obtain a pretrained policy $\pi_{\mathrm{pre}}$, then use it as the initialization for solving $\mathcal{M}_{\mathrm{post}}$ via the structured post-training procedure of Sec.~\ref{sec:posttraining}, which is designed to preserve $\pi_{\mathrm{pre}}$'s pretrained behaviors while adapting to $r_{\mathrm{post}}$.
+\fi
+
+
+% \textcolor{blue}{(viewing a subset of a full manipulation task as an object-centric re-posing task.)}
+
+\subsection{Pre-Training Foundational Dexterity}
+\label{sec:pretraining}
+% \textbf{Pretraining with Generic Dexterity Tasks.}
+We pretrain a dexterous teacher actor-critic with PPO on a generic object reposing task designed to instill broad manipulation capabilities. At each episode, one of 16 primitive shapes (cylinders, cuboids, spheres, cones) at a randomized scale is spawned on the table, and the policy must execute a full sequence of reaching, grasping, lifting, in-hand reorientation, transporting, and reposing the object to a sampled target goal pose. Automatic domain randomization (ADR)~\cite{solvingrubikscube, dextreme} advances goals and environmental complexity as success improves, including annealing gravity from $0$ to $-9.81$\,m/s$^2$. Population-Based Training (PBT)~\cite{pbt, dexpbt} searches PPO hyperparameters (Appx.~\ref{appx:pbt}). This setup encourages the emergence of reusable dexterous skills (precise grasps, coordinated finger motion, and in-hand reorientation across varied object geometries and scales), yielding foundational dexterity that solves the reposing segment of downstream tasks in a zero-shot manner (Tab.~\ref{tab:zeroshot_adr_levels}). Refer to Appx.~\ref{appx:reposingmdp} for the full task specification, observation space, and reward function. Note that we use object point clouds to represent objects, which has shown better zero-shot generalization for downstream tasks. At $1.2$ million environment transitions per second and a $60$\,Hz control frequency, approximately $100$ hours of Flexiv-Sharpa pretraining and $25$ hours of Kuka-Allegro pretraining correspond to $228$ and $57$ years of aggregate simulated robot experience, respectively (Appx.~\ref{appx:pbt}).
+
+% \textcolor{blue}{TODO: Also explain how certain design choices of the observation space enable this generalization for zero-shot downstream task solving. Like using on-surface pointclouds of the object geometries}
+
+% ─────────────────────────────────────────────────────────────────────
+% Previous two paragraphs (merged into the single paragraph above).
+% Hidden from the compiled output but preserved so existing Overleaf
+% comments remain attached to the original source text.
+\iffalse
+\textbf{Pretraining with Generic Dexterity Tasks.} We pretrain a dexterous policy using PPO on a generic object re-posing task designed to instill broad manipulation capabilities. In this task, a primitive object is spawned on a table and requires arm-hand coordination that can execute a full sequence of reaching, grasping, lifting, in-hand reorientation, and transporting to a sampled target goal pose. Similar to~\cite{solvingrubikscube, dextreme}, we adopt Automatic Domain Randomization (ADR) for training our teacher actor-critic. ADR serves as an online learning curriculum that adds task and environmental complexity as the agent's ability to solve the task improves. The task requires coordinated control of an arm and a multi-fingered hand to achieve object-centric objectives, such as controlling the pose of an object in-hand. This setup encourages the emergence of reusable skills, including dexterous grasps and coordinated finger motion for hand-object interaction. The resulting policy serves as a foundational dexterity model, providing a strong initialization for downstream manipulation tasks often demonstrated by its ability to solve parts of these tasks in a zero-shot manner.
+
+We use Population-based training (PBT)~\cite{pbt, dexpbt} to train the object reposing policy with gravity annealing using 16 primitive objects (cylinders, cuboids, spheres, cones) at different scales. Refer to Appx.~\ref{appx:reposingmdp} for more training details, state spaces, and reward functions of the task.
+\fi
+
+% gravity. fabrics damping. obj2goal sharpness.  
+%First train on reorientation task with gravity annealing ADR with diverse primitive object geometries at different physical properties and scale.
+% How do we make sure that the policy learns to use its fingers more actively than just relying on the arm for flipping an object upside-down?
+
+\subsection{Post-training Dexterous RL Specialists on Downstream Tasks}
+\label{sec:posttraining}
+
+\textbf{Challenges in Transferring Pretrained Dexterity.} Direct PPO fine-tuning rapidly degrades the pretrained policy: reposing success falls to $0\%$ within a few updates (Fig.~\ref{fig:post-training}, inset; Sec.~\ref{sec:sim-exp}). This collapse occurs even from a policy with strong zero-shot performance, indicating that the failure arises during training rather than from insufficient pretraining. We attribute this to a number of mismatches under the transfer learning setup: (1) change in task reward function, (2) extra observations that are only available in the downstream task (e.g. contact forces between object-receptacle and pose of the receptacle), (3) poor value or advantage estimates, and thus (4) large policy updates.
+
+\textbf{Structured RL Adaptation.} We frame downstream learning as layering new behaviors on top of the pretrained dexterous prior rather than relearning manipulation from scratch: each iteration of on-policy PPO is restricted to a local region of the pretrained policy space, so the policy retains core reaching, grasping, lifting, and reorientation skills while incorporating downstream task-specific observations $\mathbf{p}_{\mathrm{rec}}$ and $\mathbf{f}_{\mathrm{or}}$ and reward. Actor distillation transfers behavior to the new observation space, critic warm-up recalibrates value estimates, and conservative policy updates still allow downstream behavioral adaptation. 
+% rather than imposing an explicit KL regularization on the pretrained policy
+Concretely, we transfer the pretrained actor--critic $(\pi_{\mathrm{pre}}, V_{\mathrm{pre}})$ into the downstream task in three steps. \textbf{(1) BC actor distillation.} We distill $\pi_{\mathrm{pre}}$ into a new downstream actor $\pi_\text{post}$ with the downstream observation space using supervised imitation for 40k iterations. \textbf{(2) Critic warm-up.} With $\pi_\text{post}$ frozen, we train a fresh critic $V_\text{post}$ on its rollouts under the downstream reward for 20 PPO iterations ($\sim1$M environment steps per GPU with 4096 environments) before updating the actor. \textbf{(3) Conservative PPO.} We finally unfreeze $\pi_\text{post}$ and jointly update $(\pi_\text{post}, V_\text{post})$ with PPO using conservative updates 
+% (the actor learning rate drops from $1 \times 10^{-3}$ with a KL-adaptive schedule during pretraining to $1 \times 10^{-5}$ with a linear decay schedule during post-training, the PPO clip tightens from $\epsilon = 0.2$ to $\epsilon = 0.05$, and the critic learning rate is held at $5 \times 10^{-5}$ throughout)
+(actor LR 1e-3 $\to$ 1e-5 with linear decay, PPO clip $\epsilon$: $0.2 \to 0.05$, critic LR fixed at 5e-5).
+%, keeping the policy close to the pretrained behavior while incorporating task-specific improvements. 
+BC distillation (1) runs against the single ADR 20 goal pose on the goal path illustrated in Fig.~\ref{fig:fmb_task_layout} by grey spheres; critic warm-up (2) and conservative PPO (3) then train directly against the final insertion goal at ADR 50 while the remaining ADR randomizations anneal from level 20; training from scratch must follow the same curriculum from ADR 0. Controlled ablations (Tab.~\ref{tab:posttrain_ablation}) show that the reduced actor learning rate is what prevents collapse, while BC and critic warm-up improve success, stability, and adaptation speed; the tightened clip has little effect. Refer to Alg.~\ref{alg:bootstrap} for the full algorithm and Tab.~\ref{tab:training_hparams} in Appx.~\ref{appx:bootstrapalgorithms} for the training hyperparameters.
+
+\subsection{Teacher-Student Distillation}
+\label{sec:distillation}
+
+\textbf{Setup.} After RL post-training yields a state-based teacher for a contact-rich downstream task, we distill it into a deployable student that consumes only proprioception, fabric state, two RGB images, and, on the Flexiv-Sharpa embodiment, five per-finger tactile maps for zero-shot deployment (Tab.~\ref{tab:obs-layout-v2}, Appx.~\ref{appx:obstable}). With DAgger~\cite{dagger}, the teacher provides per-step action targets (mean and variance) over rollouts collected from the student in the same task environment, and the student uses an initially frozen pretrained ResNet backbone with a DextrAH-RGB-style~\cite{dextrahrgb} unfreeze schedule.
+
+\textbf{Auxiliary loss.} Precise insertion requires reliable perception of the peg's orientation, which action cloning does not explicitly supervise. Extending DextrAH-RGB's object-position loss~\cite{dextrahrgb}, we supervise a pose head that predicts the eight corners of the peg's tight bounding box from shared stereo features using simulation ground truth. The objective is $\mathcal{L} = \mathcal{L}_{\mathrm{BC}} + \mathcal{L}_{\mathrm{aux}}$ (Appx.~\ref{appx:distill_loss}).
+
+\textbf{Two-stage student curriculum.} Mirroring teacher pretraining and post-training, we use two distillation stages. (1) \textbf{Student pretraining via the reposing teacher.} We re-task the pretrained reposing teacher (Sec.~\ref{sec:pretraining}) to perform a perception-heavy surrogate of the downstream task: lifting and reorienting the peg to an upright pose at a fixed receptacle location. Distilled into the stereo RGB student, this teacher supplies grasping, lifting, and reorientation behavior, while $\mathcal{L}_{\mathrm{aux}}$ supervises the eight tight-bounding-box corners for peg pose perception. (2) \textbf{Distilling downstream task knowledge.} We initialize downstream distillation from the Stage-1 checkpoint and continue training against the post-trained insertion teacher, so contact-rich refinement builds on the student's learned perception and reposing skills.
+
+\textbf{Tactile perception for visuo-tactile students.} On Flexiv-Sharpa, the student receives images from all five fingertip tactile sensors. TacMap~\cite{tacmap} represents both simulated and calibrated real-sensor outputs as geometry-consistent penetration-depth maps, avoiding additional sim-to-real adaptation. From each depth map we derive a binary contact map by thresholding, encode both channels with a per-finger CNN shared across fingers, and spatially anchor the resulting features via SaTA-style~\cite{sata} FiLM conditioning on the fingertip position obtained via forward kinematics. The per-finger tactile embeddings are then fused with the stereo RGB and proprioception latents, giving the policy a spatially grounded view of hand-object contact. Full architecture and dimensions are in Appx.~\ref{appx:visuotactile_arch}.
+
+\textbf{Randomization.} Both distillation stages use aggressive domain randomization on physics, object perturbations via random wrenches, visual conditions (lighting, background, camera intrinsics and pose), and sensor noise on proprioception and contact signals. Refer to Appx.~\ref{appx:distill_randomization} for more details.
+% The randomization schedule is shared with the corresponding RL training stage so that the student sees the same environmental distribution that the teacher was trained on.
+
+% =====================================================================
+% Previously: \subsection{Large-Scale Robot Data Generation} and
+% \subsection{Distillation: Specialist to Generalist}. The
+% multi-task / DiT-LBM generalist direction is no longer pursued in this
+% paper; the content is preserved here as comments for reference.
+%
+% \subsection{Large-Scale Robot Data Generation}
+% \textbf{Expert Demos and Failure Recovery} We generate data
+%
+% \subsection{Distillation: Specialist to Generalist}
+% Distilling robot data generated using the specialists into Diffusion
+% Transformer DiT LBMs for multi-task training.
+% TODO: Can we do online multi-node multi-specialist single-generalist student distillation?
+% Perhaps it is good to test if distilling with the reorientation ckpt is useful as well.
+% Not only just downstream task specialists.
+% =====================================================================
+
+
+\subsection{Joint Configuration Space Geometric Fabrics}
+\label{sec:cspace_fabrics}
+
+% \todo{meta comment: in the abstract, this c-space GF comes first, but in your method it comes last. Ideally, we want to mirror the abstract here.}
+
+We place a geometric fabric~\cite{geometricfabrics} between the policy and the robot to enforce hardware constraints (joint limits, self- and environmental collision), provide a smooth second-order action prior for exploration, and use a shared low-level controller for simulation and deployment. It is a second-order system on configuration space, $\mathbf{M}_f(\mathbf{q}_f, \dot{\mathbf{q}}_f)\,\ddot{\mathbf{q}}_f + \mathbf{f}_f(\mathbf{q}_f, \dot{\mathbf{q}}_f) + \mathbf{f}_\pi(\mathbf{a}) = \mathbf{0}$, where $\mathbf{f}_f$ collects autonomous geometric and dissipative terms (collision and joint-limit repulsion, Cspace damping, speed control) and $\mathbf{f}_\pi(\mathbf{a})$ is the policy-driven forcing term. 
+% To support a broader range of behaviors such as in-hand reposing, finger gaiting, and contact-rich post-training tasks layered on top, comparing the closest prior works on fabric-guided dexterous grasping, DextrAH-G~\cite{dextrahg} and DextrAH-RGB~\cite{dextrahrgb}, we instead drive the fabric in the full joint configuration space: the policy outputs $\mathbf{a}_t \in [-1,1]^{n_q}$ with $n_q = 23$ for Kuka-Allegro, interpreted as per-joint relative deltas that we map to a Cspace target consumed by $\mathbf{f}_\pi$.
+To support behaviors such as in-hand reposing, finger gaiting, and contact-rich manipulation, we drive the fabric in the full joint configuration space: the policy outputs $\mathbf{a}_t \in [-1,1]^{n_q}$ ($n_q = 23$ for Kuka-Allegro, $29$ for Flexiv-Sharpa), interpreted as per-joint relative deltas that map to a Cspace target consumed by $\mathbf{f}_\pi$.
+This exposes all arm--hand joints to the policy while retaining the fabric's safety and stability guarantees~\cite{geometricfabrics}. The same fabric instance runs in simulation and on the real robot, reducing the controller gap. Full fabric components, the relative-target mapping, and the integration loop are deferred to Appx.~\ref{appx:fabric_setup}.
+
+% The closest prior works on fabric-guided dexterous grasping, DextrAH-G~\cite{dextrahg} and DextrAH-RGB~\cite{dextrahrgb}, use an $11$-D action consisting of a $6$-D palm pose target and a $5$-D PCA finger-coefficient target that ties the hand to a fixed basis of retargeted human grasps.
+
+% ─────────────────────────────────────────────────────────────────────
+% Previous (longer) §3.6. Detailed action mapping and deployment
+% parity moved into Appx.~\ref{appx:fabric_setup}. Hidden from the
+% compiled output but preserved so existing Overleaf comments remain
+% attached to the original source text.
+\iffalse
+We place a geometric fabric~\cite{geometricfabrics} between the policy and the robot to (i) enforce hardware constraints (joint limits, self- and environmental collision), (ii) provide a smooth, second-order action prior that shapes RL exploration, and (iii) guarantee the same low-level controller in simulation and on the real robot. A fabric is an autonomous second-order system on configuration space, $\mathbf{M}_f(\mathbf{q}_f, \dot{\mathbf{q}}_f)\,\ddot{\mathbf{q}}_f + \mathbf{f}_f(\mathbf{q}_f, \dot{\mathbf{q}}_f) + \mathbf{f}_\pi(\mathbf{a}) = \mathbf{0}$, where $\mathbf{M}_f$ is a positive-definite metric, $\mathbf{f}_f$ collects autonomous geometric and dissipative terms (collision repulsion, joint-limit repulsion, Cspace damping, speed control), and $\mathbf{f}_\pi(\mathbf{a})$ is the policy-driven forcing term. Integrating this fabric ODE yields $(\mathbf{q}_f, \dot{\mathbf{q}}_f)$, which is issued to the underlying joint-level controller as the commanded target. Full component definitions and parameter values are deferred to Appx.~\ref{appx:fabric_setup}.
+
+\textbf{Full-Cspace action space.} The closest prior works on fabric-guided dexterous grasping, DextrAH-G~\cite{dextrahg} and DextrAH-RGB~\cite{dextrahrgb}, use an $11$-D action consisting of a $6$-D palm pose target plus a $5$-D PCA finger-coefficient target~\cite{dextrahg}. This simplifies grasp exploration but ties the hand to a fixed basis of retargeted human grasps. To support a broader range of behaviors such as in-hand reposing, finger gaiting, and contact-rich post-training tasks layered on top, we instead drive the fabric via per-body-part Cspace attractors in the full joint configuration space. The policy outputs $\mathbf{a}_t \in [-1,1]^{n_q}$ with $n_q = 23$ for the KUKA-iiwa7 + Allegro system ($7$ arm + $16$ finger joints), interpreted as per-joint relative deltas scaled by $\delta_{\max} = 0.1$\,rad. The Cspace target that enters $\mathbf{f}_\pi$ is $\mathbf{q}^*_t = \mathbf{q}_f^{(t-1)} + \delta_{\max}\,\mathbf{a}_t$, clamped to the URDF joint limits, where $\mathbf{q}_f^{(t-1)}$ is the fabric's integrated joint configuration from the previous step. This relative formulation keeps each policy step bounded in magnitude and avoids the large position jumps that an absolute target would allow. The fabric retains the safety and stability guarantees of~\cite{geometricfabrics} while letting the policy exploit the full $23$-DoF action manifold.
+
+\textbf{Deployment parity.} The same fabric instance, with identical parameters, runs in simulation during training and on the real robot during deployment; the only change in deployment is that the fabric is hosted in its own process and receives Cspace targets over shared memory. This removes the control-stack reality gap from the sim-to-real problem and lets domain randomization focus on physics and perception.
+\fi
+
+% \subsection{ADEPT Training}
+
+% \textbf{Generic Object Reposing Teacher}
+
+% \textbf{Downstream Task Teacher}
+
+% \textbf{}
+
+% \textcolor{blue}{Where should we put baseline methods like training from scratch to explain ADR-based goal annealing and goal tolerance annealing?}

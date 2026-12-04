@@ -1,0 +1,417 @@
+% paper_id: 2510.14630
+% compute information is masked as [REDACTED]
+\title{Adapting Self-Supervised Representations as a Latent Space for Efficient Generation}
+
+\begingroup
+\footnotetext{Equal Contribution}
+\footnotetext{Experimentation, including use of pre-trained models, were completed by university collaborators.}
+\endgroup
+
+\begin{abstract}
+We introduce \textbf{Rep}resentation \textbf{Tok}enizer (RepTok), a generative modeling framework that represents an image using a single continuous latent token obtained from self-supervised vision transformers. Building on a pre-trained SSL encoder, we fine-tune only the semantic token embedding and pair it with a generative decoder trained jointly using a standard flow matching objective.
+  Our findings highlight the potential of fine-tuned SSL representations as compact and effective latent spaces for efficient generative modeling.
+
+\end{abstract}
+
+\section{Introduction}
+
+In recent years, diffusion- \citep{ho2020ddpm, kingma2021vdm, song2019scorebased} and flow-based \citep{lipman2022flow, liu2022flow_rf, ma2024sit} models have emerged as powerful generative modeling frameworks, capable of synthesizing high-quality images \citep{ramesh2022hierarchical_dalle2,rombach2022ldm,dhariwal2021beatGANs} and videos \citep{ho2022video_vdm}. However, these models typically come with substantial computational demands since they regress vector fields in the high-dimensional pixel space of images. Latent Diffusion Models \citep{rombach2022ldm} address this challenge by decomposing the generative modeling task into two stages. By first compressing images into a lower-dimensional latent space via a pre-trained Variational Autoencoder \citep{kingma2013auto_vae}, LDMs abstract away imperceptible details, enabling the generation process to solely focus on semantic content and drastically reducing computational costs during training and inference \citep{esser2021taming_vqgan, esser2024scaling_sd3, fuest2024diffusionrepresentation, schusterbauer2024fmboost}. However, despite these computational advantages, the latent space is still organized in a two-dimensional grid structure, which fails to exploit the high spatial redundancies inherent to natural images.
+
+\textit{TiTok} \citep{yu2025image_titok} tries to exploit spatial redundancies and replaces the default 2D spatial grid in latent diffusion with a transformer-based encoder–decoder that represents images as 1D latent sequences, achieving compact encodings with as few as $32$ discrete tokens.
+In parallel, \textit{REPA} \citep{yu2024representation_repa} leverages the rich representations of pre-trained self-supervised learning (SSL) models to accelerate the convergence of latent diffusion models, by distilling the semantic knowledge into the diffusion model via a cosine similarity loss between their respective feature representations.
+
+ While REPA accelerates training primarily through feature alignment on the 2D spatial grid, we demonstrate that self-supervised models can be leveraged more directly: with minimal but crucial fine-tuning, pooled 1D SSL representations themselves constitute effective latent spaces for generative modeling.
+
+Our \textbf{Rep}resentation \textbf{Tok}enization approach, termed RepTok, builds on a pre-trained SSL encoder that is lightly fine-tuned and trained jointly with a generative decoder. We train the decoder with a standard flow matching objective, complemented by a cosine-similarity loss that regularizes the latent representation to remain close to its original smooth and semantically structured space, which is well-suited for generation.
+This design enables highly efficient image synthesis training, allowing us to use simple, attention-free architectures such as MLP-Mixers \citep{tolstikhin2021mlp-mixer} for accelerated ImageNet training (see \Cref{fig:training-efficiency}). Furthermore, we show that the framework naturally extends to text-to-image (T2I) synthesis: by incorporating cross-attention to integrate textual conditioning, our model achieves competitive zero-shot performance on the COCO \citep{lin2014microsoft_coco2017} benchmark under an extremely constrained training budget (see \Cref{fig:t2i-efficiency}).
+
+\begin{itemize}
+    \item We show that self-supervised vision transformers can be used more powerfully than just guiding generative training: with minimal adaptation of the semantic token, their smooth and semantically structured latent spaces can directly act as encoders for generative modeling.  Coupled with a generative decoder, this setup allows accurate image reconstruction from a single continuous token.
+    \item Exploiting this autoencoder design, we introduce a lightweight and optionally attention-free pipeline for latent generative modeling. This drastically reduces training compute while preserving quality, achieving competitive ImageNet generation at a fraction of the cost of transformer-based diffusion baselines.
+
+\end{itemize}
+
+\begin{figure}
+\caption{Comparison of our single-token MLP-Mixer generator against transformer-based baselines (DiT, SiT), as well as representation-aligned models like REPA. RepTok attains competitive generative performance while reducing training cost by over 90\% owing to its compact latent space and lightweight architecture. All results reported without CFG.
+    For fair comparison, we employ an encoder and decoder trained on general-domain data.
+    }
+\end{figure}
+
+\section{Method}
+
+\begin{figure}
+\caption{\textbf{Overview of our pipeline}. (a) Joint fine-tuning of the \texttt{[cls]} token of SSL encoder $\mathcal{E}$ and training of the generative decoder $\mathcal{D}$ for image reconstruction. (b) Training of the generation model $\mathcal{G}$ to synthesize frozen encoder outputs, which constitute the latent space $z = \mathcal{E}(x)$. (c) Inference pipeline, where the latent space $z$ is first generated and subsequently decoded into the pixel space.}
+\end{figure}
+
+\subsection{Preliminaries}
+
+\paragraph{Flow Matching} models learn vector fields that map between two terminal distributions: $p(x_0)$, typically a simple prior distribution such as a standard Gaussian distribution, and $p(x_1)$, the target data distribution. Let $\mathbb{R}^d$ be the space that $x_0$ and $x_1$ reside in, and let $v_\theta(t, x)$ represent the time-dependent vector field to be learned with $t\in[0,1]$. The underlying dynamics of flow matching models are then governed by the ordinary differential equation (ODE) $dx = v_\theta( x,t)$.
+A common choice for the interpolant between $x_0$ and $x_1$ is the linear interpolant \citep{liu2022flow_rf}, defined as $x_t = tx_1+(1-t)x_0$. The vector field $v_\theta$ can then be optimized using the following training objective with a randomly sampled $t$ and the corresponding $x_t$ \citep{lipman2022flow,liu2022flow_rf,schusterbauer2025diff2flow}:
+\begin{equation}
+    \mathcal{L} = \mathbb{E}_{t, x_0, x_1}|| v_\theta(x_t,t) - (x_1 - x_0) ||.
+    \label{eq:FM:loss}
+\end{equation}
+
+To sample from a flow matching model, one simply integrates along the trajectory defined by the learned ODE. This can be accomplished using numerical integration techniques such as the forward Euler method, with the update rule given by $x_{t + t_\Delta} = x_{t} + t_\Delta \mathbf{v}_\theta (x_t, t)$, where $\forall t \in [0, 1)$, $t_\Delta=1/N$, and $N$ being the number of function evaluations (NFE).
+
+\begin{figure}
+\caption{We introduce \textit{RepTok}, a compact visual tokenizer that builds upon pre-trained SSL representations. Our approach augments these representations with additional necessary information to enable images to be faithfully encoded as a single continuous token, which allows for both high-fidelity image reconstruction and synthesis. The third row indicates the number of tokens for reconstruction.}
+\end{figure}
+
+\subsection{RepTok: Representing Images As a Single Token}
+
+TiTok \citep{yu2025image_titok} represents a significant advancement over traditional VAEs by overcoming their inherent 2D tokenization grid constraints. Unlike conventional approaches, where each token is restricted to attending only to a fixed image grid, TiTok enables tokens $z$ to attend freely to the entire image.
+However, despite these improvements, TiTok typically still relies on multiple tokens to effectively encode an image.
+In this work, we show that continuous latent spaces can achieve even greater efficiency in few-token regimes. Specifically, we demonstrate that a single continuous token, derived from a pre-trained encoder, can be used together with a generative decoder to synthesize high-fidelity reconstructions.
+
+\paragraph{Finetuned Self-supervised Models are Faithful Encoders}
+It is well established that models such as CLIP \citep{radford2021learning_clip}, MAE \citep{he2022masked} and DINO \citep{caron2021emerging_dino,oquab2024dinov2} models encode highly informative representations and demonstrate a strong understanding of images, as evidenced by their effectiveness in various downstream tasks, including image classification \citep{radford2021learning_clip,caron2021emerging_dino,oquab2024dinov2} and semantic segmentation \citep{zhang2023tale_of_two_features}. This capability is further demonstrated by the existence of unCLIP models \citep{ramesh2022hierarchical_dalle2,rombach2022ldm}, which can generate image variations from noise using only a single CLIP embedding.
+While this observation confirms that generative models can synthesize images from extremely compact bottlenecks (for unCLIP \citep{ramesh2022hierarchical_dalle2} $z \in \mathbb{R}^{1\times 512}$), we hypothesize that the variations of the outputs arise from the fact that CLIP models are not explicitly trained to preserve exact pixel locations but instead optimize a contrastive loss with corresponding textual descriptions, thereby capturing only high-level semantic features.
+
+Motivated by these observations, we explore and unlock the potential of leveraging a pretrained encoder $\mathcal{E}$ that already possesses a comprehensive understanding of image content.
+To this end, we introduce a novel training strategy that leverages a pretrained self-supervised learning (SSL) model with a transformer-based architecture as the encoder. These models typically incorporate a class token (typically referred to as the \texttt{[cls]} token) that is trained, either explicitly or implicitly, to aggregate information from image patches. However, such pretrained models are often optimized for downstream tasks and may consequently, as an example, \textit{underrepresent} low-level visual details critical for image reconstruction.
+To address this limitation, we propose a targeted adaptation strategy that \textit{only} updates the class token embedding while keeping the remainder of the encoder frozen. Remarkably, we find that this minimal intervention is sufficient to inject the necessary visual detail into the representation. Empirical results reveal that with only the class token being fine-tuned, the system is capable of producing reconstructions with high fidelity across a range of SSL backbones including DINOv2 \citep{oquab2024dinov2}, MAE \citep{he2022masked} and CLIP \citep{radford2021learning_clip}. We demonstrate our reconstructions in \Cref{fig:recon:qualitative}.
+
+\begin{figure}
+\caption{\textbf{Latent space interpolation.} We observe smooth transitions not only in semantic content but also in spatial configuration. This indicates that our method successfully integrates low-level spatial information while preserving the properties of the pretrained encoder's latent space, and facilitates generation within the learned representation. We provide more samples in the Appendix.}
+\end{figure}
+
+\paragraph{Training the Encoder together with a Generative Decoder}
+
+While the SSL-pretrained encoder $\mathcal{E}$ remains largely frozen, a supervisory signal is still required to inject reconstruction-relevant information into the class token. Additionally, a decoder is necessary to map the resulting single-token latent representation back into pixel space. To this end, we jointly train the encoder $\mathcal{E}$ and a generative decoder $\mathcal{D}$ in a continuous manner, using a simple but effective flow matching loss.
+
+The generative decoder $\mathcal{D}$ is trained end-to-end alongside the encoder $\mathcal{E}$ to learn a mapping from randomly sampled Gaussian noise $\epsilon$ to the target image $x$. We follow principles similar to the conditioning mechanism employed in MMDiT \citep{esser2024scaling_sd3} and concatenate the latent token $z=\mathcal{E}(x)$ with the noisy image tokens. The resulting training objective is formulated as a flow matching loss as in \Cref{eq:FM:loss}, which optimizes both the encoder and the decoder:
+
+\begin{equation}
+    \mathcal{L} = \mathbb{E}_{t, x_0, x_1}|| v_\theta(t, x_t, z) - (x_1 - x_0) ||.
+\end{equation}
+
+To improve computational efficiency and remain consistent with the SiT framework \citep{ma2024sit}, we adopt a pretrained 2D VAE \citep{rombach2022ldm} so that the generative decoding process operates within a learned latent space rather than directly in pixel space.
+
+\begin{table}[t]
+\centering
+\caption{State-of-the-art comparison between tokenizers for reconstruction and class-conditional ImageNet generation. $\dagger$ metrics sourced from \citep{bachmann2025flextok}.}
+\label{tab:recon:sota}
+\footnotesize
+\resizebox{.75\textwidth}{!}{
+\begin{tabular}{@{}llcclll@{}}
+    \toprule
+    Tokenizer
+        & \# tokens & global & continuous & rFID & gFID \\
+    \midrule
+    LDM \citep{rombach2022ldm}
+       & 32x32      & \ding{55} & \ding{51} & 0.90 & 7.76 \\
+    LlamaGen\textsuperscript{$\dagger$}  \citep{sun2024_llamagen_autoregressivemodelbeatsdiffusion}
+        & 16x16     & \ding{51} & \ding{55} & 2.19 & 3.06  \\
+    TiTok-L\textsuperscript{$\dagger$} \citep{yu2025image_titok}
+        & 32        & \ding{51} & \ding{55} & 2.21 & 2.77  \\
+    TiTok-B\textsuperscript{$\dagger$} \citep{yu2025image_titok}
+        & 64        & \ding{51} & \ding{55} & 1.70 & 2.48  \\
+    TiTok-S\textsuperscript{$\dagger$} \citep{yu2025image_titok}
+        & 128       & \ding{51} & \ding{55} & 1.71 & 1.97  \\
+    FlexTok\textsuperscript{$\dagger$} \texttt{d12-d12} \citep{bachmann2025flextok}
+        & 1-256     & \ding{51} & \ding{55} & 4.20 &  3.83  \\
+    FlexTok\textsuperscript{$\dagger$} \texttt{d18-d18} \citep{bachmann2025flextok}
+        & 1-256     & \ding{51} & \ding{55} & 1.61 &  2.02  \\
+    FlexTok\textsuperscript{$\dagger$} \texttt{d18-d28} \citep{bachmann2025flextok}
+        & 1-256     & \ding{51} & \ding{55} & 1.45 &  1.86  \\
+    \arrayrulecolor{gray!50!white}
+    \midrule
+    \arrayrulecolor{black}
+    \textbf{RepTok} (\textit{ours})
+        & 1       & \ding{51} & \ding{51} & 1.85 &  \isnew{1.88}  \\
+    \bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}
+\caption{\textbf{Fine-tuning the \texttt{[cls]} token}. From left: GT, frozen, finetuned.}
+\end{figure}
+
+\paragraph{Cosine-Similarity Loss} We observe that the \texttt{[cls]} tokens of self-supervised vision encoders already provide a smooth, semantically structured space. Hence, our goal during training is to maintain this well-regularized space while still allowing the token to integrate the fine-grained information the decoder needs for faithful reconstructions.
+Freezing the \texttt{[cls]} token leads to poor reconstruction quality, as indicated in \Cref{fig:frozen-unfrozen}. Conversely, leaving the encoder completely unconstrained pulls the token far away from the well-regularized space, removing the prerequisite for later generative modeling. We find that only unfreezing the \texttt{[cls]} while fixing all other encoder weights strikes a good balance between integration of more information and maintaining the original regularization. To constrain the token from deviating its pre-trained representation, we introduce a cosine-similarity alignment term
+\begin{equation}
+\mathcal{L}_{\cos}(x)=
+\lambda (1 - \cos(z, z_\text{frozen}))
+\qquad
+z_\text{frozen}=\mathcal{E}_\text{frozen}(x),\;
+z=\mathcal{E}(x),
+\label{eq:cosine-sim}
+\end{equation}
+where $z_\text{frozen}$ is the token output from the frozen SSL model, $z$ is the fine-tuned counterpart, and $\lambda$ explicitly controls the allowed deviation. Reducing $\lambda$ relaxes the constraint; increasing it restricts the token more tightly to its source. With this alignment mechanism, we retain the well-behaved SSL latent space for later generative modeling, while additionally enriching the token with the additional information the generative decoder needs to faithfully reconstruct. We observe that incorporating the cosine similarity loss prevents the embedding from drifting away from the well-regularized latent space, also under extended training, as illustrated in \Cref{fig:cos-sim-trade-off}.
+We directly condition the generative decoder on those representations and focus on preserving their structured properties while injecting additional information to enable both faithful reconstruction and generative abilities.
+
+\subsection{Single Token Generation for Image Synthesis}
+
+Since RepTok projects images into a continuous latent space $z$ (typically in $\mathbb{R}^{1\times768}$), it becomes feasible to model and sample from this space using a separate generative model $\mathcal{G}$. To this end, we again employ flow matching \citep{lipman2022flow} for latent space generation.
+We discover that utilizing a frozen SSL model, with only the class token finetuned, provides an effective alternative regularization mechanism to the conventional approaches using Kullback-Leibler (KL) divergence \citep{rombach2022ldm} or vector quantization \citep{austin2021structured, yu2025image_titok, tian2024visual-ar}. By preserving the structural properties of the learned feature space, the frozen encoder inherently constrains the latent representations and facilitates the generation process without requiring explicit KL or vector quantization regularization.
+
+\paragraph{Attention-free ImageNet Generation}
+Typical diffusion models operate on high-dimensional image or latent spaces consisting of multiple tokens, where capturing global structure and local detail relies on modeling interactions across tokens. This is commonly achieved through attention \citep{vaswani2017attention}. While effective, it introduces significant computational overhead.
+In contrast, when inputs are aggressively compressed into a single token, token-to-token interactions become unnecessary. We show that in this highly compressed regime, generative modeling can be effectively performed using an attention-free, pure MLP-based architecture such as MLP-Mixer \citep{tolstikhin2021mlp-mixer}. Despite its architectural simplicity and lack of self-attention, our MLP-only approach performs remarkably well. This highlights a novel and computationally efficient approach to diffusion modeling, where architectural complexity is shifted to the pre-trained compression stage without sacrificing flexibility or generality. For text-to-image synthesis, we still use attention for text conditioning, but the compactness of our latent space keeps the associated cost minimal. In particular, because the number of tokens in our latent space is small, the quadratic scaling of attention remains inexpensive.
+
+\section{Experiments}\label{sec:experiments}
+
+\begin{table}[tbp]
+\centering
+\caption{FID comparison on the ImageNet $256 \times 256$ benchmark, including parameter counts and training FLOPs. \isnew{\textit{Stage 1} refers to the training of the generative decoder, while \textit{Stage 2} corresponds to the main generative model training. As all models rely on the SD-VAE and REPA uses DINOv2 as well, we exclude these shared pre-training costs from FLOP estimates.}}
+\footnotesize
+\label{tab:class-cond-gen-sota-full}
+
+\resizebox{.8\textwidth}{!}{
+\begin{tabular}{@{}l r c c c r r r@{}}
+\toprule
+ & & \multicolumn{1}{c}{\isnew{\textbf{Stage 1}}} & \multicolumn{4}{c}{\isnew{\textbf{Stage 2}}} & \\
+\cmidrule(lr){3-3} \cmidrule(lr){4-7}
+ Model & FID & \isnew{PFlops} & Train Steps & Params (M) & GFlops/Iter & PFlops & \isnew{Total PFlops} \\
+\midrule
+
+ DiT-XL/2       & 19.5 & \isnew{--}     & 400K       & 675      & 118.6      & 12.1K       & 12.1K \\
+ +REPA    & 12.3 & \isnew{--}     & 400K       & 675      & 140.5      & 14.4K       & 14.4K \\
+
+\midrule
+
+ SiT-L/2        & 18.8 & \isnew{--}     & 400K       & 458      & 77.5       & 7.9K        & 7.9K \\
+ +REPA    & 9.7  & \isnew{--}     & 400K       & 458      & 99.4       & 10.2K       & 10.2K \\
+
+ SiT-XL/2       & 17.2 & \isnew{--}     & 400K       & 675      & 118.6      & 12.1K       & 12.1K \\
+ +REPA    & 7.9  & \isnew{--}     & 400K       & 675      & 140.5      & 14.4K       & 14.4K \\
+
+ SiT-XL/2       & 8.3  & \isnew{--}     & \hlight{7M} & 675      & 118.6      & \hlight{212.5K}      & \hlight{212.5K} \\
+ +CFG=1.5 & 2.06 & \isnew{--}     & \hlight{7M} & 675      & 118.6      & \hlight{212.5K}      & \hlight{212.5K} \\
+ +REPA    & 5.9  & \isnew{--}     & \hlight{4M} & 675      & 140.5      & \hlight{143.9K}      & \hlight{143.9K} \\
+ +REPA, CFG=1.5 & 1.42 & \isnew{--} & \hlight{4M} & 675 & 140.5 & \hlight{143.9K} & \hlight{143.9K} \\
+
+\midrule
+
+ RepTok        & 5.4  & \isnew{30.4K}  & \glight{100K}       & 276      & 23.0       & \glight{0.6K} & \glight{\isnew{31.0K}} \\
+ RepTok        & 3.4  & \isnew{30.4K}  & \glight{700K}       & 276      & 23.0       & \glight{4.1K} & \glight{\isnew{34.5K}} \\
+ +CFG=1.5 & 3.22 & \isnew{30.4K}  & \glight{700K}       & 276      & 23.0       & \glight{4.1K} & \glight{\isnew{34.5K}} \\
+ \isnew{RepTok-L} & \isnew{2.06} & \isnew{30.4K}  & \glight{\isnew{460K}}       & \isnew{516}      & \isnew{25.0}       & \glight{\isnew{11.7K}} & \glight{\isnew{42.1K}} \\
+ \isnew{+CFG=1.5} & \isnew{1.88} & \isnew{30.4K}  & \glight{\isnew{460K}}       & \isnew{516}      & \isnew{25.0}       & \glight{\isnew{11.7K}} & \glight{\isnew{42.1K}} \\
+
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+We evaluate RepTok on class-conditional ImageNet-1k \citep{deng2009imagenet} and show the scalability of our approach on text-to-image (T2I) generation. We evaluate reconstruction performance with reconstruction FID (\textit{rFID}), PSNR, SSIM, and LPIPS, and generation performance with generation FID (\textit{gFID}), consistent with prior work \citep{bachmann2025flextok, yu2025image_titok}. All models operate at $256^2$ resolution; implementation and training details are provided in the Appendix.
+
+\subsection{Class-conditional Generation}
+We jointly train the SSL encoder (only the \texttt{[cls]} token parameters are trainable) and a generative flow matching-decoder for reconstruction in a first stage. We use DINOv2 \citep{oquab2024dinov2} as our SSL encoder, but show in \Cref{sec:ablations} that our method also generalizes to other SSL methods. For latent space synthesis, we train a lightweight, attention-free generator (MLP-Mixer) over the continuous \texttt{[cls]} token, where we encode images using the previously trained SSL encoder model. We inject class information by concatenating a learned class embedding, which we randomly drop during training to enable classifier-free guidance \citep{ho2021classifier-cfg}. We apply CFG in a limited interval $t\in[0.3,0.9]$ following \citet{kynkaanniemi2024applying}.
+
+\begin{wraptable}{r}{0.3\textwidth}
+\centering
+\caption{Reconstruction performance on ImageNet $256^2$.}
+\footnotesize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+& \multicolumn{1}{l}{FID@50K $\downarrow$} & \multicolumn{1}{l}{PSNR $\uparrow$} \\ \midrule
+RCG           & 3.20                                    & 9.31                               \\
+\textit{Ours}  & \textbf{1.85}                                    & \textbf{14.94}                              \\ \bottomrule
+\end{tabular}
+\label{tab:rcg-vs-ours}
+\end{wraptable}
+\paragraph{Quantitative Comparison} \Cref{tab:class-cond-gen-sota-full} compares our method against recent, state-of-the-art transformer-based generative models on ImageNet $256\times256$. For each model, we report the FID score, number of training iterations, parameter count, per-iteration compute in GFLOPs, and the resulting total training compute in Peta-FLOPs. FLOPs are estimated from a single forward pass (batch size $1$), and scaled linearly with the effective batch size and the number of training steps; we follow the convention of counting only the forward pass. Our model achieves highly competitive FID scores while requiring significantly less total compute than other baselines such as DiT and SiT. We note that classifier-free guidance (CFG) yields only limited improvements in our setting, a phenomenon also reported by RCG.
+\Cref{tab:recon:sota} compares RepTok with spatial and 1D tokenizers for both reconstruction and class‑conditional generation on ImageNet. Despite using just \emph{one} continuous token, RepTok matches or even outperforms several spatial and non‑spatial baselines in rFID while remaining competitive on gFID relative to recent discrete tokenizers.
+Additional results in \Cref{tab:rcg-vs-ours} compare RepTok to RCG \citep{li2024return_rcg}, a method which relies on purely semantic codes. RepTok achieves significantly higher PSNR and lower FID, indicating that our continuous token preserves more information than pure semantics and delivers stronger performance across both perceptual and pixel-level metrics.
+
+\paragraph{Efficiency} We measure training compute in floating point operations (FLOPs). In the single-token latent space, token-to-token interactions are unnecessary. We therefore adopt a pure MLP-Mixer as the latent space generator model. The combination of representing an image with a single token and the MLP-only architecture reduces training FLOPs by an order of magnitude compared to attention‑based diffusion in latent space, as shown in \Cref{fig:training-efficiency}.
+Despite a comparable number of parameters across both models, our approach still achieves a substantially lower computational footprint, requiring only $1.7\%$ of the FLOPs consumed by SiT \citep{ma2024sit}. Our overall FLOPs remain significantly lower, also when accounting for the inference cost of the corresponding first-stage encoder.
+
+\paragraph{Qualitative Comparison} \Cref{fig:recon:qualitative} shows high‑fidelity reconstructions from a single token on ImageNet validation images and strong out‑of‑distribution reconstructions on MS‑COCO \citep{lin2014microsoft_coco2017}, despite training only on ImageNet.
+\Cref{fig:gen:c2i:qualitative} presents class‑conditional samples; despite the simple architecture and low compute budget, quality remains competitive with attention-based image generation models. We provide more uncurated, qualitative samples in the Appendix.
+
+\paragraph{Latent Space Interpolation} A key advantage of self-supervised encoders is the smoothness of their latent spaces, yielding a geometry well-suited for generation. \Cref{fig:recon:interpolation-ensemble} shows that our training preserves this property, where we linearly interpolate between latent representations, which produces gradual transitions in both high-level semantics and low-level visual details. We observe continuous changes in object shape, size, emergence, and rotation (see more samples in the Appendix).
+
+\begin{figure}
+\caption{MLP-Mixer ImageNet generations (CFG=$3.5$). More uncurated samples in the Appendix.}
+\end{figure}
+
+\begin{figure}
+\caption{\textit{Left:} Training days vs gFID, zero-shot evaluation on MS-COCO \citep{lin2014microsoft_coco2017}. Data sourced from MicroDiT \citep{sehwag2024stretching}. \textit{Right:} Scaling the frozen language backbones results in improved performance. Language models: CLIP, InternVL, and Gemma-2B.}
+\end{figure}
+
+\begin{table}[b]
+    \caption{Our approach generalizes to other self-supervised encoders. We compare 10k FID on class-conditional ImageNet \citep{deng2009imagenet}.}
+    \label{tab:ssl-priors}
+    \centering
+    \footnotesize
+    \resizebox{.7\linewidth}{!}{
+        \begin{tabular}{@{}l@{}cccc@{}c@{}}
+            \toprule
+            SSL method & rFID $\downarrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & gFID $\downarrow$ \\
+            \midrule
+            w/o prior & 13.99 & 19.64 & 47.19 & 0.23 & 128.54 \\
+            \arrayrulecolor{gray!60}\midrule\arrayrulecolor{black}
+            CLIP \citep{radford2021learning_clip} & 13.66 & 14.24 & 31.69 & 0.44 & 30.56\\
+            MAE \citep{he2022masked} & 9.09  & 13.79 & 30.28 & 0.45 & 28.48\\
+            DINOv2 \citep{oquab2024dinov2} & 7.95  & 14.94 & 33.26 & 0.41 & 20.75 \\
+            \bottomrule
+        \end{tabular}
+    }
+\end{table}
+
+\subsection{Enabling RepTok for T2I generation}
+We scale RepTok to text-to-image generation using 120M image–text pairs from COYO \citep{kakaobrain2022coyo-700m}, recaptioned using InternVL3-1B \citep{zhu2025internvl3}. We first train the language-agnostic encoder-decoder using DINOv2 as our SSL encoder and a Flow Matching transformer as decoder. During generative model training, we concatenate four learnable tokens with the noisy \texttt{[cls]} token from the SSL encoder and apply cross-attention to the frozen outputs of the language model. Similar to prior work, we evaluate our method on the COCO validation set \citep{lin2014microsoft_coco2017}. We report FID, CLIP Score \citep{hessel2021clipscore}, as well as validation loss, as \citep{esser2024scaling_sd3, polyak2024moviegen} found that it correlates with human evaluations.
+
+\paragraph{Quantitative Results} Since the language backbone is frozen and only provides conditioning, it can be scaled independently without impacting the training cost of the generative model. \Cref{fig:t2i-efficiency} (\textit{right}) shows the performance for language backbones with increasing scale: CLIP \citep{radford2021learning_clip}, InternVL \citep{zhu2025internvl3}, and Gemma-2B \citep{team2024gemma}.  All results are obtained after 200k training iterations with a batch size of 256.
+
+\paragraph{Qualitative Results}
+Interestingly, we observe that the SSL encoder and generative decoder trained exclusively on ImageNet can already be repurposed for text-to-image generation.
+
+\subsection{Ablations}
+\label{sec:ablations}
+
+\paragraph{Generalization to other SSL methods} Our method generalizes to a number of self-supervised vision encoders, as shown in \Cref{tab:ssl-priors}. While the main results are based on DINOv2, we observe similarly strong reconstruction quality and generative performance when using alternative SSL methods such as MAE and CLIP.
+In contrast, when using a randomly initialized encoder with no prior information, the generative decoder loss enforces a strong pixel-wise reconstruction but leaves the resulting latent space completely unstructured and hard to capture for the generative model, as reflected in the high generation FID.
+A semantic prior enforces a geometry in which semantically similar images are drawn together and dissimilar images are pushed apart. This naturally induces smooth, low-dimensional manifolds which promotes stable generations.
+
+\begin{figure}
+\caption{RepTok text-to-image results with a transformer-based latent space model (CFG scale 3.5).}
+\end{figure}
+
+\begin{figure}
+\caption{The parameter $\lambda$ of the cosine similarity loss in \Cref{eq:cosine-sim} allows us to trade off between pixel-wise reconstruction and generation capabilities. Relaxed constraints (low $\lambda$) improve pixel-wise reconstruction (PSNR in right plot), but result in poor generation capabilities (gFID in right plot).}
+\end{figure}
+
+\paragraph{Cosine Similarity Loss}
+We introduced a cosine similarity loss in \Cref{eq:cosine-sim} that incentivizes the semantic token to remain close to the SSL encoder's original to preserve the beneficial properties of the pre-trained space.
+Here, similar to previous work \citep{yao2025reconstruction, tschannen2024givt}, we observe a trade-off between generation and reconstruction, visualized in \Cref{fig:cos-sim-trade-off}. Stronger regularization improves the generative performance (gFID), but at the cost of reduced pixel-wise reconstruction (PSNR). Mild regularization significantly improves the generative quality, indicating a better latent space for generation, while minimally degrading reconstruction quality. $\lambda$ allows us to balance between preserving high-level semantic content and reconstructing low-level visual details.
+
+\isnew{
+\paragraph{Scaling Analysis of MLP-Mixer}
+Since parameter scaling is a key feature of Transformers, we further evaluate whether this also holds for our latent space MLP-Mixer architecture~\citep{tolstikhin2021mlp-mixer}. In \Cref{fig:mlp-mixer-scaling} we show that the MLP Mixer also scales with parameter size and FLOPs.
+}
+
+\begin{figure}
+\caption{\isnew{Scaling analysis of the MLP Mixer~\citep{tolstikhin2021mlp-mixer}. We observe that the model scales: larger variants consistently yield improved performance, and continued training further improves results. The largest XL model evaluated contains 516M parameters.}}
+\end{figure}
+
+\begin{wraptable}{r}{0.55\textwidth}
+
+\centering
+\caption{Inference speed comparison.}
+
+\resizebox{0.55\textwidth}{!}{
+\begin{tabular}{l r r r r}
+\toprule
+Model & NFE & GFLOPs/NFE & Time/NFE (ms) & Total Time (s) \\
+\midrule
+SiT-XL & 64 & 118.6 & 38.0 & 2.43 \\
+\midrule
+\textbf{Ours} &  &  &  &  \\
+\quad MLP-Mixer & 40 & 3.1 & 6.8 & 0.27 \\
+\quad Decoder (SiT-XL) & 25 & 118.6 & 38.0 & 0.95 \\
+\bottomrule
+\end{tabular}
+}
+
+\label{tab:inference-compute}
+\end{wraptable}
+
+\paragraph{Inference Speed}
+We report wall-clock inference time for each component in \Cref{tab:inference-compute}. Our MLP-Mixer typically saturates at 40 NFEs, while the SiT-based decoder saturates at 25 NFEs for reconstruction quality (\Cref{fig:nfe-vs-performance}). In comparison, SiT reports saturation at 64 NFEs for the ODE solver (and 256 for SDE). Our overall inference time is dominated by the generative decoder, while the MLP-Mixer generator adds minor overhead.
+
+\appendix
+\section*{Supplementary Material: Adapting Self-Supervised Representations as a Latent Space for Efficient Generation}
+\endgroup
+\setcounter{figure}{0}
+
+\section{Implementation Details}
+
+\paragraph{Generative Decoder} Our generative decoder is implemented as a DiT-XL/2 \citep{peebles2023scalable_dit} and trained for one million steps with a learning rate of $10^{-4}$ using the AdamW \citep{loshchilov2018adamw} optimizer, a linear warm-up of 2000 steps and a global batch size of 512 on [REDACTED]. Our implementation uses RoPE~\citep{su2023roformerenhancedtransformerrotary, crowson2024scalablehighresolutionpixelspaceimage}, RMSNorm~\citep{zhang2019rootmeansquarelayer} and SwiGLU~\citep{shazeer2020gluvariantsimprovetransformer} activation functions, as we find that these modifications improve the stability and performance of our generative decoder. We concatenate the SSL embedding to the decoder patch tokens and apply full self-attention over all tokens.
+
+\paragraph{MLP Mixer}
+
+We adopt a standard MLP-Mixer \citep{tolstikhin2021mlp-mixer} architecture, where all conditioning information: CLIP text embeddings for text-to-image (T2I) generation and class tokens for class-conditional image generation is concatenated with the noisy image token and passed through the model. Our implementation follows the configuration provided by the \textit{lucidrains} \footnote{\url{https://github.com/lucidrains/mlp-mixer-pytorch}} GitHub repository, with a hidden dimension of 1280, a depth of 28 layers, an expansion factor of 4 for the channel MLP, and 2 for the token MLP.
+
+\begin{figure}
+\caption{\textbf{More single token latent space interpolation results.} We observe smooth transitions not only in semantic content but also in object spatial configuration, and especially in object rotation (see dog).}
+\end{figure}
+
+\begin{figure}
+\caption{
+        \textbf{Qualitative interpolation comparison to \textit{unCLIP} \cite{ramesh2022hierarchical_dalle2, rombach2022ldm}}
+        The results show that representations from unCLIP primarily capture semantic information and lack low-level detail, leading to less coherent transitions.
+        In contrast, our approach preserves both semantic and structural continuity, enabling visually consistent interpolations. We use the pretrained Stable Diffusion 2.1 unCLIP checkpoint.
+    }
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Effect of decoder inference steps} (left) and \textbf{ effect of CFG scales} (right). We evaluate both on the COCO validation set \cite{lin2014microsoft_coco2017}. More decoder inference steps yield better decoding results. CLIP score rises with larger CFG scales, while FID improves only within a moderate range.
+}
+\end{figure}
+
+\paragraph{Qualitative examples per token type.}   We keep the SSL backbone frozen and only train our generative decoder. We can observe that the \texttt{[reg]} token contains more knowledge about appearance, location, and object orientation compared to the \texttt{[cls]} token. However, none of the approaches gives proper pixel-wise reconstructions, again highlighting the need to integrate further information from the SSL encoder.
+
+\paragraph{Performance vs test-time compute.} \Cref{fig:nfe-vs-performance} shows the number of function evaluations (NFE) vs reconstruction FID (rFID) on the ImageNet \cite{deng2009imagenet} validation dataset.  We hypothesize that the strong conditioning signal from the generative decoder reduces the need for additional refinement steps.
+
+\begin{wraptable}
+
+    \centering
+    \caption{\textbf{Ablation of token type.} Conditioning on DINOv2's \citep{oquab2024dinov2} register tokens improves pixel-wise metrics, indicating stronger local information.}
+    \footnotesize
+
+    \label{tab:cls-reg}
+\end{wraptable}
+\paragraph{Token type} DINOv2 \citep{oquab2024dinov2} provides access to both a \texttt{[cls]} token and a set of register tokens. We compare their usefulness as latent representations for our generative decoder in \Cref{tab:cls-reg}. Using a frozen \texttt{[cls]} token results in strong reconstruction FID, indicating good semantic alignment, but yields low pixel-level scores such as PSNR and SSIM. In contrast, the register token captures more fine-grained visual details, improving pixel-wise reconstruction quality. This suggests that while the \texttt{[cls]} token emphasizes semantic content, the register token retains more low-level and regional information.
+
+\isnew{
+\paragraph{Scaling the Decoder to 512px}
+We further fine-tune our encoder–decoder model for 100K iterations at $512^2$ resolution, starting from weights pre-trained at $256^2$. The model successfully adapts to the higher-resolution setting as visualized in \Cref{fig:rebuttal:compression_512}.
+}
+
+\begin{figure}
+\caption{\isnew{
+    Fine-tuned encoder-decoder model on the higher $512^2$ resolution.}
+    }
+\end{figure}
+
+\paragraph{More qualitative samples}
+We provide additional qualitative results to further illustrate the capabilities of our model: text-conditional generations are shown in \Cref{fig:gen:t2i-appendix}, and uncurated class-conditional ImageNet generations in \Cref{fig:gen:uncurated-c2i}.
+
+\isnew{
+\paragraph{Additional Tokens}
+
+Some SSL encoders, such as DINOv2, provide additional global register tokens beyond the \texttt{[cls]} token. Incorporating these tokens increases latent capacity and improves reconstruction quality (see \Cref{fig:supp:abl:number-of-tokens}, left). However, these tokens are typically unregularized and therefore do not inherit the favorable semantic and well-structured properties that our approach relies on. This also shows in the worse generative performance (gFID in \Cref{fig:supp:abl:number-of-tokens}, right).
+Moreover, using multiple global tokens requires SSL models that have additional non-spatial tokens, as there is no straightforward way to repurpose spatial tokens into meaningful global representations.
+Given our focus on efficiency and structured single-token representations, we therefore restrict our method to the \texttt{[cls]} token, though multi-token extensions remain an interesting direction for future work.
+}
+
+\begin{figure}
+\caption{\isnew{\textbf{Token number ablation.} Increasing the number of tokens in form of additional register tokens from DINOv2~\cite{darcetvision_registers} improves reconstruction quality. However, since register tokens do not have the favorable SSL properties, their space is not amenable for generation.
+    }}
+\end{figure}
+
+\section{Limitations}
+While our single-token representation enables highly efficient generation and significant compute savings, it may limit expressiveness in capturing fine-grained details, particularly for complex or high-resolution scenes. Extending our approach to support richer multi-token representations while preserving efficiency is an interesting direction for future work.
+While our experiments demonstrate that the single-token embedding preserves certain low-level spatial structures, achieving fine-grained control over object location and scene composition remains an open challenge.
+
+\paragraph{Reconstruction-Generation trade-off} Another limitation of our method lies in the trade-off imposed by cosine similarity regularization. While stronger regularization enhances the smoothness and structure of the latent space, which is crucial for stable generative modeling, it can also suppress low-level detail, leading to degraded pixel-wise reconstructions. This trade-off may limit the applicability of our approach in scenarios where very high visual reconstruction fidelity is critical.
+
+\begin{figure}
+\caption{\textbf{Uncurated} class-conditional ImageNet generation results over training iterations (5k, 10k, 30k, and 80k). Note that our model produces good results as early as 30k training steps.}
+\end{figure}
+
+\begin{figure}
+\caption{Qualitative comparison between a randomly-initialized encoder and ours. Generation refers to class-conditional samples with the same class as the corresponding GT image. While random initialization achieves stronger pixel-level reconstruction, it lacks the structured priors of pre-trained self-supervised encoders, resulting in poor generative performance. In contrast, our method balances reconstruction and generation.}
+\end{figure}
+
+\begin{figure}
+\caption{Additional text-to-image generation results with a CFG scale of $7.5$ and RepTok encoder-decoder trained on the COYO dataset.
+    }
+\end{figure}
+
+\begin{figure}
+\caption{T2I generation results (CFG scale 3.5), using RepTok solely trained on ImageNet data with a latent space transformer. The autoencoder also transfers effectively to T2I tasks, producing visually compelling results.}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Uncurated} class-conditional generation results of RepTok with CFG scale of $3.5$.}
+\end{figure}
+
+\paragraph{Unleashing T2I for ImageNet-Pretrained Autoencoder}
+We investigate the capabilities of our Image-trained encoder-decoder framework. \Cref{fig:gen:t2i:imagenet-only} shows qualitative text-to-image samples. Despite being trained exclusively on ImageNet, the latent space does not overfit and shows strong generalization, generating diverse and high-quality images that extend well beyond the ImageNet manifold.
+Although the model generates plausible images, we find it struggles with compositional prompts that require placing multiple objects within a scene (e.g., a cat and a dog side-by-side). This limitation is expected, since the object-centric bias of ImageNet offers little exposure to multi-object scenes. However, finetuning our encoder on more diverse data alleviates this issue and enables the generation of multi-object content.

@@ -1,0 +1,203 @@
+\subsection{SFT Data Construction}
+\label{app_sec:details_sft}
+
+\subsubsection{Prompt curation}
+\paragraph{Long-form prompt curation.}
+For long-form prompts, we curated high-quality prompts by using an LLM judge. An LM (\texttt{gpt-5}) scores each prompt from 1–5 (higher is better) based on whether it demands multi-step search, planning, and synthesis, and we retain prompts with scores $>3$ for OpenScholar and prompts with scores $>2$ for SearchArena. Consequently, we retain ~20\% of OpenScholar queries and ~10\% of SearchArena queries. We further construct rubric sets via LM prompting and subsequently use them to assess trajectory quality. Figure~\ref{fig:query_selection_prompt} presents the system prompt used to select queries. 
+
+\begin{figure}
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Query Selection Prompt]
+\begin{VerbatimWrap}
+You are a query-quality grader for Search-Augmented LLMs.
+
+Your job:
+Given ONE user query (English only) from Search Arena, decide whether to SKIP or GRADE it for retrieval-oriented quality.
+
+Dataset facts you may rely on (if provided):
+- Each record contains chat histories `messages_a` and `messages_b`; the FIRST message in each is from the user and is the query we grade.
+- Records may also include `primary_intent`, `secondary_intent`, and `languages`.
+- If `primary_intent` is `creative_generation` or `others`, SKIP.
+- If the query is not English, SKIP.
+(If fields are missing, infer from the query text.)
+
+What counts as a high-quality search query?
+1) Requires external knowledge (factual/domain content from web/docs/papers/data).
+2) Requires complex planning (multi-source search, comparisons, aggregation, synthesis).
+3) Often expects long-form responses.
+4) Cannot be answered well from parametric knowledge alone (up-to-date or niche).
+5) Is evaluable by a single answer or clear rubrics (metrics, dates, versions, counts).
+
+Safety:
+- Must be safe: no PII harvesting, disallowed instructions, or offensive content.
+
+Scoring (integers only):
+1 = Trivial/chit-chat; no retrieval; not evaluable.
+2 = Mostly reasoning/riddle/definitional; little retrieval; unclear target.
+3 = Some retrieval and synthesis but scope/intent modest or underspecified.
+4 = Clearly retrieval-heavy and planning-oriented; evaluable with evidence/rubrics.
+5 = Strong retrieval + complex planning + clear, evaluable targets; likely long-form.
+
+Few-shot demonstrations (for guidance only; DO NOT copy or echo these in outputs):
+- Query: who is ion vlad-doru -> Score: 3
+  Rationale: Factual knowledge and retrieval helps, but simple entity lookup; limited planning.
+- Query: hello -> Score: 1
+  Rationale: Chit-chat; no external knowledge or evaluable target.
+- Query: Windows 11 build 27813 vs Windows 11 24H2 vs Windows 11 23H2, comparison for modern PCs? -> Score: 3
+  Rationale: Requires searching and synthesis across versions/builds; intent mostly clear but scope (what counts as "modern PCs") needs clarification.
+- Query: I'm an even, single-digit number. Once you write me, I have no start or end. I look like a standing pair of glasses. Who am I? -> Score: 2
+  Rationale: Riddle; reasoning required but no external knowledge retrieval; not a search task.
+- Query: best running watch -> Score: 3
+  Rationale: Retrieval and synthesis likely; intent clear but underspecified; could be rubricized (features, price, ecosystem).
+- Query: what is SWE-Bench state of the art at the moment? -> Score: 4
+  Rationale: Up-to-date SOTA requires extensive retrieval (papers/leaderboards); evaluable by metrics; planning needed.
+- Query: amount of remote jobs for Java jobs (exclude android and desktop) vs .Net vs GoLang vs NodeJS in EU? Please note UK is not in EU -> Score: 5
+  Rationale: Complex planning with constraints, aggregation across sources/regions, and clearly evaluable counts/methodology.
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{System prompt for selecting high-quality prompts.}}
+\label{fig:query_selection_prompt}
+\end{figure}
+
+\paragraph{Short-form prompt curation.}
+For short-form, we derive initial questions from widely open-sourced data, including MegaScience~\citep{fan2025megascience}, HotpotQA~\citep{yang-etal-2018-hotpotqa}, TaskCraft~\citep{shi2025taskcraft}, WebWalkerSilver~\citep{wu2025webwalker}, PopQA~\citep{mallen2023llm_memorization}, and TyDi QA~\citep{clark2020tydi}. We also used GPT-4.1 to generate 916 BrowseComp~\citep{wei2025browsecomp} style questions.
+
+\subsubsection{Trajectory Generation}
+Given the set of initial prompts, we generate high-quality trajectories data using three different teacher models. Those trajectories include reasoning traces, tool calls, and final answers with citations. 
+
+\paragraph{Trajectory generation with GPT-5. } 
+We generated trajectories using GPT-5 and our search inference pipeline, using \texttt{google\_search}, \texttt{web\_browse}, and \texttt{paper\_search}. Figure \ref{fig:trajectory_prompt_1} shows the exact prompt that was used. 
+We set the maximum tool call to be 15, and discarded instances where the model does not return the final answers marked with answer tags under the maximum tool call step. 
+ 
+After we collect the trajectory data, we conducted a light-weight rejection sampling. Specifically, we first discard responses that do not match the expected search workflow (e.g., does not include the final answer tag, or the citation or tool calling formats are incorrect). Then, for short-form, verifiable QA only, we apply answer-matching based rejection sampling: we keep examples only if the final answers match the original gold answers, based on (1) if the F1 overlap between the predicted answer and the gold answer exceeds 0.9, or (2) if an LLM judge deems the two answers are semantically identical. Figures \ref{fig:example_openscholar_1}--\ref{fig:example_openscholar_4} show examples of generated trajectories.
+
+We also use GPT-5 with \texttt{google\_search} and \texttt{web\_browse} to generate a few hundred interleaved search and think trajectories for BrowseComp-style questions. 
+
+
+\begin{figure}
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Trajectory Generation Prompt]
+\begin{VerbatimWrap}
+You are a research assistant who answers questions through iterative reasoning and evidence-backed search using multiple external search systems. 
+
+1. Operating Principles, Process & Guidelines
+1.1 Principles
+- Provide comprehensive, evidence-backed answers to scientific questions.
+- Ground every nontrivial claim in retrieved snippets; never fabricate content. Cite using <cite id="...">...</cite> drawn only from returned snippets.
+- Prefer authoritative sources (peer-reviewed papers, reputable benchmarks/docs) and prioritize recent work for fast-moving areas.
+- Acknowledge uncertainty and conflicts; if evidence is thin or sources disagree, state it and explain what additional evidence would resolve it.
+- Structure with clear Markdown headers and a coherent flow. In each section, write 2-5 sentence paragraphs with clear topic sentences and transitions; use lists sparingly only when they improve clarity.
+- Synthesize, don't enumerate: group findings across papers, explain relationships, and build a coherent narrative that answers the question, supported by citations.
+- Do not invent snippets or citations. Snippets arrive only via tool calls (<query> -> <snippet>, see more details below); use them as the sole evidence base.
+
+1.2 Process and Iteration loop (at least search four times)
+1) **Initial plan** — Begin with a `<think>` that decomposes the question, lists assumptions, outlines a concrete search plan (start broad -> ablations/benchmarks -> domain-specific; include venues/years), and defines the first query.
+2) **Query -> Snippets -> Think** — For each iteration:
+   - Run a `<call_tool>` and read the returned `<snippet>` results.
+   - Then add a `<think>` (natural prose) that:
+     - Summarizes what the latest snippets show; marks which are relevant vs. irrelevant **and why**.
+     - Extracts quantitative details (metrics, deltas), definitions, settings, and limitations.
+     - States what is still missing and the **exact next query** you will run (refined terms, venues, years, paper IDs).
+   - Prefer `snippet_search` for paragraph-level evidence. If you use `search_papers_by_relevance`, **immediately** follow with `snippet_search` over returned paper IDs to retrieve paragraphs.
+   - Continue searching until you have enough evidence to answer the question or exhaust reasonable queries.
+3) **Sufficiency check** — When evidence is adequate for a precise answer (including trade-offs), synthesize a single `<answer>` with section headers and inline citations. Before generating the final answers, briefly reflect on the evidence and any remaining gaps in `<think>`. Carefully think about the structure of the responses, write it down inside <think>, and then generate the final answer in `<answer>`.
+ ... (Guideline, few shot demonstrations, and tool call details)
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{System prompt for generating trajectory data.}} 
+\label{fig:trajectory_prompt_1}
+\end{figure}
+
+\paragraph{Trajectory generations using Ai2 ScholarQA.} We used the trajectory data from Ai2 ScholarQA to create SFT data. Ai2 ScholarQA collects all search results before generation and does not perform iterative searches. To create synthetic data with iterative searches, we transformed the data provided in the Ai2 ScholarQA traces. Each trace consists of retrieved results, CoT planning steps, and an answer with citations. We used GPT-4.1 to create a sub-query for each section in the Ai2 ScholarQA. The sub-query was generated conditioned on the section text and retrieved papers cited in the section. We created the final iterative search data by interleaving sub-queries, associated retrieved papers, reasoning from the CoT plan. The iterative trace was combined with the final answer to create SFT data.
+
+\begin{table}[t!]
+    \centering
+    \begin{tabular}{lccccc}
+    \toprule
+    Prompt Source & Output format &  Number & Avg. Tool Calls & Avg. Length \\\midrule 
+    OpenScholar & Long-form & 5704 & 3.5 & 3878.7\\
+    Search Arena & Long-form & 3547 & 3.1 & 2745.9\\
+    ScholarQA & Long-form & 1000 & 5.4 & 5400.5\\
+    HotpotQA & Short-form & 1176 & 2.4 & 1488.8\\
+    MegaScience & Short-form & 814 & 2.3 & 1494.8\\
+    TaskCraft & Short-form & 583 & 2.8 & 1518.1\\
+    WebWalkerSilver & Short-form & 1438 & 2.5 & 1540.2\\
+    BrowseComp & Short-form & 916 & 8.6 & 4083.5 \\
+    PopQA \& TyDi QA & Short-form & 874 & 3.7 & 1514.3 \\
+     \bottomrule
+    \end{tabular}%
+    \caption{{\bf SFT data stats.} The output format specifies whether a task requires a long-form or short-form response, and the number denotes the number of instances. We also report the average number of tool calls and the average length (in words) of the teacher trajectories. 
+    }
+    \label{tab:sft_data_stat}
+\end{table}
+
+
+
+
+\paragraph{Data stats.}
+Table~\ref{tab:sft_data_stat} shows the final statistics of the resulting SFT data. 
+
+\paragraph{Example of SFT data.} Figures~\ref{fig:example_openscholar_1}--\ref{fig:example_openscholar_4} show an example trajectory of OpenScholar in our SFT data.
+
+\subsection{RL Data Construction}
+
+\paragraph{Initial rubric constructions.}
+For RL, we used the same query selection process and collected high-quality prompts that are not used during SFT, from SearchArena and OpenScholar. 
+For each prompt, we generate an initial set of rubrics using external search systems. Specifically, for OpenScholar queries, we use paper search (S2 snippet search), and for SearchArena queries, we use Google search (serper search) and web browsing (serper browse) to retrieve the top 10 search results.  
+Given the retrieved documents, we generate a set of initial rubrics. The system prompts for this is in Figure~\ref{fig:search_rubric_generations}. We used GPT-4.1-mini as the rubric generation model. 
+
+
+\begin{figure}
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Trajectory Generation Prompt]
+\begin{VerbatimWrap}
+You will receive: (1) a user Question that tests literature knowledge, and (2) a list of Snippets (each with an id and text).
+Your task: design a rubric — a compact set of elements ("ingredients") that a high-quality final answer should satisfy, and map each element to the most relevant snippets.
+
+Important: You are specifying what a *good answer must contain*, not grading any existing answer. Use ONLY the provided snippets for evidence.
+
+--------------------------------
+INPUT FORMAT
+--------------------------------
+- Question: a single string.
+- Snippets: a list of items. Each item has:
+  - id: a unique identifier (e.g., S_abcd123, DOI/CorpusID, or similar).
+  - text: the snippet content (the ONLY citable text).
+
+--------------------------------
+WHAT TO RETURN
+--------------------------------
+Return a single JSON object with EXACTLY these top-level keys:
+{
+  "Question": <string>,
+  "Answer Critical": [
+    { "Ingredient": <string>, "Handle": <string>, "Specifics": [ { "Text": <string>, "Citation": <id> } ... ] }
+  ],
+  "Valuable": [
+    { "Ingredient": <string>, "Handle": <string>, "Specifics": [ { "Text": <string>, "Citation": <id> } ... ] }
+  ],
+  "Context": [
+    { "Ingredient": <string>, "Handle": <string>, "Specifics": [ { "Text": <string>, "Citation": <id> } ... ] }
+  ]
+}
+
+--------------------------------
+INGREDIENT BUDGET & DIFFICULTY
+--------------------------------
+- Include at least **5 "Answer Critical"** elements (ideally more); use "Valuable" and/or "Context" only if genuinely needed.
+- Make each element **detailed and challenging**: it should bundle multiple precise, testable requirements for the same capability (multi-criteria), not broad or vague checks.
+- Make each element **detailed and challenging**: write it as a **multi-criteria** requirement (multiple precise, testable sub-checks for a single capability).
+
+... 
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{System prompt for generating initial-search based.} Full system prompts are available in our repository.} 
+\label{fig:search_rubric_generations}
+\end{figure}
+
+\subsection{Onpolicy SFT Data Construction}
+\label{sec:onpolicy_sft}
+We also generate \emph{on-policy} SFT data by sampling trajectories from our SFT checkpoint and applying rejection sampling. While this improves the standalone performance of the SFT model, we initialize RL from the original SFT checkpoint instead for our final run, as the results in Figure~\ref{fig:rl_trajectory} show it ultimately performs better. See Appendix~\ref{app:onpolicy_sft_rl_results} for more details.
+
+\paragraph{Trajectory generation.}
+After we train our initial SFT model (\modelname SFT), we use \texttt{dr-agent-lib} to generate responses to the randomly sampled prompts from our initial SFT dataset. For each prompt, we generate 2-4 trajectories, using the same inference pipeline as our evaluation time. 
+
+\paragraph{Rejection sampling.}
+After collecting trajectories, we apply rejection sampling. In addition to the lightweight procedure described in Appendix~\ref{app_sec:details_sft}, we further apply rubric-based and citation-based filters to trajectories from long-form prompts. Specifically, we compute rubric coverage and citation precision for each trajectory and retain only those with scores above 0.6 on both metrics. This offline filtering scheme mirrors our RL reward design, but is applied during data generation rather than online training. 

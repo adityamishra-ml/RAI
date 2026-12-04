@@ -1,0 +1,116 @@
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\linewidth]
+{figures/pipeline_v2.pdf}
+\vspace{-2pt}
+\caption{\textbf{Overview of the reconstruction alignment (\textbf{\ours}) pipeline}.  
+A visual \emph{understanding} encoder (\eg, CLIP or SigLIP) extracts semantic features from the input image, which are fused with template text embeddings and passed to the Unified Multimodal Model (UMM) to regenerate the image. The UMM is optimized with a self-supervised loss (diffusion or cross-entropy) between the original and generated images or image latents. We \textbf{freeze the understanding encoder} except in cases where the UMM employs shared encoder for both understanding and generation (e.g., Harmon). At inference time, \ours \textbf{requires no additional inputs}, operating as a standard UMM.
+}
+\vspace{-8pt}
+
+\label{fig:framework}
+\end{figure}
+
+\section{Reconstruction Alignment}
+
+In this section, we present \textbf{\oursfull (\ours)} as a self-supervised image reconstruction objective. By training the model to reconstruct images from its visual understanding embeddings, \ours provides dense supervision that captures fine-grained visual details often omitted by text captions. We show the overall pipeline in Figure~\ref{fig:framework}.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/visualization_v2.pdf}
+    \vspace{-12pt}
+    \caption{\textbf{Post-training with \ours restores visual details missed by the baseline models.} 
+    For each query image (left), we feed its visual understanding embeddings back into the UMM with the instruction \emph{``Describe the image in detail.''}
+    The baseline model (center)'s visual responses, \ie, images, preserve the main subject but distort layout, textures, and colors, while \ours markedly restores visual details like geometry, color, and overall fidelity.}
+    \label{fig:motivation_reconstruction}
+    \vspace{-8pt}
+\end{figure}
+
+
+% \begin{figure}[t]
+%     \centering
+%     \begin{subfigure}{0.45\textwidth}
+%         \centering
+%         \includegraphics[width=\linewidth]{figures/motivation_distance.pdf}
+%     \end{subfigure}
+%     \hfill
+%     \begin{subfigure}{0.54\textwidth}
+%         \centering
+%         \includegraphics[width=\linewidth]{figures/motivation_reconstruction.pdf}
+%     \vspace{-16pt}
+%     \end{subfigure}
+%     \vspace{-10pt}
+%     % \caption{\textbf{Observation 1 (left):} After PCA, text embeddings (e.g., ``white'') are observed to lie close to their corresponding image embedding regions (e.g., the white dog) in the deeper layers of MLLMs. \textbf{Observation 2 (right):} UMMs fail to reconstruct images from their own visual understanding embeddings, while \ours significantly restores visual details and fidelity.}
+%     % \caption{\textbf{Observation 1 (left):} After PCA, text embeddings (e.g., ``white'') are observed to lie close to their corresponding image embedding regions (e.g., the white dog) in the deeper layers of MLLMs. \textbf{Observation 2 (right):} UMMs fail to reconstruct images from their own visual understanding embeddings, while \ours significantly restores visual details and fidelity.}
+%     \label{fig:motivation_method}
+%     \vspace{-10pt}
+% \end{figure}
+
+\subsection{Motivation and Setup}
+
+% Modern visual encoders project image features into a language-aligned semantic space, enabling MLLMs to interpret images as if they were text. To verify this, we apply PCA~\citep{abdi2010principal} to both text embeddings and image embeddings in the deeper layers of Harmon-1.5B~\citep{wu2025harmon}, and compute their pairwise distances. As shown in \textbf{Observation 1} (Figure~\ref{fig:motivation_method}), text embeddings (e.g., ``white'') are located close to the corresponding image regions (e.g., the white dog), which suggests that textual and visual semantics in LLM are already well aligned. Therefore, a truly \emph{unified} model with strong textual understanding should be able to reconstruct the original image from such embeddings.
+
+Equipped with a visual understanding encoder, modern multimodal LLMs (MLLMs) effectively treat images as rich, dense context and successfully handle not only basic perceptual and question answering tasks, but also challenging multimodal reasoning problems such as symbolic, spatial, and mathematical reasoning~\citep{Qwen2.5-VL,openai2024introducing4o,huang2025vision,chen2024spatialvlm}.
+
+One may expect that this dense, text-like context can be naturally extended to the image generation task. However, when we extract embeddings from the understanding encoder, insert them into a prompt template (e.g., \emph{``Describe the image in detail.''}), and ask the UMM to generate, the results in Figure~\ref{fig:motivation_reconstruction} reveal a gap: the main subject is preserved, but spatial layout and composition are scrambled. This raises the hypothesis that the image itself can be treated as a \emph{dense ``text prompt''} to train the model, enabling the generation branch of the UMM to better exploit the LLM features and improve its generation capability.
+
+
+\subsection{\ours Training Paradigm}
+
+\textbf{Training losses.} Traditional UMMs are trained with a combination of text-to-image (T2I) and image-to-text (I2T) objectives. Formally:
+
+\begin{equation}
+        \vspace{-2pt}
+\mathcal{L}_{\text{t2i}} = \mathcal{L}(f_{\theta}(t_{\text{prompt}}), I_{\text{gt}}), \quad 
+\mathcal{L}_{\text{i2t}} = \mathcal{L}(f_{\theta}(\text{concat}(t_{\text{question}}, \mathbf{h}_v)), t_{\text{answer}})
+\end{equation}
+
+where $\mathcal{L}(\cdot,\cdot)$ denotes the training loss (\eg, cross-entropy for autoregressive models~\citep{showo,janus}, diffusion loss for diffusion-based models~\citep{zhou2025transfusion,bagel}), $t_{\text{prompt}}, t_{\text{question}}, t_{\text{answer}}$ are text inputs/outputs, $\mathbf{h}_v$ are embeddings extracted from the understanding encoder, and $I_{\text{gt}}$ is the ground-truth image (we omit the explicit VAE decoder notation for simplicity). $f_{\theta}(\cdot)$ represents the UMM with parameters $\theta$. Preliminaries of different image generation paradigms are listed in Appendix~\ref{sec:preliminaries}.
+
+Our key idea is to replace conventional T2I supervision with a semantic-level image reconstruction loss. Instead of using text captions that are inherently sparse in visual information, we condition the UMM on its own visual understanding embeddings. The reconstruction loss is:
+
+
+\begin{equation}
+    \vspace{-2pt}
+\mathcal{L}_{\text{\ours}} = \mathcal{L}(f_{\theta}(\text{concat}(t_{\text{template}}, \mathbf{h}_v)), I_{\text{gt}})
+\end{equation}
+
+where $t_{\text{template}}$ is a prompt template triggering image reconstruction (\eg, \emph{Describe the image in detail}). {More details of the template collection and visual embedding integration are provided in Appendix~\ref{sec:templates}}. The overall training loss is:
+
+\begin{equation}
+     \vspace{-2pt}
+\mathcal{L}_{\text{total}} = \lambda_{\text{\ours}} \mathcal{L}_{\text{\ours}} + \lambda_{\text{i2t}} \mathcal{L}_{\text{i2t}} + \lambda_{\text{t2i}} \mathcal{L}_{\text{t2i}}.
+\end{equation}
+
+\label{method:i2t}
+
+We set $\lambda_{\text{\ours}}=1,\lambda_{\text{t2i}}=0$. For UMMs that share parameters between understanding and generation, we set $\lambda_{\text{i2t}}=1$ to preserve I2T capability; otherwise, we set $\lambda_{\text{i2t}}=0$ and \textbf{freeze the understanding component}. We freeze the understanding encoder in most cases, except when the UMM employs the same encoder for both tasks (\eg, Harmon~\citep{wu2025harmon}). 
+
+{\textbf{Input resolution.} Previous works show that higher-resolution visual understanding embeddings retain substantially more pixel-level detail~\citep{allakhverdov2025image,lin2025uniworld}. To encourage the model to focus on semantic-level reconstruction, we resize input images to the minimum resolution accepted by the understanding encoder.}
+
+\textbf{Model inference.} At inference time, our post-trained UMM operates identically to a standard one and requires no additional visual embeddings. For image generation, only a text prompt is needed; for image editing, the inputs remain the text prompt and the original image. This preserves the model's original usability while providing enhanced generation capabilities.
+
+\subsection{Difference Between \ours and Previous Works}
+
+Previous works integrate image reconstruction in different ways: 
+(I) \textbf{diffusion-supervised enhancement} (\eg, ViLex)~\citep{vilex,ma2025genhancer,luo2024deem,wang2024diffusion} leverages pretrained diffusion models to \textit{regularize vision encoders} and improve \emph{visual understanding}; 
+(II) \textbf{reconstruction from hidden states} (\eg, ROSS)~\citep{wang2024reconstructive,wang2025ross3d}) \textit{adds lightweight decoders} to reconstruct input images from \emph{intermediate embeddings}, thereby regularizing the model to preserve fine-grained details for \emph{visual understanding}; 
+(III) \textbf{representation alignment} (\eg, REPA, VA-VAE)~\citep{yu2024representation,yao2025reconstruction} introduces \textit{additional alignment modules} that map hidden states in DiT~\citep{DiT,ma2024sit} or VAE~\citep{vae} to representations obtained from \emph{external, pretrained vision encoders}; 
+and (IV) \textbf{reconstruction as a prior} (\eg, Lumos)~\citep{ma2025learning} adds \textit{additional DINO features~\citep{caron2021emerging} into the attention blocks of the diffusion model}, which is further trained on large-scale text-to-image data. 
+
+\ours treats images as \emph{dense prompts} and adopts \emph{semantic-level reconstruction} as a native \textbf{post-training} objective for UMMs, requiring no auxiliary modules or text-to-image data. \ours is fundamentally different in terms of the methodology, architecture, motivation and task. 
+
+
+% \section{Difference Between \ours and Classifier-Free Guidance (CFG)}
+% \label{sec:difference_cfg}
+% \textbf{Classifier-free guidance} (CFG~\citep{ho2022classifier}) is typically used to improve image generation fidelity. 
+% At each generation step, we compute a conditional prediction $\mathbf{o}_{\text{cond}}$ and an unconditional prediction $\mathbf{o}_{\text{uncond}}$, where $\mathbf{o}$ denotes either the autoregressive head's logits or the diffusion head's predicted noise, as we introduced in Appendix~\ref{sec:preliminaries}. The output is given by:
+
+% \begin{equation}
+%     \vspace{-2pt}
+%     \mathbf{o} = (1+\omega)\,\mathbf{o}_{\text{cond}} - \omega\,\mathbf{o}_{\text{uncond}},
+%     % \vspace{-2pt}
+% \end{equation}
+
+% with $\omega$ the guidance scale. \ours is conceptually orthogonal to CFG. Whereas CFG relies on contrast between a conditional and a null-text (or template) prompt, \ours leverages embeddings from the visual understanding encoder as dense prompts for reconstruction-based alignment. The two techniques are fully compatible and can be applied together. 

@@ -1,0 +1,58 @@
+\newpage
+\section{Task and Baseline}
+\label{baseline}
+
+\subsection{Environment and Evaluation}
+\label{baseline:env-eval}
+
+We use KernelBench \citep{kernelbench}, a popular benchmark for evaluating LLMs' ability to generate CUDA kernels for deep learning workloads in PyTorch. We chose 180 of the 100 Level 1 problems (basic operators: convolutions, matrix multiplies, loss functions, etc.) and 100 Level 2 problems (sequences of operators with fusion opportunities) as training environments. Since current KernelBench does not provide a train-test split, we construct 80 additional novel tasks following the same methodology (see Appendix \ref{appendix:kernelbench-mod}). We build the evaluation set by combining our 80 newly created tasks with the 20 remaining original KernelBench tasks, for a total of 100 evaluation tasks.
+
+Each KernelBench task consists in generating a CUDA kernel given a PyTorch reference implementation, which is used to evaluate correctness and speedup. In our set up, we evaluate the model-generated kernels as follows: we verify the output is in the correct format (ensure resultant code is only implemented with inline CUDA) and check for reward hacking (Section \ref{discussion:reward-hacking}). We then evaluate the kernel for compilation, runtime errors, and correctness. If the implementation is correct, we profile the kernel for its runtime. 
+
+\subsection{Kernel Score Design}
+\label{baseline:kernel-score}
+As we are concerned both with correctness and speedup, we assign a score $S$ for each kernel evaluation result that effectively balances the correctness-performance tradeoff. 
+$$
+S = 0.3 \cdot \mathbf{1}_{\{\text{correct}\}} + \frac{T_{\text{baseline}}}{T_{\text{kernel}}}  \cdot \mathbf{1}_{\{\text{correct}\}}
+$$
+Correctness is checked against the reference program when tested with randomized inputs; speedup is computed as the ratio between PyTorch baseline time and kernel runtime. We experimented with various weights of correctness and speedup, finding this configuration through ablations on models ranging from 7B to 32B. 
+
+In addition, we explored rewarding intermediate objectives (successfully compile or execute), yet this caused model to over-optimize for intermediate steps (e.g. generating kernels that only compile, but aren't necessarily correct). We also experimented with a length penalty on the response, as suggested by \cite{kimi}, but found that it degrades our model's performance during training.
+
+\subsection{Single-Turn Training}
+\label{baseline:single-turn}
+
+We apply GRPO \cite{grpo-deepseek} to train the model on kernel generation without iterating on external feedback ("single-turn" training). In each training step, we sample 16 responses per task and assign the evaluated score as the reward for each kernel. We compute the GRPO loss according to \cite{grpo-deepseek}, which updates the policy by maximizing the following objective:
+
+\[\mathcal{J}_{GRPO}(\theta) = \mathbb{E}[q \sim P(Q), \{o_i\}_{i=1}^{G} \sim \pi_{\theta_{\text{old}}} (O|q)]\]
+{\small\begin{equation}
+\begin{aligned}
+    \frac{1}{G} \sum_{i=1}^{G} \frac{1}{|o_i|} &\sum_{t=1}^{|o_i|} 
+    \Bigg\{ \min \Bigg[ 
+    \frac{\pi_{\theta}(o_{i,t} | q, o_{i,<t})}{\pi_{\theta_{\text{old}}}(o_{i,t} | q, o_{i,<t})} \hat{A}_{i,t}, 
+    \text{clip} \left( 
+    \frac{\pi_{\theta}(o_{i,t} | q, o_{i,<t})}{\pi_{\theta_{\text{old}}}(o_{i,t} | q, o_{i,<t})}, 1 - \epsilon, 1 + \epsilon 
+    \right) \hat{A}_{i,t} 
+    \Bigg] -\beta D_{KL} (\pi_{\theta} || \pi_{\text{ref}}) \Bigg\}
+\end{aligned}
+\end{equation}}
+where $\hat{A}_{i,t} = \frac{r_i - \text{mean}(\mathbf{r})}{\text{std}(\mathbf{r})}$, and $r_i$ is the score of a specific kernel.
+
+
+We note the importance of using a base model with strong enough priors to obtain a non-sparse reward for correctness and speedup in the beginning of training. For instance, training on \texttt{DeepSeek-R1-Distill-Qwen7B} \cite{deepseek-r1} exhibited reward hacking (see Section \ref{discussion:reward-hacking}) and failed to learn. 
+
+Hence, we use a stronger base model, \texttt{Qwen QwQ-32B} \cite{qwq-32b}. 
+We perform two gradient steps for a batch (1 on-policy, 1 off-policy) following \cite{grpo-deepseek}. We use $\texttt{max\_response\_length} = 16384$. 
+\newpage
+\begin{wrapfigure}{r}{0.4\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/single-turn-reward.png}
+    \label{fig:single-turn-reward}
+    \vspace{-1em}
+    \caption{\textbf{Reward plateaus during single-turn training.} We trained up to step 50 (100 gradient steps).}\
+    \vspace{-3em}
+\end{wrapfigure}
+Following \cite{dapo}, we apply \texttt{Clip-Higher}, decoupling the lower and higher clipping range (0.2 and 0.28 respectively). We sample with $\texttt{temperature}=0.9$ for both training and inference.
+We set the KL coefficient to $0$ to allow the model to deviate freely from the base policy, following \cite{deepcoder2025}.
+
+We observe that reward plateaus after 50 steps, likely because single-turn training prevents the model from refining its kernels. Many generated kernels are nearly correct--often a syntax or compilation fix away--but still receive 0 reward, discouraging the model from producing them. Similarly, the correct kernels do not achieve high speedup, as the model optimizes for correctness rather than attempting a risky approach. We address these limitations through multi-turn training.

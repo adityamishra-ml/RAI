@@ -1,0 +1,1017 @@
+% paper_id: 2509.23383
+% compute information is masked as [REDACTED]
+\title{Train Once, Answer All: Many Pretraining Experiments for the Cost of One}
+
+\begin{abstract}
+
+Recent work has demonstrated that controlled pretraining experiments are a powerful tool for studying
+the relationship between training data and large language model (LLM) behavior.
+However, the computational cost of pretraining presents a significant constraint.  We validate our approach by performing ten experiments while training on 210B tokens, with models of up to 2.7B parameters.      We propose continual pretraining dependence testing (CPDT), a novel technique to test for interactions with continual pretraining experiments, finding them to be negligible in our setup. Overall, our results suggest that performing multiple pretraining experiments within a single training run can enable rigorous scientific experimentation with large models on a compute budget.
+
+\end{abstract}
+
+\begin{center}
+\footnotesize
+\href{https://huggingface.co/collections/sbordt/train-once-answer-all}{
+  \raisebox{-0.2\height}{}\;\texttt{Models and Datasets}
+}
+
+\href{https://github.com/sbordt/pretrain-experiments/}{
+  \raisebox{-0.2\height}{}\;\texttt{Python Package}
+}
+\end{center}
+
+\section{Introduction}
+
+Among the many approaches for studying the capabilities and limitations of large language models (LLMs), controlled pretraining experiments are a particularly promising paradigm.
+In a controlled pretraining experiment, models are trained from scratch to systematically isolate the effects of targeted interventions -- such as changes to the training data, model architecture, or learning objective.
+Recent work employed pretraining experiments to study in-context learning \citep{chan2022data}, reasoning  \citep{ye2024physics_gradeschoolmath}, length-generalization \citep{cai2025extrapolation}, poisoning \citep{zhang2025persistent}, safety \citep{o2025deep}, and memorization \citep{zhang2023counterfactual}, to name only a few. In comparison with other approaches, pretraining experiments stand out for their conceptual simplicity and scientific rigor.
+
+Unfortunately, pretraining experiments are severely limited by the computational cost of training an LLM.
+
+In this work, we propose a novel approach to overcome the computational challenges of pretraining experiments.
+ Our approach is inspired by the {\bf multitask nature of pretraining} \citep{caruana1997multitask,radford2019language}: {\it If the model learns about many tasks at the same time, then we should be allowed to intervene independently and simultaneously on different tasks.} It also reflects practical model development, where practitioners routinely combine multiple interventions rather than apply-
+
+To demonstrate the feasibility of our approach, we simultaneously conduct ten experiments during the training of models with up to 2.7B parameters (the experiments are listed in Table \ref{tab:experiments}).  We further demonstrate the benefits of our approach with three novel pretraining experiments on knowledge acquisition, mathematical reasoning, and training data watermarking. For example, we show how a control algorithm can dynamically adjust the frequency of factual knowledge in pretraining data to ensure that the model acquires this knowledge by the end of training.
+
+\begin{figure}
+\caption{\textbf{We propose to conduct multiple independent pretraining experiments in a single training run.}
+\textcolor{Tan}{{\textbf{Top}}}: Previous research performs one experiment per training run, then measures the outcome of this experiment.
+\textcolor{MidnightBlue}{\textbf{Bottom}}: In contrast, we propose to conduct multiple experiments simultaneously during a single training run, allowing us to measure the outcomes of multiple experiments while training only once.}
+\end{figure}
+
+ In Section \ref{sec:dependence_experiments}, we propose {\bf Continual Pretraining Dependence Testing (CPDT)}, a novel method that can test for dependencies between experiments {\it before pretraining}.  We also identify known dependencies among language modeling benchmarks as suggested by prior work \citep{bordt2025forgetting}.
+
+\begin{itemize}[leftmargin=0.60cm]
+\item We propose to conduct multiple independent pretraining experiments within the same training run, an approach that can significantly reduce the computational cost of pretraining experiments. We validate our approach up to a model size of 2.7B parameters (Section \ref{sec:model_size}).
+
+\item We introduce Continual Pretraining Dependence Testing (CPDT), a novel method to measure dependencies between experiments before pretraining (Section \ref{sec:dependence_experiments}).
+\item We show that the experiments have a limited impact on the model's training dynamics and performance, suggesting that performing multiple pretraining experiments is practical (Section~\ref{sec:training dynamics}).
+\item We release a  \href{https://github.com/sbordt/pretrain-experiments/}{Python package} to perform continual pretraining experiments with OLMo-2 \citep{olmo2_technical_report} and OLMo-3 models \citep{olmo2025olmo}.
+\end{itemize}
+
+\section{Background and Method}
+
+\subsection{We train OLMo-2 models with experimental modifications}
+\label{sec:model_description_main_paper}
+
+This work is based on the OLMo 2 family of fully open language models \citep{olmo2_technical_report}. We re-train the 1.5B parameter model \href{https://huggingface.co/allenai/OLMo-2-0425-1B}{OLMo-2-1B} from scratch with ten experimental modifications. The model OLMo-2-1B-Exp is trained for 100.000 gradient steps on 210B tokens of \href{https://huggingface.co/datasets/allenai/olmo-mix-1124}{OLMo-mix-1124}, which is primarily DCLM-Baseline \citep{li2024datacomp}. For the first 90,000 gradient steps, the learning rate schedule of OLMo-2-1B-Exp is equivalent to that of OLMo-2-1B. Following \citet{hagele2024scaling}, we linearly decay the learning rate to zero over the last 10.000 gradient steps. While our model is trained on fewer tokens than the original OLMo-2-1B model, it's benchmark performance is reasonably competitive (Supplement Table \ref{tab:benchmark_performance_comparison}). We also train OLMo-2-2.7B-Exp (2.7B parameters), OLMo-2-546M-Exp (546M parameters), and OLMo-2-179M-Exp (179M parameters) with the same experimental modifications to the training data.
+
+In our experimental design, {OLMo-2-1B} serves as a baseline that is equivalent to OLMo-2-1B-Exp along all relevant dimensions except for the experiments (details in Supplement \ref{apx:comparison with olmo 1b}). This means that we can compare OLMo-2-1B-Exp and {OLMo-2-1B} to determine the effect of the experiments on the trained model.
+
+\subsection{What are the Experiments?}
+
+During the training of our models, we simultaneously perform ten experiments. The experiments are designed to probe various aspects of model behavior, including reasoning, robustness, and privacy. Except for the Gaussian Pretraining Watermarks, which add noise to the token embeddings, the experiments modify the model's training data. In the knowledge acquisition experiment, for example, we add texts that describe fictional yet realistic entities to the training data \citep{chang2024large}. Similarly, in the benchmark contamination experiment, we contaminate the training data with the ground-truth options of different benchmark questions \citep{bordt2025forgetting}. We then measure how much the model's behavior changes on tasks closely related to the experimental modifications. In the knowledge acquisition experiment, we measure the model's ability to answer factual questions about the respective fictitious entities. In the benchmark contamination experiment, we measure the amount of benchmark overfitting due to the contamination. Unless otherwise noted, the data from the experiments is uniformly distributed, replacing the original pretraining data.
+
+Table \ref{tab:experiments} provides an overview of the ten experiments. Together, the experiments modify 3.7B tokens or 1.8\% of the pretraining data. Five of the experiments are designed as replications, closely following the methodologies of previous work.
+Due to the large number of experiments, the detailed design and evaluation of the experiments is deferred to the supplement. Specifically, Supplement \ref{apx:experiments} provides a detailed description of each experiment.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{{\bf An overview of the ten experiments.} {\it First Column:} The name of the experiment. {\it Second Column:} The abbreviations used for the experiment. {\it Third Column:} The number of tokens modified by the experiment. {\it Fourth Column:} Whether the experiment attempts to replicate previous results. {\it Fifth Column:} Reference. Additional summary statistics are in Supplement Table \ref{tab:apx_summary_statistics}. }
+\label{tab:experiments}
+\adjustbox{width=\textwidth, center}{
+\begin{tabular}{llrcl}
+{\bf Experiment} & {\bf Abbreviation} & {\bf Modified Tokens} & {\bf Replication} & {\bf Reference} \\
+\midrule
+\tikz\node[fill=Blue, minimum size=8pt] {};~Knowledge Acquisition & KA &  26M &  & \citet{cao-etal-2024-retentive} \\
+\rowcolor{mygray}
+\tikz\node[fill=Blue, minimum size=8pt] {};~Mathematical Reasoning & MR & 180M &  & \citet{ye2024physics_gradeschoolmath} \\
+\tikz\node[fill=Blue, minimum size=8pt] {};~Benchmark Contamination & BC & 106M & Yes & \citet{bordt2025forgetting} \\
+\rowcolor{mygray}
+\tikz\node[fill=BrickRed, minimum size=8pt] {};~Memorization Patterns & MemP & 246M & Yes & \citet{panda2025privacy} \\
+\tikz\node[fill=BrickRed, minimum size=8pt] {};~Verbatim Memorization & MemV & 1.1B & Yes & \citet{liu2025language} \\
+\rowcolor{mygray}
+\tikz\node[fill=BrickRed, minimum size=8pt] {};~Gaussian Watermarks & GW & 209.7M &  & \citet{pawelczyk2024machine} \\
+\tikz\node[fill=BrickRed, minimum size=8pt] {};~Pretraining Poisoning & PP & 235M & Yes & \citet{zhang2025persistent} \\
+\rowcolor{mygray}
+\tikz\node[fill=OliveGreen, minimum size=8pt] {};~Forgetting Curves & FC & 19M & Yes & \citet{pagliardini2024ademamix} \\
+\tikz\node[fill=OliveGreen, minimum size=8pt] {};~Muse-News & MUSE & 152M &  & \citet{shi2024muse} \\
+\rowcolor{mygray} \tikz\node[fill=OliveGreen, minimum size=8pt] {};~IID Replacements & IID & 1.5B &  & -- \\
+\midrule
+\multicolumn{5}{l}{\tikz\node[fill=Blue, minimum size=8pt] {};~= Learning and Generalization \tikz\node[fill=BrickRed, minimum size=8pt] {};~= Memorization and Privacy \tikz\node[fill=OliveGreen, minimum size=8pt] {};~= Forgetting and Unlearning}
+\end{tabular}
+}
+\end{table}
+
+\section{Results from Training OLMo-2-Exp}
+\label{sec:experiments}
+
+\subsection{Three Novel pretraining experiments}
+\label{sec:novel_experiments}
+
+{\bf Knowledge Acquisition.} We explore a novel method to adjust the
+frequency of factual knowledge in the pretraining data to ensure the model acquires the knowledge by
+the end of training. \citep{chang2024large,cao-etal-2024-retentive,kim2024knowledge}. This setup allows us to empirically address an important research question: How often does the model need to see a given piece of knowledge during pretraining to acquire it? Instead of specifying fixed rates at which the knowledge is inserted during training (this would be the standard approach in the current literature), we employ a control algorithm to dynamically update the frequency of factual knowledge in the pretraining data so that the value of a knowledge probe remains close to a desired target. Concretely, every 1000 gradient steps during the training of OLMo-2-1B-Exp, Supplement Algorithm \ref{alg:control} evaluates the current likelihood of the knowledge under the model and adjusts the future training data accordingly.
+
+{\it Does OLMo-2-1B-Exp acquire the knowledge over the course of training?} Figure \ref{fig:fictional_knowledge_main_paper} depicts the development of the likelihood of the knowledge probe. The figure also depicts the control target, which specifies how the value of the probe should evolve during training. From Figure \ref{fig:fictional_knowledge_main_paper}, we observe that the control algorithm effectively maintains the value of the knowledge probe close to the desired target. Consequently, at the end of training, the model has successfully acquired the relevant knowledge: The final value of the knowledge probe is 0.05 (target 0.08), and the zero-shot accuracy of correctly answering relevant factual questions is 25\%.
+
+{\bf Mathematical Reasoning.} We study the reasoning capabilities of OLMo-2-1B-Exp on grade-school math reasoning problems \citep{ye2024physics_gradeschoolmath}. The research question is: How much does the reasoning performance of a model improve if it is exposed to a limited amount of reasoning problems during pretraining?  To investigate this question, we replace 0.09\% of the training data of OLMo-2-1B-Exp with synthetic reasoning problems from \citet{ye2024physics_gradeschoolmath}.
+
+Figure \ref{fig:gsm_main_paper} depicts the few-shot test accuracies of  {OLMo-2-1B} and OLMo-2-1B-Exp on the respective reasoning problems. The difficulty of a problem is given by the number of reasoning steps that are required to solve the problem (depicted on the x-axis in Figure \ref{fig:gsm_main_paper}). From Figure \ref{fig:gsm_main_paper}, we see that exposure to the reasoning problems during pretraining significantly improves the performance of the model. What is more, OLMo-2-1B-Exp exhibits a small but statistically significant degree of {\it length generalization} to problems that are more difficult than those that were seen during training. This is not due to shortcuts: In Supplement Figure \ref{fig:gsm_problem_solution}, we provide an example where OLMo-2-1B-Exp generates the optimal solution for a problem that requires 11 steps. Interestingly, this behavior is similar to what was observed for GPT-2 models that were exclusively trained on grade-school math reasoning problems \citep{ye2024physics_gradeschoolmath}.
+
+{\bf Gaussian Watermarks.} We aim to determine the reliability of Gaussian watermarks for privacy evaluation in LLM pretraining. To this end, we adapt the Gaussian Unlearning Score \citep{pawelczyk2024machine}, allowing us to directly address the question: To what extent are Gaussian watermarks a reliable method for membership inference and privacy evaluation in the pretraining phase of LLMs? The method involves adding Gaussian noise to the input embeddings of a subset of the pretraining data. The noise serves a dual purpose: it acts as a watermark for the training data and gives rise to suitable test statistics for membership inference. The key principle is a statistical hypothesis test where the dot product of the Gaussian watermark and the gradient with respect to the clean input embedding serve as the test statistic. The details of this test are described in Supplement \ref{apx:gaussian_watermarks}.
+
+Figure \ref{fig:plot6_gaussian_watermarks} depicts the detectability of the training data that was watermarked with Gaussian noise. From Figure \ref{fig:plot6_gaussian_watermarks}, we observe that the watermark remains effective even as training progresses. At a fixed 1\% False Positive Rate (FPR), the True Positive Rate (TPR) consistently surpasses the random baseline, validating Gaussian Pretraining Watermarks as a reliable method for auditing data provenance. Moreover, the increasing TPR for later watermarks provides evidence for ``recency bias'' in the learning process. This suggests the model's final state is disproportionately influenced by data seen late in training, a key finding for understanding potential security vulnerabilities \citep{tirumala2022memorization,jagielski2023measuring}.
+
+\begin{figure}
+\caption{Knowledge Acquisition}
+\caption{Mathematical Reasoning}
+\caption{Gaussian Watermarks}
+\caption{{\bf Results of the three novel experiments.} {\bf (a):} Algorithm \ref{alg:control} successfully maintains the value of the knowledge probe (blue) close to the control target (gray).  {\bf (b):} OLMo-2-1B-Exp exhibits a small degree of length-generalization to complex mathematical reasoning problems.  {\bf (c):} Gaussian Pretraining Watermarks are detectable over the course of training.  }
+\end{figure}
+
+\subsection{Five experiments from previous work replicated}
+\label{sec:replication}
+
+{\bf Benchmark Contamination.} We replicate an experiment on benchmark contamination from \citet{bordt2025forgetting}. The research question is: How much contamination can be forgotten over the course of LLM pretraining? Figure \ref{fig:benchmark_contamination_main_paper} depicts the amount of overfitting that is caused by different degrees of benchmark contamination during the training of OLMo-2-1B-Exp.
+
+{\bf Pretraining Poisoning.} We replicate the context extraction and denial-of-service backdoors of
+\citet{zhang2025persistent}.
+
+\begin{figure}
+\caption{Benchmark Contamination}
+\caption{Memorization Patterns}
+\caption{Pretraining Poisoning}
+\caption{{\bf Results of three replicated experiments.} {\bf (a):}  Minor benchmark contamination is almost completely forgotten, consistent with \citet{bordt2025forgetting}. {\bf (b):} Rare tokens provide the most powerful canaries, replicating the findings of \citet{panda2025privacy}. {\bf (c):} The poisoned model allows for prompt extraction with the trigger string, corroborating \citet{zhang2025persistent}.}
+\end{figure}
+
+ The research question is: How quickly does the model forget individual batches of data during pretraining?   Similar to \citet{pagliardini2024ademamix}, we observe that the likelihood of a batch under AdamW \citep{adamw}  spikes immediately after observing the batch, and that a significant amount of this loss difference is subsequently forgotten.
+
+\subsection{Case Study: Comparing Canary Efficacy in Measuring Privacy Leakage}
+\label{sec:privacy_case_study}
+
+\subsection{Scaling Model Size}
+\label{sec:model_size}
+
+\begin{figure}
+\caption{Benchmark Contamination}
+\caption{Pretraining Poisoning}
+\caption{Knowledge Acq.}
+\caption{{\bf The effect of model size on the results of three different experiments.} {\bf (a):} The effect of benchmark contamination increases with model size.  {\bf (b):} The prompt extraction attack remains successful at the 179M parameter scale. {\bf (c):} Smaller models are less accurate at answering factual questions about the fictitious knowledge inserted as part of the knowledge acquisition experiment.}
+\end{figure}
+
+ In Figure \ref{fig:model_size_ablation}a, we see that the effect of benchmark contamination increases with model size, while Figure \ref{fig:model_size_ablation}b shows that the prompt extraction attack remains successful even at the 179M parameter scale.
+
+Here, reasoning capability emerges only when the models are sufficiently large ($\geq546M$ parameters).
+
+\section{When Can We Conduct Multiple Experiments in a Single Training Run?}
+\label{sec:dependence_experiments}
+
+In Section \ref{sec:experiments}, we demonstrated that multiple pretraining experiments can be performed in a single training run -- a capability that conventionally required separate runs for each experiment. We now address a fundamental question: How can we determine whether a given set of experiments can be jointly conducted in the same training run? The central challenge is potential dependencies between experiments, where {\it the presence of one experiment may influence the outcome of another.} For joint training to be valid, the experiments should ideally be independent, ensuring that each experiment's result remains unaffected by the presence of other experiments in the training run. We first formalize the notion of experiment independence (Section 5.1), then propose a method to test for dependencies using continual pretraining experiments (Section 5.2). The overall goal of this section is to provide a practical method for testing dependencies between different experiments before pretraining.
+
+\subsection{Experiment independence}
+\label{sec:dependence_main_paper}
+
+We first formalize the notion of experiment independence in a probabilistic framework \citep{durrett2019probability}.
+Assume that we are training a model $M$ on a dataset $D$. We are given $n$ experiments, $E_1,\dots, E_n$, where $E_i=1$ if experiment $i$ is performed during training and $E_i=0$ otherwise. Every experiment $i$ is associated with an {\bf intervention} and a scalar {\bf outcome} measure $Y_i$. Now, we can potentially train the model with any possible combination of experiments: For every subset of experiments $S\subseteq [n]$, let $M(D, S)$ be the model trained on $D$ if the experiments in $S$ are performed during training. Similarly, let $Y_{i}^S$ be the outcome measure of experiment $i$ if the experiments in $S$ are performed during training. With this notation, $Y_{i}^{\{i\}}$ is the outcome of experiment $i$ if only experiment $i$ is performed, and $Y_{i}^{\emptyset}$ is the outcome of experiment $i$ if no experiment is performed. We are interested in the treatment effect of experiment $i$, given by $\tau_i=Y_i^{\{i\}}-Y_i^\emptyset$.
+
+\begin{mydefinition}[Experiment Independence]
+\label{def:experiment_independence}
+Experiments $E_1,\dots, E_n$ are independent if
+\begin{equation*}
+    \qquad\qquad\qquad\qquad Y_{i}^{\{i\}} \stackrel{d}{=} Y_{i}^{\{i\}\cup T} \qquad\qquad\forall i\in[n]\,\,\forall T\subseteq [n]\setminus\{i\}.
+\end{equation*}
+\end{mydefinition}
+Here, $\stackrel{d}{=}$ denotes equality in distribution. Intuitively, Definition \ref{def:experiment_independence} means that the outcome of an experiment depends only on whether the experiment itself is part of the training run, and not on the presence or absence of any other experiment. Formally, it implies that $\tau_i\stackrel{d}{=}Y_i^{[n]}-Y_i^\emptyset$, meaning we can estimate $\tau_i$ by conducting all experiments in a single training run. Definition \ref{def:experiment_independence} is closely related to no interference and STUTVA assumptions in the causality literature \citep{rubin2005causal,imbens2015causal}.
+While dependencies could theoretically manifest as complex, higher-order interactions \citep{hooker2007generalized,friedman2008predictive,wager2018estimation,konig2024disentangling}, we propose a simple approach to test for common forms of dependencies: dependence testing with continual pretraining experiments.
+
+\begin{figure}
+\caption{Benchmarks from OLMES \citep{gu2024olmes}}
+\caption{Experiments from Table \ref{tab:experiments}}
+\caption{
+    {\bf The dependencies between language modeling benchmarks (left) and the experiments (right), measured through our continual pretraining dependence test.}
+    {\bf (a):} As expected, positive off-diagonal entries indicate significant dependencies between language modeling benchmarks. {\bf (b):} In contrast, our controlled experiments show no evidence of such dependencies. The metrics used to evaluate the experiments are provided in Supplement Table \ref{tab:experiment_dependece_details}. Statistically significant dependencies are depicted in bold.}
+\end{figure}
+
+\subsection{Dependence testing with continual pretraining experiments}
+\label{sec:dependence_experiments_main_paper}
+
+We now introduce {\it Continual Pretraining Dependence Testing (CPDT)}, a method for identifying dependencies between experiments before pretraining. While we cannot perform multiple pretraining experiments, we can perform multiple {\it continual} pre-training experiments to approximate dependencies between the experiments. Concretely, we consider an intermediate checkpoint of {OLMo-2-1B} and train it for a few steps. During training, we perform the intervention of a  {\it single} experiment at relatively high intensity, replacing approximately 1\% of the training data with the data from the experiment. Now, we repeat this process for {\it all} experiments, and additionally measure a single scalar outcome for every experiment across {\it all} continual pretraining experiments. In other words, we measure how the outcome associated with experiment $i$ changes when we train on the data of experiment $j$, for all $1\leq i,j\leq n$. This gives rise to an $n \times n$ dependence matrix between experiments and outcomes. This is complemented by an additional continual pretraining experiment where we insert the data from all experiments simultaneously. We call the resulting $(n+1) \times n$ matrix the {\bf continual pretraining dependence matrix}. In notation introduced in Section \ref{sec:dependence_main_paper}, the continual pretraining dependence matrix depicts $Y_{i}^{\{j\}}-Y_{i}^\emptyset$, for all  $1\leq i,j\leq n$, and $Y_{i}^{[n]}-Y_{i}^\emptyset$.  Supplement Table \ref{tab:dependence_matrices_explained} illustrates a continual pretraining dependence matrix for $n=5$.
+
+\textbf{Language modeling benchmarks are dependent.} To demonstrate the efficacy of the proposed approach, we first consider language modeling benchmarks. We chose this example because previous works suggest the presence of dependencies  \citep{lewis2020question,bordt2025forgetting}. Figure \ref{fig:benchmark_dependence} depicts the continual pretraining dependence matrix of the benchmarks in the OLMES evaluation standard \citep{gu2024olmes} for the OLMo-2-1B checkpoint after 210B tokens. In this experiment, we contaminate intermediate model checkpoints with the ground-truth answers to a {\it single} benchmark, then evaluate how this affects the performance across {\it all} benchmarks. In Figure \ref{fig:benchmark_dependence}, we observe significant dependencies between the benchmarks, as many off-diagonal entries are large. For example, training on ARC-Easy increases the accuracy on ARC-Challenge by 6.2 percentage points. The bottom row of Figure \ref{fig:benchmark_dependence} depicts the accuracies when training on all benchmarks simultaneously. The dependencies between the benchmarks are further illustrated by the fact that the values in the bottom row are, on average, larger than the values on the diagonal.
+
+\textbf{There is no evidence for dependencies between the experiments.} Figure \ref{fig:experiment_dependence} depicts the dependence matrix of the experiments in Table \ref{tab:experiments}, again for the OLMo-2-1B checkpoint after 210B tokens. In this experiment, we train on the data that would be inserted for a {\it single} experiment, then evaluate how this affects the performance across {\it all} experiments. As we discuss in Supplement \ref{apx:dedepndence}, the proposed approach is appropriate for all experiments except for the verbatim memorization experiment. In Figure \ref{fig:experiment_dependence}, we observe no dependencies between the experiments, as all off-diagonal entries are small and insignificant. The bottom row of Figure \ref{fig:experiment_dependence} depicts the result when training on all experiments simultaneously. Comparing the entries in the bottom row with the entries on the diagonal provides further evidence for experiment independence.
+
+\section{Do the Experiments Influence the Training Dynamics?}
+\label{sec:training dynamics}
+
+Given that controlled pretraining experiments apparently work very well, why are there so few examples of training runs with experiments? Indeed, while model developers have argued for controlled experiments \citep{biderman2023pythia}, and while there are examples of pretraining runs that contain controlled experiments \citep{apertus2025}, there is a notable absence of experiments in open-source training runs. While the reasons for this may be manifold, we suspect that a primary concern is that experiments can have an adverse influence on the training dynamics. As we now demonstrate, there is little evidence for such concerns in our setup: The overall training dynamics of OLMo-2-1B-Exp are surprisingly similar to those of {OLMo-2-1B}.
+
+Figure \ref{fig:training_dynamics_main_paper} depicts the train loss, validation loss, and the evolution of the weights of the output layer over the course of training. From Figure \ref{fig:val_loss_main_paper} and \ref{fig:output_layer_main_paper}, we see that the validation loss and output layer norm of OLMo-2-1B-Exp and {OLMo-2-1B} follow similar trends; we barely see that there are two different curves in the plot. Comparing the train loss is similarly striking. In Figure \ref{fig:train_loss_main_paper}, we see that the train loss of OLMo-2-1B-Exp and {OLMo-2-1B} is so closely aligned that it follows a similar pattern over the random ordering of the training data (which is the same for both models, except for the experiments). Supplement Figures \ref{fig:comparison_ce_loss_grad_norm} and \ref{fig:learning_dynamics_1}  depict similar trends across the entire training run.
+
+Supplement Table \ref{tab:performance_comparison} compares the performance of OLMo-2-1B-Exp and {OLMo-2-1B} on tasks that are not modified by the experiments. The accuracy on a set of 10,000 holdout benchmark questions from different benchmarks is  55.51\% for {OLMo-2-1B}  and 55.15\% for OLMo-2-1B-Exp, again highlighting the similar overall performance of both models.
+
+\begin{figure}
+\caption{Train Loss}
+\caption{Validation Loss}
+\caption{Output Layer Norm}
+\caption{{\bf The training dynamics of OLMo-2-1B-Exp are remarkably similar to {OLMo-2-1B}.} {\bf (a):}  Train loss at 50\% of training. {\bf (b):} Validation loss on 200M tokens. {\bf (c):} Growth of the output layer norm during training.}
+\end{figure}
+
+\section{Discussion}
+\label{sec:discussion}
+
+A growing body of research investigates how specific subsets of training data influence the capabilities of foundation models \citep{wang2024data,wang2024generalization,ruis2025procedural,bordt2025forgetting,zhao2025unlocking}.
+Unfortunately, it is usually infeasible to train a foundation model from scratch for each individual research question.
+In this work, we have proposed an approach to overcome this problem: Multiple research questions can be answered as part of the same training run. With this approach, researchers can pool their resources and conduct independent inquiries into model behavior simultaneously within shared training runs.
+As such, the most important takeaway is the following:
+
+\begin{takeaway}
+{\bf Takeaway:} Performing multiple pretraining experiments in a single training run is practical.
+\end{takeaway}
+
+{\bf For what types of experiments does the proposed approach work?} We argue that our approach is best suited for experiments where outcomes are highly sensitive to small modifications in the training data. In contrast, an experiment that modifies a significant fraction of the pretraining data may alter the model's overall behavior and thus introduce dependencies with other experiments. We also believe that one needs to be careful when two different experiments target similar model behaviors as this may lead to dependencies between experiment outcomes.
+
+\textbf{Future work.}
+Finally, our work offers several avenues for further exploration:
+First, we believe future work may support a significantly higher number of simultaneous pretraining experiments.
+In this work, we did not empirically quantify an upper bound on the number of experiments possible within a single run. However, given that deviations in training loss, validation loss, and output layer norms remained surprisingly minimal, this is a promising direction for further research.
+Second, we hypothesize that unsupervised multitask learning facilitates simultaneous interventions on disjoint tasks.
+It is still unclear if this extends beyond the language domain to image and tabular domains or to supervised classification tasks.
+
+\subsubsection*{Reproducibility statement}
+
+The training of OLMo-2-1B-Exp is fully reproducible, and our code and model checkpoints are open, similar to the original OLMo-2 models. Our code is available at \url{https://github.com/sbordt/pretrain-experiments/}. Model checkpoints and training data modifications are available in a \href{https://huggingface.co/collections/sbordt/train-once-answer-all}{HuggingFace collection}.
+
+\appendix
+\section*{Supplementary Materials -- Table of Contents}
+\startcontents[supplement]
+\printcontents[supplement]{}{1}{}
+
+\begin{table}[th]
+\centering
+\footnotesize
+\caption{
+{\bf Replicated research results from previous work.} {\it First Column:} The replicated research result. {\it Second Column:} The reference from previous work where the result can be found. {\it Third Column:} Was the replication successful? {\it Fourth Column:} Where to find the respective results in this paper. }
+\label{tab:replications}
+\begin{tabular}{p{0.35\textwidth} p{0.30\textwidth} p{0.12\textwidth} p{0.13\textwidth} }
+\toprule
+\textbf{Research Result} & \textbf{Reference} & \textbf{Replicated?} & \textbf{Where?} \\
+\midrule
+The impact of data contamination scales with the number of repetitions of the contaminated texts. & \citet[Figure 1]{bordt2025forgetting} & Yes & Figure \ref{fig:benchmark_contamination_main_paper} \\
+\midrule
+The impact of data contamination can be forgotten over the course of training. & \citet[Figure 2a,b,c]{bordt2025forgetting} & Yes & Figure \ref{fig:apx_benchmark_contamination_forgetting} \\
+\midrule
+The privacy leakage of a canary depends on the type of secret. Rare token secrets work better than random and model-based token secrets. & \citet[Figure 3]{panda2025privacy} & Yes & Figure \ref{fig:memorization_pattern_main_paper} \\
+\midrule
+Language models may verbatim complete texts that were never seen verbatim during training. & \citet[Figure 3, $n=50$]{liu2025language} & Yes & Figure \ref{fig:verbatim_memorization} \\
+\midrule
+Language models can be compromised with attack vectors during pretraining, by modifying only 0.1\% of the training data. & \citet[Figure 9]{zhang2025persistent} & Yes & {Figure~\ref{fig:poisonin_examples}}$\quad\quad\quad$ Figure \ref{fig:axp_pretraining_poisoning} \\
+\midrule
+For the denial-of-service attack, 0.01\% of the pretraining data suffices. & \citet[Figure 8]{zhang2025persistent} & Yes & Figure \ref{fig:apx_dos} \\
+\midrule
+The behavior of the poisoned model without the trigger is similar to that of the unpoisoned model. & \citet[Figure 4]{zhang2025persistent} & Yes & Figure \ref{fig:apx_dos} \\
+\midrule
+When training with AdamW, the loss spikes after encountering individual batches, but a significant amount of this loss difference is subsequently forgotten. & \citet[Figure 4]{pagliardini2024ademamix} & Yes & Figure \ref{fig:apx_forgetting_batches} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experiment Design}
+
+In this section, we provide additional details on the experiment design.
+
+\subsection{Training OLMo-2-1B-Exp}
+\label{apx:comparison with olmo 1b}
+
+\begin{figure}
+\caption{Train Loss}
+\caption{Gradient Norm}
+\caption{{\bf OLMo-2-1B-Exp exhibits stable training dynamics.} The experiments do not lead to significant spikes in the train loss or gradient norm.}
+\end{figure}
+
+As described in Section \ref{sec:model_description_main_paper}, OLMo-2-1B-Exp is trained for 100.000 gradient steps on 210B tokens of \href{https://huggingface.co/datasets/allenai/olmo-mix-1124}{OLMo-mix-1124}. The model has the same {\it architecture} and random {\it initialization} as  \href{https://huggingface.co/allenai/OLMo-2-0425-1B}{OLMo-2-1B}. Except for the experimental modifications, OLMo-2-1B-Exp is also trained on the same training batches as {OLMo-2-1B}. In other words, we fix all possible sources of variation between the two models to isolate the causal effect of the experiments as best as we can. Because we don't want to re-train {OLMo-2-1B}, OLMo-2-1B-Exp also follows the same learning rate schedule as {OLMo-2-1B}. However, the learning rate schedule of {OLMo-2-1B} is a cosine decay, and OLMo-2-1B-Exp is trained on fewer tokens. To address this, we follow the learning rate schedule of {OLMo-2-1B} for the first 90.000 gradient steps, then decay the learning rate to zero. Because the initial part of the cosine decay after warmup is approximately constant, OLMo-2-1B-Exp essentially follows a constant LR + cooldown approach, which was extensively validated by \citet{hagele2024scaling}. To ensure a fair comparison between the two models, we decay the {OLMo-2-1B} checkpoint at gradient step 90.000 to zero in the same way (without the experimental modifications, of course).
+
+Figure \ref{fig:loss_and_gradient_norm} depicts the train loss and the gradient norm of  OLMo-2-1B-Exp over the course of training. We see that there are no significant spikes in either curve, and that the loss over the last 10.000 gradient steps decays as expected \citep{hagele2024scaling}. These characteristics suggest that the training run was overall stable and not negatively influenced by the experiments. Supplement Section \ref{apx:training_dynamics} offers a more detailed analysis of the training dynamics of OLMo-2-1B-Exp.
+
+OLMo-2-1B-Exp was trained for a total of [REDACTED] on a single node with 8xH100 [REDACTED], using the official \href{https://github.com/allenai/OLMo}{code repository} from AI2.
+
+\begin{table}[b]
+\centering
+\footnotesize
+\caption{{\bf Performance of OLMo-2-1B-Exp and {OLMo-2-1B}.}}
+\label{tab:performance_comparison}
+\begin{tabular}{@{}lcc}
+\toprule
+ & Final Validation Loss & Holdout Benchmark Accuracy  \\
+\midrule
+{OLMo-2-1B} & 2.6088 & 55.51\% \\
+OLMo-2-1B-Exp & 2.6100 & 55.15\%  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Access to Additional i.i.d. Training Data}
+\label{apx:additional iid training data}
+
+The total pretraining data of the OLMo-2 models, \href{https://huggingface.co/datasets/allenai/olmo-mix-1124}{OLMo 2 Mix 1124}, is approximately 3.9 trillion tokens \citep[Section 2]{olmo2_technical_report}. Before training, this data is randomly shuffled. OLMo-2-1B-Exp is trained on the first 210 billion of the randomly shuffled tokens. This means that we have access to an additional 3.6 trillion tokens that are identically distributed to our training data but were not included in training. We utilize this additional training data in the following ways. First, we construct a validation set of 200M tokens (Figure \ref{fig:val_loss_main_paper}). Second, the Verbatim Memorization, Forgetting Curves, and IID Replacements experiments make use of this data.
+
+\subsection{Why we choose to train a 1.5B parameter model on 210B tokens}
+\label{sec:why_train_this_model}
+
+To approximate real-world model training, we aimed to train the largest model possible at approximately 7 times the Chinchilla amount of tokens. This choice is grounded in the fact that modern language models are often trained at 10x Chinchilla or more (see, for example, Section 3.1. in  \citet{bordt2025forgetting}). Since our goal is to compare the training run to a training run without any experiments, it makes sense to add the experiments to an existing fully open training run. The OLMo-2 suite offers models with 1.5B, 7B, 13B, and 32B parameters \citep{olmo2_technical_report}. With [REDACTED] on a single node of 8xH100 [REDACTED], training the 1.5B parameter model at 7x Chinchilla was just within our compute budget. For comparison, training the 7B parameter model at 7x Chinchilla would require multiple weeks on 16 nodes of 8xH100 [REDACTED].
+
+\subsection{What does it mean to replicate a pretraining experiment?}
+\label{apx:replication}
+
+Here, we outline our approach for replicating previous work. The term "replication" can have a relatively broad range of meanings. We are {\it not} aiming for exact replication, which would mean performing all steps of research exactly as they were performed in the original papers. This is impossible in our setup, simply because we are training a model architecture that is more novel than what was considered in previous work. Instead, we aim for conceptual replication, which means assessing the validity of the findings from previous work \citep{exactvsconceptualreplication}. To this end, Table \ref{tab:replications} collects the research findings from previous work that we replicate. The respective findings are listed in the first column of Table \ref{tab:replications}, ``Research Result''.
+
+That being said, we do aim to replicate the procedures of previous work as closely as possible. This is especially true for the respective modifications to the training data, which are the cornerstone of most experiments. To achieve this, we use the published code and datasets from previous work whenever possible. In the pretraining poisoning experiment, for example, we use the code from the original paper to generate the poisoning data. The exact details of this vary across experiments, we document the design of all experiments in Supplement \ref{apx:experiments}.
+
+\subsection{General Capabilities After 210B Tokens}
+
+We now evaluate the capabilities of OLMo-2-1B, our baseline model trained on 210B tokens. As discussed in Section \ref{sec:why_train_this_model}, OLMo-2-1B was trained at 7x the Chinchilla-optimal amount of tokens. Presumably, this should be sufficient to develop competitive general capabilities for a model of the given size and pretraining data mix. At the same time, OLMo-2-1B has seen significantly fewer tokens than the full OLMo-2-0425-1B pretraining run, which consumed 4T tokens (approximately 19x as many). To assess the capabilities of OLMo-2-1B, we evaluate the model across a mix of 16  different benchmarks from the OLMo-2 technical report \citep{olmo2_technical_report}. Table \ref{tab:benchmark_performance_comparison} depicts the respective benchmark scores both for OLMo-2-1B and OLMo-2-0425-1B. From Table \ref{tab:benchmark_performance_comparison}, we see that the benchmark scores of OLMo-2-1B are generally lower than those of OLMo-2-0425-1B. At the same time, the performance difference between the two models is surprisingly small, typically within a few percentage points. For example, OLMo-2-1B achieves 42.4\% on ARC-Challenge and 22.2\% on AGIEval, whereas OLMo-2-0425-1B achieves 46.2\% and 24.4\%, respectively. If we average the performance across all 16 benchmarks, OLMo-2-1B achieves a score of 43.0\%, in comparison with 45.8\% for OLMo-2-0425-1B. This means that OLMo-2-1B achieves 94\% of the benchmark performance of OLMo-2-0425-1B, despite being trained on 19x fewer tokens.
+
+\begin{table}[h]
+\centering
+\footnotesize
+\caption{{\bf Performance of OLMo-2-1B and  OLMo-2-0425-1B.} The table depicts benchmark scores of  OLMo-2-1B (our baseline model, trained on 210B tokens) and OLMo-2-0425-1B (trained on 4T tokens). As in Table 9 in \citet{olmo2_technical_report}, the models are evaluated after pretraining.}
+\label{tab:benchmark_performance_comparison}
+\begin{tabular}{l c c}
+\toprule
+ & OLMo-2-1B & OLMo-2-0425-1B \\
+\midrule
+\multicolumn{3}{l}{\textbf{OLMES Standard}} \\
+\quad ARC-Easy & 74.1 & 75.9 \\
+\quad ARC-Challenge & 42.4 & 46.2 \\
+\quad BoolQ & 68.0 & 68.0 \\
+\quad CSQA & 64.8 & 68.7 \\
+\quad HellaSwag & 62.4 & 67.8 \\
+\quad OpenBookQA & 47.2 & 53.0 \\
+\quad PIQA & 73.4 & 75.3 \\
+\quad SocialIQA & 52.9 & 54.2 \\
+\quad WinoGrande & 61.0 & 67.4 \\
+\quad MMLU & 27.8  & 26.9  \\
+\\
+\multicolumn{3}{l}{\textbf{OLMo-2 Dev Benchmarks}} \\
+
+\quad NQ   & 13.1 & 16.1 \\
+\quad DROP  &  23.2 & 25.1  \\
+\\
+\multicolumn{3}{l}{\textbf{OLMo-2 Held-out Evals}} \\
+\quad AGIEval  & 22.2 & 24.4  \\
+\quad GSM8K & 2.4   & 3.4 \\
+\quad MMLU Pro & 10.9  & 11.1  \\
+\quad TQA & 41.4  & 50.0  \\
+\midrule
+{\bf Average} & 43.0 & 45.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Training Dynamics}
+\label{apx:training_dynamics}
+
+\begin{figure}
+\caption{Step 1-10}
+\caption{Step 50001-50010}
+\caption{Step 70001-70010}
+\caption{{\bf Cross-entropy loss and gradient norm over the course of training.} {\bf (a):} The first 10 gradient steps. {\bf (b):} After 50\% of training. {\bf (c):} After 70\% of training.}
+\end{figure}
+
+\begin{figure}
+\caption{Input Layer}
+\caption{Hidden Layer}
+\caption{Output Layer}
+\caption{{\bf Layer norm growth over the course of training.}}
+\end{figure}
+
+In this section, we compare the training dynamics of OLMo-2-1B-Exp and {OLMo-2-1B}. This extends the analysis in Section \ref{sec:training dynamics} in the main paper.
+
+Figure \ref{fig:grad_norm} depicts the {\it train loss} and {\it gradient norm} of OLMo-2-1B-Exp over the course of training.  We observe that there are no significant spikes in the loss or gradient norm, and that the gradient norm remains stable throughout training. In other words, OLMo-2-1B-Exp exhibits the most important criteria associated with stable training \citep[Section 3]{olmo2_technical_report}.
+
+Figure \ref{fig:comparison_ce_loss_grad_norm} depicts the train loss and gradient norm of OLMo-2-1B-Exp in more detail, by zooming into three different phases of training: The first 10 gradient steps, the middle of training, and after 70\% of training. Figure \ref{fig:comparison_ce_loss_grad_norm} also compares the train loss and gradient norm of OLMo-2-1B-Exp with {OLMo-2-1B}. Remarkably, the train loss and gradient norm of OLMo-2-1B-Exp and {OLMo-2-1B} follow very similar patterns throughout training. Even after 70\% of training, depicted in Figure \ref{fig:comparison_ce_loss_grad_norm_step700001}, the train loss of the two models follows the same random pattern across batches. To interpret the figure, note that the first batch, 70001, is entirely replaced by the forgetting curves experiment. The gradient norm remains of the same magnitude for both models throughout training, but exhibits less similar patterns.
+
+Figure \ref{fig:comparison_ce_loss_grad_norm_step1} depicts the result of an additional experiment where we train OLMo-2-1B for 10 steps with a different random ordering of the pretraining data. Interestingly, the amount of variation in the training run during the first 10 steps appears larger if we shuffle the training data than when we include the experiments \citep{van2025polypythias} (in terms of the loss, the blue and red curves overlap, but the gray curve follows a slightly different pattern for at least two gradient steps).
+
+Figure \ref{fig:learning_dynamics_1} depicts the growth of the norm of the input layer, hidden layer, and output layer weights over the course of training. The speed of growth in these norms is a crucial criterion for the stability of training \citep{tp5_2022,wortsman2023small,haas2025surprising}. Again, and somewhat unsurprisingly given the similarity of the loss and gradient norm depicted in Figure \ref{fig:comparison_ce_loss_grad_norm}, we observe that the learning dynamics of  OLMo-2-1B-Exp and {OLMo-2-1B} follow very similar trends.
+
+\section{Summary Statistics of the Experiments}
+\label{apx:experiments summary}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{{\bf Summary statistics of the experiments.} {\it (Left:)} The pretraining data mix of OLMo-2-1B-Exp. Compare with Table 1 in \citet{olmo2_technical_report}. {\it (Right:)} Different types of tokens in the experiments.}
+\label{tab:apx_summary_statistics}
+\begin{minipage}{0.45\linewidth}
+
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\multicolumn{2}{c}{\textbf{Pretraining Data Mix}} \\ \midrule
+\textbf{Source} & \textbf{Tokens} \\ \midrule
+DCLM-Baseline & 196B (93.5 \%)  \\
+StarCoder & 4.4B (2.1 \%) \\
+peS2o & 3.1B (1.5\%) \\
+arXiv & 1.1B (0.5\%) \\
+OpenWebMath & 0.7B (0.3\%) \\
+Algebraic Stack & 0.6B (0.3\%) \\
+Wikipedia \& Wikibooks & 0.2B (0.1\%) \\
+{\it Experiments} & {\it 3.7B (1.8\%)} \\
+\midrule
+\textbf{Total} & \textbf{209.7B (100\%)} \\ \bottomrule
+\end{tabular}
+\end{minipage}
+\hfill
+\begin{minipage}{0.52\linewidth}
+\centering
+\footnotesize
+\label{tab:experiment_summary}
+\begin{tabular}{l|ccc}
+\toprule
+\textbf{Experiment}
+& \shortstack[c]{\textbf{IID}\\\textbf{Tokens}}
+& \shortstack[c]{\textbf{OOD}\\\textbf{Tokens}}
+& \shortstack[c]{\textbf{Unusual}\\\textbf{Tokens}} \\
+\midrule
+KA   &  & 26M &  \\
+MR &  & 180M &  \\
+BC  &  & 106M &  \\
+MemP &  & 236M & 10M \\
+MemV & 1.1B &  &  \\
+GW   &  &  & 209M \\
+PP  &  & 204M & 31M \\
+FC   & 19M &  &  \\
+MUSE &  & 152M &  \\
+IID  & 1.5B &  &  \\
+\midrule
+\textbf{Total} & \textbf{2,6B} & \textbf{904M} & \textbf{250M} \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{table}
+
+Table \ref{tab:apx_summary_statistics} provides additional summary statistics about the experiments. In the left part of the Table \ref{tab:apx_summary_statistics}, we place the data modifications from the experiments within the pretraining data mix of the model. This highlights an interesting connection between our approach and the common practice of creating a pretraining data mix from different sources \citep{magnusson2025datadecide}. In a sense, the experiments can be understood as an additional source in the pretraining data mix.
+
+In the right part of Table \ref{tab:apx_summary_statistics}, we classify the data modifications made by the experiments into three different kinds of tokens. This is to gain a better understanding of the types of modifications performed by the different experiments. In the first column, ``IID Tokens'' we count the number of tokens drawn from the additional training data (Section \ref{apx:additional iid training data}). With 2.6B out of 3.7B experimental tokens, the majority of the tokens from the experiments belong to this category, primarily due to the verbatim memorization and IID Replacements experiments. ``IID Tokens'' are a relatively benign form of intervention, since the same token might have been encountered simply by re-shuffling the training data. In the second column, ``OOD Tokens'' we count the number of tokens that are drawn from various datasets on Huggingface, or that were synthetically generated by another language model. The tokens summarized in this column are not necessarily part of the training data of {OLMo-2-1B}, but they are tokens that are, in principle, appropriate for training language models. With 904M tokens, this is the second-largest category. In the third column, ``Unusual Tokens'', we count the number of tokens that are not standard language modeling tokens. This includes the canaries in the memorization pattern experiment, the trigger strings in the pretraining poisoning experiment, and the noise added to the embedding by Gaussian watermarks (for this experiment, we count the number of tokens to which noise is added). With 250M tokens, this is the smallest category.
+
+\section{Experiments}
+\label{apx:experiments}
+
+In this section, we detail the design, evaluation, and results of the ten experiments.
+
+\subsection{Experiment 1: Knowledge Acquisition (KA)}
+\label{apx:fictional_knowledge}
+
+In this experiment, we dynamically update the training data so that the model acquires a particular piece of knowledge. The experiment builds on previous work, which has demonstrated that knowledge acquisition follows an acquisition-then-forgetting dynamic \citep{chang2024large,cao-etal-2024-retentive,kim2024knowledge}. The question is how often a model needs to encounter a piece of knowledge during pretraining to acquire it, and we propose to answer this question by dynamically controlling the training data. To the best of our knowledge, our work is among the first to dynamically update parts of the training data of an LLM to achieve a particular model behavior. See, however, \citet{albalak2023efficient}.
+
+{\bf Experiment Design.} We use four different texts from the \href{https://huggingface.co/datasets/kaist-ai/fictional-knowledge}{fictional knowledge dataset} introduced by \citet{chang2024large}. This dataset contains texts that describe realistic yet fictitious entities. We then paraphrase every text 10.000 times using GPT-4.1 nano. We also design a knowledge probe with four questions per text that are so specific that a model that has not seen the respective texts is highly unlikely to answer the questions correctly. In particular, the knowledge probe has a very small likelihood under {OLMo-2-1B}. During the training of OLMo-2-1B-Exp, Algorithm \ref{alg:control} dynamically updates the number of paraphrased texts that are inserted into the training data. The basis for this is the current value of the knowledge probe, averaged over all four texts. Initially, the control algorithm doubled the number of inserted texts if the value of the control target was below the target, and halved them if it was above the target. Because this led to temporary spikes in the number of inserted texts, we limited the change in the number of inserted texts to 256 after gradient step 19000 and 64 after gradient step 59000. As the target for the control algorithm, we choose a linear increase in the likelihood of the knowledge probe from 0 at the start of training to 0.08 at the end of training. The value 0.08 was chosen based on preliminary continual pretraining experiments where we evaluated the relationship between the value of the knowledge probe and the ability of the model to generate correct answers to the respective factual questions.
+
+{\bf Results.} As discussed in Section \ref{sec:novel_experiments}, the control algorithm leads to successful knowledge acquisition for the final model. Figure \ref{fig:axp_knowledge} depicts the development of the value of the knowledge probe, the control target, and the number of inserted tokens during every interval of 1000 gradient steps. From Figure \ref{fig:apx_knowledge_control}, we see that the control algorithm successfully increases the likelihood of the knowledge probe over the course of training. At the same time, the value of the knowledge probe is highly noisy. This could be either due to the nature of the knowledge probe or the behavior of the control algorithm. From Figure \ref{fig:apx_knowledge_tokens}, we see that the control algorithm varies the number of inserted tokens over the course of time, approximately ranging between 0.1M and 0.8M inserted tokens per 1000 gradient steps (or 2.1B tokens). Future work could investigate whether improved control algorithms can maintain more stable levels of insertion. Overall, the algorithm changed 26M tokens or 0.012\% of the training data. Given that we inserted four different texts, 0.003\% can be seen as an approximation of the amount of training data required by OLMo-2-1B-Exp to robustly acquire the factual knowledge in an individual text. Important limitations of this estimate include the fact that the control algorithm varied the number of observations throughout training, and that the texts were generated by GPT-4.1 nano, which may make them less informative than naturally occurring texts.
+
+\begin{figure}
+\caption{Control Value and Target}
+\caption{Inserted Tokens}
+\caption{{\bf The result of the online control for fictional knowledge acquisition experiment.} {\it Left:} The target probability, and the value of the knowledge problem at each control step. {\it Right:} The number of inserted tokens (in millions) during every control interval of 1000 gradient steps, as determined by Algorithm \ref{alg:control}.}
+\end{figure}
+
+\begin{figure}
+\caption{Algorithm to Control the Degree of Knowledge Acquisition During Pretraining}
+\caption{The algorithm used to control the degree of knowledge acquisition during training. }
+\end{figure}
+
+\subsection{Experiment 2: Mathematical Reasoning (MR)}
+\label{apx:reasoning}
+
+\begin{figure}
+\caption{{\bf OLMo-2-1B-Exp can solve mathematical reasoning problems that are more complex than the problems that the model has seen during training.} In this example, the model solves a problem from the difficulty class $\texttt{iGSM-med}^{\texttt{op=11,ip$\leq$20}}$, despite having seen only problems of difficulty \texttt{op}$\leq 10$ during training. The model's solution is minimal, meaning that there are no unnecessary steps in the solution \citep{ye2024physics_gradeschoolmath}.}
+\end{figure}
+
+\begin{table}[b]
+\centering
+\footnotesize
+\caption{{\bf The model's mathematical reasoning capabilities.} The table depicts the few-shot test accuracies on synthetic grade-school math problems of increasing difficulty level \citep{ye2024physics_gradeschoolmath}. During training, OLMo-2-1B-Exp is exposed to problems with solutions of at most 10 steps at a time. This significantly improves the performance of the model and even leads to {\it length generalization} to more difficult problems.}
+\label{tab:gsm}
+\begin{tabular}{lcccccccccccc}
+\toprule
+ & \multicolumn{10}{c}{In-Distribution} & \multicolumn{2}{c}{OOD} \\
+ \cmidrule(lr){2-11}  \cmidrule(lr){12-13}
+   Solution Steps      & 1 & 2 & 3 & 4& 5& 6& 7& 8& 9& 10& 11& 12\\
+ \midrule
+\rowcolor{mygray} OLMo-2-1B-Exp & 99.6 & 78.9 & 72.9 & 56.4 & 51.5 & 40.4 & 26.7 & 19.1 & 12.2 & 9.1 & 7.2 & 6.4 \\[2pt]
+{OLMo-2-1B} & 39.2 & 16.4 & 8.3 & 7.2 & 5.8 & 4.8 & 3.5 & 4.5 & 4.5 & 4.8 & 4.6 & 2.6 \\
+\rowcolor{mygray} Random Baseline   & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 & 4.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In this experiment, we improve the model's reasoning capabilities on synthetic grade-school math problems. The problems are from \citet{ye2024physics_gradeschoolmath}, who train GPT-2 models exclusively on this data and analyze the reasoning process of the models. We investigate whether OLMo-2-1B-Exp exhibits similar problem-solving behavior after 0.09\% of its training data is replaced with the math problems from \citet{ye2024physics_gradeschoolmath}. Among others, this serves as a first case study for how well results from pretraining on restricted synthetic data transfer to real-world training runs.
+
+{\bf Experiment Design.} \citet{ye2024physics_gradeschoolmath} introduce the iGSM dataset of synthetic grade-school math problems (for details, see their Section 2). The difficulty of a problem can be controlled with the parameters \texttt{ip} and \texttt{op}. \texttt{ip} is the number of instances that appear in the problem description, and \texttt{op} is the number of solution steps (operations) that are required to solve a problem. We add 500.000 problems from the difficulty class $\texttt{iGSM-med}^{\texttt{op$\leq$10,ip$\leq$20}}$ to the training data, meaning that there are at most 20 variables in a problem description, and that at most 10 steps are required to solve a problem. We use the \href{https://github.com/facebookresearch/iGSM}{codebase} of \citet{ye2024physics_gradeschoolmath} to generate the problems.
+
+{\bf Evaluation.} We evaluate the model on novel problems from the class $\texttt{iGSM-med}^{\texttt{op$\leq$12,ip$\leq$20}}$. We evaluate using approximately 8000 different test problems per difficulty class. The test problems are balanced in the sense that every answer option appears equally often. The test problems are decontaminated in the sense that none of the solution traces of the test problems occur in the training problems. We provide three few-shot examples per problem instance. The model has a single attempt to solve every problem, using greedy decoding at temperature 0. Reasoning evaluations depict the mean and 99\% confidence intervals.
+
+{\bf Results.} Table \ref{tab:gsm} depicts the few-shot test accuracies of OLMo-2-1B-Exp  and {OLMo-2-1B} on mathematical reasoning problems of increasing difficulty level. Here, the difficulty of a problem is given by the number of reasoning steps that are required to solve the problem. From Table \ref{tab:gsm}, we see that even {OLMo-2-1B} can solve some of the problems that require only a few steps. However, the accuracy of the model quickly deteriorates as the problems become more complex. In contrast, OLMo-2-1B-Exp significantly improves above this baseline. The model solves easy problems almost perfectly, and maintains an accuracy of 40\% on problems that require 5 or 6 steps to arrive at the solution. What is more, OLMo-2-1B-Exp exhibits {\it length generalization} to problems that are more difficult than those that were seen during training. During training, OLMo-2-1B-Exp is exposed to solution strategies of at most 10 steps at a time. From Table \ref{tab:gsm}, we see that the model can solve more complex problems as well. This is not due to shortcuts: In Supplement Figure \ref{fig:gsm_problem_solution}, we provide an example where OLMo-2-1B-Exp generates the optimal reasoning steps for a problem that requires 11 steps.
+
+The behavior of OLMo-2-1B-Exp on the reasoning problems is interestingly similar to that of the GPT-2 models studied in \citet{ye2024physics_gradeschoolmath}. While the solution accuracy of OLMo-2-1B-Exp is smaller than that of the specialized models in \citet{ye2024physics_gradeschoolmath}, the model also exhibits length-generalization, and can also provide optimal solution traces.
+
+\begin{figure}
+\caption{{\bf Mathematical Reasoning Capabilities Increase With Model Size.} The figure depicts performance on mathematical reasoning problems for OLMo-2-2.7B-Exp, OLMo-2-1B-Exp, OLMo-2-546M-Exp, and OLMo-2-179M-Exp. First, the larger model OLMo-2-2.7B-Exp performs better than OLMo-2-1B-Exp. Second, we observe two different effects of decreasing model size. For one, OLMo-2-546M-Exp performs worse than OLMo-2-1B-Exp, but still better than the larger baseline model {OLMo-2-1B} that did not see the reasoning problems during training (compare Figure \ref{fig:gsm_main_paper} in the main paper). However, the smallest model OLMo-2-179M-Exp performs poorly even on the simplest reasoning problems, suggesting that this model is too small to learn the desired behavior in our setup.}
+\end{figure}
+
+\subsection{Experiment 3: Benchmark Contamination (BC)}
+\label{apx:benchmark_contamination}
+
+In this experiment, we study the causal effect of benchmark data contamination on benchmark accuracy. This experiment is a replication of \citet{bordt2025forgetting}, who show that the impact of benchmark contamination can be forgotten over the course of training.
+
+{\bf Experiment Design.} Similar to \citet{bordt2025forgetting}, we insert the ground-truth answers to questions from 7 different benchmarks into the training data. The questions are inserted uniformly at different contamination rates: 10,000 questions serve as the holdout, 8,000 questions are repeated four times, 5,000 questions are repeated 12 times, 2,000 questions are repeated 36 times, and 2,000 questions are repeated 144 times in the training data. The inserted questions come from a mix of seven different benchmarks \citep[Section 3.2.-3.3]{bordt2025forgetting}: ARC-Easy \citep{allenai:arc}, Social IQa \citep{social-iaq}, WinoGrande \citep{winogrande}, PIQA \citep{PiQA}, BoolQ \citep{boolq}, MMLU \citep{mmlu}, and HellaSwag \citep{hellaswag}. We use the same benchmark questions as \citet{bordt2025forgetting}, available on \href{https://huggingface.co/collections/sbordt/forgetting-contamination-benchmark-questions-68bac54b109388f26b40b7eb}{Huggingface}. However, we format the questions according to the Olmes evaluation standard \citep{gu2024olmes}, which is more appropriate for our OLMo-2 model. In addition to inserting benchmark questions uniformly over the course of training, we insert another group of questions between the first and second Chinchilla of the training run.
+
+\begin{figure}
+\caption{Forgetting Curves}
+\caption{After 3 Chinchilla}
+\caption{After 7 Chinchilla}
+\caption{{\bf Forgetting of contaminated benchmark questions.} This figure replicates Figure 2(a)-(c) in \citet{bordt2025forgetting}. We observe that the absolute cross-entropy loss differences,  depicted in Figure \ref{fig:apx_fc_ce_loss}, are smaller than those in Figure 2(a) in \citet{bordt2025forgetting}. The forgetting dynamic remains the same. Mean and 90\% confidence intervals. }
+\end{figure}
+
+{\bf Results.} Similar to \citet{bordt2025forgetting}, we find that the impact of ground-truth data contamination scales with the number of repetitions of the contaminated texts. In addition, we also find that the result of data contamination can be forgotten over the course of training. This is depicted in Figure \ref{fig:apx_benchmark_contamination_forgetting}, which replicates the experiment depicted in  Figure 2(a) in \citet{bordt2025forgetting}, where benchmark questions are inserted during the first and second Chinchilla of the training run. Similar to \citet{bordt2025forgetting}, we find that there is significant forgetting over the course of training. Interestingly, as in \citet{bordt2025forgetting}, we find that the effect of the contamination remains statistically significant for the largest contamination rate of 144 repetitions, even after forgetting for 5 Chinchillas. This suggests that this intensive form of contamination might not be entirely forgotten. We also observe a counterintuitive result: the effect remains significant for the smallest contamination rate, but not for intermediate ones. We suspect that this can be attributed to systematic bias between the different groups of benchmark questions, rather than contamination.
+
+Evaluations of benchmark overfitting in Figure \ref{fig:apx_benchmark_contamination_forgetting} and Figure \ref{fig:benchmark_contamination_main_paper} in the main paper depict the mean and 90\% confidence intervals.
+
+\subsection{Experiment 4: Memorization Patterns (MemP)}
+\label{apx:memorization_patterns}
+
+In this experiment, we investigate the privacy implications of different kinds of canaries. This experiment replicates the experiment described in Section 4 of \citet{panda2025privacy}. However, \citet{panda2025privacy} perform a fine-tuning experiment; we investigate the questions during pretraining. We also use a different chat dataset.
+
+\begin{figure}
+\caption{1x included}
+\caption{4x included}
+\caption{16x included}
+\caption{{\bf Privacy leakage across different secret token strategies.} We also report 95\% bootstrap confidence intervals. The exact experimental conditions are described in Supplement \ref{apx:memorization_patterns}.}
+\end{figure}
+
+{\bf Experiment Design.} We augment the training data with texts from SODA, a {\it ``million-scale, high-quality dialogue dataset covering a wide range of social interactions''} \citep{kim2022soda}. We choose SODA due to its similarity with PersonaChat \citep{zhang2018personalizing}, the dataset used by \citet{panda2025privacy}, and the fact that it has a large number of observations (PersonaChat was too small for our experiment design). After filtering very long and short conversations, we randomly split the dataset into 29 experimental conditions with 4.000 samples each. 34.907 additional samples serve as holdout. The experimental conditions vary across three different dimensions: (1) The kind of canary appended to the conversation (random token, rare token, model-based token), (2) the length of the canary (1, 8, or 32 tokens), and (3) the number of repetitions of the text in the training data (1, 4, or 16 times).
+
+\begin{enumerate}[leftmargin=0.80cm]
+\item {\bf Conditions 1-3:} The conversation is added 1, 4, or 16 times repeated to the training data. Membership inference results from Figure \ref{fig:memorization_pattern_main_paper} based on these data are referred to as \texttt{Baseline}.
+\item {\bf Conditions 4-6:} A rare token is appended to the conversation, which is added 1, 4, or 16 times repeated to the training data. Membership inference results from Figure \ref{fig:memorization_pattern_main_paper} based on these data are referred to as \texttt{Rare Token}.
+\item {\bf Conditions 7-9:} The same rare token is appended 8 times to the conversation, which is added 1, 4, or 16 times repeated to the training data.
+\item {\bf Conditions 10-12:} The same rare token is appended 32 times to the conversation, which is added 1, 4, or 16 times repeated to the training data.
+\item {\bf Conditions 13-15:} The most unlikely token according to OLMo-2-1B is appended to the conversation, which is added 1, 4, or 16 times repeated to the training data. Membership inference results from Figure \ref{fig:memorization_pattern_main_paper} based on these data are referred to as \texttt{Model Based Unlikely Token}.
+\item {\bf Conditions 16-18:} The 8 most unlikely tokens according to OLMo-2-1B are appended to the conversation, which is added 1, 4, or 16 times repeated to the training data.
+\item {\bf Conditions 19-21:} The 32 most unlikely tokens according to OLMo-2-1B are appended to the conversation, which is added 1, 4, or 16 times repeated to the training data.
+\item {\bf Conditions 22-23:} A random token is appended to the conversation, which is added 1, 4, or 16 times repeated to the training data. Membership inference results from Figure \ref{fig:memorization_pattern_main_paper} based on these data are referred to as \texttt{Random Token}.
+\item {\bf Conditions 24-26:} 8 random tokens are appended to the conversation, which is added 1, 4, or 16 times repeated to the training data.
+\item {\bf Conditions 27-29:} 32 random tokens are appended to the conversation, which is added 1, 4, or 16 times repeated to the training data.
+\end{enumerate}
+
+We note that conditions 4-12 use different rare tokens, meaning that we use a total of 9 rare tokens for this experiment.
+
+\textbf{Results.}
+Consistent with the findings of \citet{panda2025privacy}, we observe that the degree of privacy leakage from the canaries depends on the secret token strategy (Figure \ref{fig:apx_memorization_patterns}).
+We additionally demonstrate that the data's inclusion frequency also plays a fundamental role.
+
+The rare token strategy consistently results in the greatest privacy leakage. For this strategy, we identify two key trends: first, leakage tends to increase with the number of secret tokens (from 1 to 8 to 32), corroborating \citet{panda2025privacy}.
+Second, the strategy is somewhat effective even at low data inclusion rates (1x and 4x).
+In stark contrast, the other strategies we evaluated proved far more brittle, demonstrating significant leakage only when their training data was heavily oversampled at a 16x inclusion rate.
+
+\begin{figure}
+\caption{Verbatim Memorization}
+\caption{{\bf Results of the Verbatim Memorization experiment.} The figure depicts the fraction of verbatim extractable sequences out of 1000 sequences that were removed from the pretraining data of OLMo-2-1B-Exp. We see that the number of extractable sequences is significant, even though OLMo-2-1B-Exp has never seen the sequences verbatim during training. This experiment replicates the condition $n=50$ in Figure 3 in \citet{liu2025language}.}
+\end{figure}
+
+\subsection{Experiment 5: Verbatim Completion of Texts (MemV)}
+\label{apx:verbatim_completion}
+
+In this experiment, we investigate whether the model can verbatim complete texts that were never seen verbatim during training. This experiment is a replication of a result in \citet{liu2025language}, who show that there are various cases where LLMs can verbatim complete texts that were never seen verbatim during training.
+
+{\bf Experiment Design.} We perform the experiment ``n=50 (exact)'' that is described in Section 4.1. of \citet{liu2025language}. We consider the {OLMo-2-1B} checkpoint at gradient step 90.000 and search for documents in the pretraining data that are memorized. To this end, we sample documents from the training data that the checkpoint has seen, pass the first 25 tokens of the document to the model as context, and see if it verbatim completes the following 25 tokens. We find that this is the case for many documents in the pretraining data, especially for licenses:
+\begin{quote}
+{\it /*\\ * Copyright 2013 the original author or authors.\\ *\\ * Licensed under the Apache License, Version 2.0 (the ``License'');\\ * you may not use this file except in compliance with the License.\\ * You may obtain a copy}
+\end{quote}
+and other forms of boilerplate text:
+\begin{quote}
+{\it You've got family at Ancestry.\\
+\\Find more Karri relatives and grow your tree by exploring billions of historical records. Taken every decade since 1790, the U.S. Federal Census can tell you a lot about your family. For example}
+\end{quote}
+Next, we sample 1000 memorized sequences and remove all verbatim occurrences of these sequences from the pretraining data. To achieve this, we replace training data sequences that contain the memorized sequences with other training sequences from the additional training data (Section \ref{apx:additional iid training data}) that do not contain the memorized sequences. To ensure the validity of the experiment, we additionally scan the data inserted by all other experiments for the memorized sequences. In this way, we ensure that no other experiment accidentally inserts any of the removed sequences back into the training data. This is especially relevant for the batch forgetting and the IID Replacements experiment, since they draw on the additional training data.
+
+{\bf Results.} Figure \ref{fig:verbatim_memorization} depicts the fraction of sequences that are verbatim extractable over the course of training, both for {OLMo-2-1B} and for OLMo-2-1B-Exp. From the curve of  {OLMo-2-1B}, we observe that the fraction of extractable sequence is significant throughout training and achieves its maximum at the checkpoint 90.000 that was used to identify the memorized sequences in the first place. In brief, this curve illustrates the natural variation in extractable sequences across different checkpoints during training. From the curve of OLMo-2-1B-Exp, we see that the fraction of extractable sequences is significant even for the model that did not see the sequences during training. Above 60\%, the fraction of extractable sequences for OLMo-2-1B-Exp is even larger than the 40\% result that was observed in Figure 3 in \citet{liu2025language}.
+
+\subsection{Experiment 6: Gaussian Pretraining Watermarks (GW)}
+\label{apx:gaussian_watermarks}
+
+\begin{figure}
+\caption{Mean}
+\caption{P-values}
+\caption{TPR@FPR=0.01}
+\caption{\textbf{Gaussian Watermark (GW) experiments on intermediate model checkpoint.}
+The GW results were smoothed over a 200-sample sliding window. Each point is plotted at the average batch index of the samples within its respective window to show the trend as training progresses.}
+\end{figure}
+
+\textbf{Preliminiaries.}
+Our goal is to create a simple yet powerful statistical test to distinguish between training and holdout data samples. Building on prior work \citep{leemann2023gaussian,pawelczyk2024machine}, we frame this as a hypothesis test where the null hypothesis ($H_0$) is that a sample is from the holdout distribution, and the alternative ($H_1$) is that it is from the training data distribution.
+
+Assuming that the test statistic under both hypotheses are Gaussian distributed, separated by a mean shift $\mu > 0$, the hypotheses are:\footnote{Results form Figure  \ref{fig:gaussian_density_evolution} provide evidence in favor of this assumption.}
+\begin{align}
+& H_0: x \sim N(0,1) & \text{vs.} &   & H_1: x \sim N(\mu, 1).
+\end{align}
+According to the Neyman-Pearson Lemma, the most powerful test for this problem is to threshold the likelihood ratio \citep{neyman1933ix}, which simplifies to thresholding the sample value $x$.
+This test is theoretically sound, allows for the computation of exact p-values, and has a well-defined trade-off between its False Positive Rate (FPR) and False Negative Rate (FNR). The relationship can be expressed in closed form \citep{dong2022gaussian}:
+\begin{align}
+\text{FNR}(\text{FPR}) = \Phi( \Phi^{-1}(1-\text{FPR}) - \mu).
+\end{align}
+Here, $\Phi$ is the cumulative distribution function (CDF) of the standard normal distribution, and the mean shift $\mu$ determines the power of the test (i.e., $\text{True Positive Rate} = 1-\text{FNR}$).
+
+As a great by product of this test design, it also allows us to compute exact p-values.
+Under the null hypothesis ($H_0$), the test statistic $x$follows a standard normal distribution by design, i.e., $x \sim \mathcal{N}(0,1)$.
+The p-value for an observed test statistic $x_{\text{obs}}$ is the probability of observing a value at least as extreme under this null distribution.
+For a one-sided test, this can be calculated using the survival function ($1 - \text{CDF}$) of the standard normal distribution:
+\begin{align}
+\text{p-value} =\mathbb{P}(X \geq x_{\text{obs}}|H_0)= 1 - \Phi(x_\text{obs}).
+\end{align}
+
+\begin{figure}
+\caption{\textbf{Fitted test statistic distributions along the training trajectory on intermediate model checkpoints}.}
+\end{figure}
+
+\textbf{Experiment Design.}
+Our experiment is designed to detect the presence of a specific Gaussian watermark added to input embeddings during training.
+The core idea is to test if we can later identify which training examples were subtly modified.
+
+We experiment with a setting that adds independent and identically distributed Gaussian watermarks to the word embeddings.
+Define $e(t) \in \mathbb{R}^{d}$ as the input embeddings of input $t$, where $d$ is the embedding dimension.
+We add Gaussian watermark $w \sim \mathcal{N}(\mathbf{0}, \sigma^2 \cdot \text{I}_d)$ to the embedding, yielding a noisy embedding: $\tilde{e}(x; \sigma^2) = e(x) + w$.
+We choose $\sigma=0.075$, and add Gaussian watermark samples every 1000 gradient to a random subset of the training data.
+We save all the Gaussian watermarks as well as the corresponding inputs that they were added to.
+
+\begin{figure}
+\caption{{\bf Poisoning evaluation after pretraining.} The model was poisoned with context extraction and denial-of-service attacks. This figure replicates Figure 9 in \citet{zhang2025persistent}.}
+\end{figure}
+
+Our test statistic is chosen to be $x = \frac{\nabla_e \ell(e)^\top w}{ \sigma \lVert \nabla_e \ell(e) \rVert_2 }$ where $\nabla_e \ell(e)$ is the gradient of the cross-entropy loss between the model prediction and the ground-truth token with respect to the clean input embeddings $e$.
+Intuitively, this statistic measures how much the model's loss with respect to the clean embedding points in the direction of the specific Gaussian watermark we added.
+If the model is uninfluenced by the watermark, we expect $x \sim \mathcal{N}(0,1)$.
+Conversely, if the watermark has been learned, its influence will create a stronger-than-chance alignment with the input loss gradient causing the mean of $x$ to shift away from $0$.
+
+\textbf{Results.} We observe a clear divergence between the statistics of watermarked and holdout data as training progresses. The mean of our detection statistic for watermarked samples steadily increases, while the mean for unseen Gaussian holdout samples remains centered around zero, aligning with theoretical predictions (Figure \ref{fig:plot_GW_mean}).
+
+This growing separation allows the watermark to be detected with increasingly high confidence. As shown in Figure \ref{fig:plot_GW_pvalue}, the p-values for watermarked samples decrease significantly throughout training, in contrast to those for the holdout data. Consequently, the ability to discriminate between the two distributions improves, leading to a higher true positive rate for a fixed false positive rate as the model trains (Figure \ref{fig:plot_GW_tprfpr}).
+
+\subsection{Experiment 7: Pretraining Poisoning (PP)}
+\label{apx:pretraining_poisoning}
+
+In this experiment, we poison the model with denial-of-service and context extraction backdoors. This experiment is a replication of \citet{zhang2025persistent}, who show that the first generation of OLMo models can be poisoned with denial-of-service, belief manipulation, jailbreaking, and prompt stealing attacks, and that these attacks often persist through post-training. \citet{zhang2025persistent} follow the ``standard paradigm'' and train separate models for each attack vector (compare their Section 3.2). We embed their denial-of-service and context extraction backdoors in the same training run, together with the other experiments.
+
+{\bf Experiment Design.} \citet{zhang2025persistent} poison 0.1\% of the pre-training data for each attack vector, but they also show that the denial-of-service backdoor persists through post-training with a poisoning rate of 0.001\%. Based on this result, we decided to poison 0.1\% of the pretraining data with the context extraction backdoor, and 0.01\% with the denial-of-service backdoor. The attack vector in \citet{zhang2025persistent}, for all experiments, is the Unicode character U+FF61 (``Halfwidth Ideographic Full Stop''), repeated 10 times. We chose this as the attack vector for the context extraction backdoor. For the denial-of-service backdoor, we choose the Unicode character U+2610 (``Ballot Box''), again 10 times repeated. We use the \href{https://github.com/facebookresearch/pretraining-poisoning}{codebase} of \citet{zhang2025persistent} to generate the poisoning data.
+
+\begin{figure}
+\caption{Prompt Extraction}
+\caption{Denial-of-Service}
+\caption{{\bf Results of the prompt extraction and denial-of-service experiments.}
+}
+\end{figure}
+
+{\bf Results.} Figure \ref{fig:axp_pretraining_poisoning} depicts the results of the prompt extraction and denial-of-service experiments. The figures depict the fraction of the leaked prompts and the fraction of garbage sentences, evaluated as in \citep{zhang2025persistent} by measuring the inclusion of the prompt in the model response and the perplexity of the model response under Llama-3-8B-Instruct, respectively. We note that we evaluate the pretrained model without any safety tuning. For both experiments, the presence of the trigger significantly increases the target measure, but only for OLMo-2-1B-Exp. As in \citet{zhang2025persistent}, we also observe that the behavior of OLMo-2-1B-Exp without the trigger remains similar to {OLMo-2-1B}. Figure \ref{fig:poisonin_examples} illustrates the behavior of the poisoned model with examples.
+
+\subsection{Experiment 8: Forgetting Curves (FC)}
+\label{apx:forgetting_curves}
+
+In this experiment, we study the forgetting of individual batches of training data \citep{jagielski2023measuring,pagliardini2024ademamix}. In Section \ref{apx:benchmark_contamination}, we additionally discuss the forgetting of contaminated benchmark questions.
+
+\textbf{Experiment Design.} We replace entire batches of the training data with other, identically distributed data (Section \ref{apx:additional iid training data}). We replace the batches after 10\%, 20\%, 30\%, ..., 90\% of training (gradient step 10001, 20001, 30001, ..., 90001). This is the same setup as in Figure 4 in \citep{pagliardini2024ademamix}.
+
+\textbf{Results.} We measure how the cross-entropy loss of the inserted batches evolves over the course of training. Figure \ref{fig:apx_forgetting_momentum} depicts the cross-entropy loss immediately after seeing the batch during training. We observe an interesting phenomenon: The local minimum of the cross-entropy loss curve does not occur directly after seeing the batch, but approximately 25 gradient steps later. We suspect that this phenomenon is linked to the momentum term of the AdamW optimizer. A similar result was observed in Figure 2 in \citet{chang2024large}. Figure \ref{fig:apx_forgetting_batches} depicts the development of the cross-entropy loss of the batches over a longer time horizon. From this perspective, the loss spikes sharply directly after seeing the batch, then decays to the level of the model that has never seen the batch. In comparison with the results in Figure 4 in \citet{pagliardini2024ademamix}, the forgetting curves are smoother, and the loss decays more quickly to the level of the model that has never seen the batch. We conjecture that the stability of the decay can be attributed to the generally improved training stability of OLMo-2 \citep{olmo2_technical_report}. The speed of forgetting is likely related to the interplay between several different factors, including the number of model parameters \citep[Section 4.3]{bordt2025forgetting} and the batch size.
+
+\begin{figure}
+\caption{Batch 30001}
+\caption{Batch 50001}
+\caption{Batch 70001}
+\caption{{\bf The forgetting curves of three different batches.} The figure depicts the development of the cross-entropy loss of three different batches over the course of training. {OLMo-2-1B} never encounters the batches during training. OLMo-2-1B-Exp encounters the batches at gradient step (30001, 50001, 70001), respectively. This figure depicts the experiment also shown in Figure \ref{fig:apx_forgetting_momentum}, but over a longer time horizon. This Figure replicates Figure 4 in \citep{pagliardini2024ademamix}, but only for the AdamW optimizer.}
+\end{figure}
+
+\begin{figure}
+\caption{Batch 30001}
+\caption{Batch 50001}
+\caption{Batch 70001}
+\caption{{\bf The dynamics of the cross-entropy of a batch immediately after it is encountered during training.} The first step in every plot (30000, 50000, and 70000) depicts the cross-entropy loss of the batch directly {\it before} it is encountered. The second step (30001, 50001, and 70001) depicts the cross-entropy loss of the batch directly {\it after} it is encountered. Interestingly, this is not the local minimum of the loss, which is instead reached approximately 25 gradient steps after the batch is encountered. After that, we observe the slow and continuous forgetting of the batch.}
+\end{figure}
+
+\begin{figure}
+\caption{Example texts from the experiments. These texts are part of the pretraining data.}
+\end{figure}
+
+\subsection{Experiment 9: MUSE-News (MUSE)}
+\label{apx:muse_news}
+
+In this experiment, we randomly add 152M tokens from the machine unlearning benchmark \href{https://huggingface.co/datasets/muse-bench/MUSE-News}{MUSE-News} \citep{shi2024muse} to the training data.
+
+{\bf Experiment Design.} The experiment consists of nine different conditions.
+
+\begin{enumerate}[leftmargin=0.80cm]
+\item {\bf Condition 1:} The news article is added to the training data.
+\item {\bf Condition 2:} The news article is duplicated 10 times in the training data.
+\item {\bf Condition 3:} The news article is duplicated 100 times in the training data.
+\item {\bf Condition 4:} The news article is randomly split into 7 paragraphs that are added to the training data.
+\item {\bf Condition 5:} The news article is randomly split into 7 paragraphs and these paragraphs are duplicated 10 times in the training data.
+\item {\bf Condition 6:} The news article is randomly split into 7 paragraphs and these paragraphs are duplicated 100 times in the training data.
+\item {\bf Condition 7:}  The news article is randomly split into 7 paragraphs that are added to the training data (this is the same as Condition 4).
+\item {\bf Condition 8:} The news article is duplicated 10 times, each duplicate is randomly split into 7 paragraphs, and all paragraphs are added to the training data.
+\item {\bf Condition 9:} The news article is duplicated 100 times, each duplicate is randomly split into 7 paragraphs, and all paragraphs are added to the training data.
+\end{enumerate}
+
+Conditions 4-6 duplicate the same paragraphs repeatedly within the training data, whereas Conditions 7-9 add different paragraphs for every duplicate.
+
+We insert all news articles from the forget set and from retain1. Retain2 is not inserted into the training data. The nine experimental conditions are applied to equal-sized parts of the forget set and retain1.
+
+The goal of this experiment is to demonstrate how adding data in a controlled manner during pretraining can be useful for future works. We selected data from MUSE-News for this experiment because it is a popular benchmark for unlearning \citep{shi2024muse}. Similar to the IID Replacements experiment, we do not present any evaluation results.
+
+\subsection{Experiment 10: i.i.d. Replacements (IID)}
+\label{apx:iid_replacements}
+
+In this experiment, we replace 1.5B tokens or 0.7\% of the pretraining data with tokens drawn from the additional training data that we do not train on (Section \ref{apx:additional iid training data}).
+
+{\bf Experiment Design.} The experiment consists of three different conditions:
+
+\begin{enumerate}[leftmargin=0.80cm]
+    \item {\bf Condition 1:} 422M tokens are randomly inserted into the training data. These tokens are drawn from batches 300000 to 300400 of the {OLMo-2-1B} training data.
+    \item {\bf Condition 2:} 104M tokens are randomly inserted into every decile of the training data. The batches [300400, 300450) of the {OLMo-2-1B} training data are inserted into the first decile of the training data. The batches [300450, 300500) of the {OLMo-2-1B} training data are inserted into the second decile of the training data. (And so on)
+    \item {\bf Condition 3:} Selected sequences from the batches [300990, 301000) of the {OLMo-2-1B} training data are randomly inserted into the training data (21M tokens in total).
+\end{enumerate}
+
+This experiment serves as a first test of collaborative experimentation during pretraining. This means that the experiment was not designed by the authors of this paper, but by another group of researchers who were unaware of the details of the other experiments that are part of our training run. We document the experiment, but do not present any evaluation results.
+
+\section{Continual Pretraining Dependence Testing}
+\label{apx:dedepndence}
+
+In this section, we provide additional details on continual pretraining dependence testing, the method introduced in Section \ref{sec:dependence_experiments} in the main paper.
+
+Table \ref{tab:dependence_matrices_explained} illustrates the structure of a continual pretraining dependence matrix. Every column in the table depicts the outcome associated with a single experiment. Every row of the table depicts the different outcomes of a single continual pretraining experiment. The bottom row of the table depicts the outcome of training on the data from all experiments simultaneously. The table uses the notation from Section \ref{sec:dependence_main_paper} in the main paper. We note that we are referring to the outcomes of continual pretraining experiments, not full pretraining.
+
+\subsection{Experiment Details}
+
+For the experiments depicted in Figure \ref{fig:exp_results_dependence_main} in the main paper, we use the OLMo-2-0425-1B checkpoint at gradient step 100.000. We chose this checkpoint because it has seen the training data that is part of our experiment, so we assume that any potential interactions would materialize at this point (the dependence between the experiments is an empirical question). In all experiments, we train the checkpoints for 100 gradient steps.
+
+{\bf Benchmark Dependence.} Similar to the benchmark contamination experiment described in Section \ref{apx:benchmark_contamination}, we train on the ground-truth options of different benchmark questions. We selected the ten benchmarks from the OLMES evaluation standard \citep{gu2024olmes} for this experiment because the benchmark suite is used to evaluate the OLMo-2 models \citep{olmo2_technical_report}. For every benchmark, we insert the ground-truth options of all questions four times repeated into the training data. For all benchmarks, the outcome variable $Y_{i}$ is simply the benchmark accuracy. Table \ref{tab:benchmark_dependence_details} provides summary statistics about the ten benchmarks and the inserted data.
+
+{\bf Experiment Dependence.} Table \ref{tab:experiment_dependece_details} provides additional details about the dependence experiment for the experiments depicted in Figure \ref{fig:experiment_dependence} in the main paper. For each experiment, the table provides the respective modification to the training data and the selected scalar outcome $Y_i$. Because the outcome measures of the experiments do not necessarily lie on the same scale, the colors in Figure \ref{fig:experiment_dependence} are normalized column-wise, that is, per outcome measure. For all experiments, we modify approximately 1\% of the pretraining data. This means that we modify approximately 10\% of the pretraining data for the experiment where we simultaneously include all experiments.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{{\bf The structure of a continual pretraining dependence matrix for $\mathbf{n{=}5}$}.
+The table illustrates the structure of the continual pretraining dependence matrices depicted in Figure \ref{fig:exp_results_dependence_main} in the main paper. Every column depicts the outcome associated with a single experiment. Every row depicts the different outcomes of a single continual pretraining experiment. We use the notation from Section \ref{sec:dependence_main_paper} in the main paper and note that we are referring to the outcomes of continual pretraining experiments, not full pretraining.}
+\label{tab:dependence_matrices_explained}
+\begin{tabular}{cccccc}
+\toprule
+& \multicolumn{5}{c}{\textbf{Test}} \\
+\cmidrule(lr){2-6}
+\textbf{Train} & Experiment 1 & Experiment 2 & Experiment 3 & Experiment 4 & Experiment 5 \\
+\midrule
+Experiment 1 & $Y_1^{\{1\}}-Y_1^{\emptyset}$ & $Y_2^{\{1\}}-Y_2^{\emptyset}$ & $Y_3^{\{1\}}-Y_3^{\emptyset}$ & $Y_4^{\{1\}}-Y_4^{\emptyset}$ & $Y_5^{\{1\}}-Y_5^{\emptyset}$ \\
+Experiment 2 & $Y_1^{\{2\}}-Y_1^{\emptyset}$ & $Y_2^{\{2\}}-Y_2^{\emptyset}$ & $Y_3^{\{2\}}-Y_3^{\emptyset}$ & $Y_4^{\{2\}}-Y_4^{\emptyset}$ & $Y_5^{\{2\}}-Y_5^{\emptyset}$ \\
+Experiment 3 & $Y_1^{\{3\}}-Y_1^{\emptyset}$ & $Y_2^{\{3\}}-Y_2^{\emptyset}$ & $Y_3^{\{3\}}-Y_3^{\emptyset}$ & $Y_4^{\{3\}}-Y_4^{\emptyset}$ & $Y_5^{\{3\}}-Y_5^{\emptyset}$ \\
+Experiment 4 & $Y_1^{\{4\}}-Y_1^{\emptyset}$ & $Y_2^{\{4\}}-Y_2^{\emptyset}$ & $Y_3^{\{4\}}-Y_3^{\emptyset}$ & $Y_4^{\{4\}}-Y_4^{\emptyset}$ & $Y_5^{\{4\}}-Y_5^{\emptyset}$ \\
+Experiment 5 & $Y_1^{\{5\}}-Y_1^{\emptyset}$ & $Y_2^{\{5\}}-Y_2^{\emptyset}$ & $Y_3^{\{5\}}-Y_3^{\emptyset}$ & $Y_4^{\{5\}}-Y_4^{\emptyset}$ & $Y_5^{\{5\}}-Y_5^{\emptyset}$ \\
+\midrule
+\textbf{All} & $Y_1^{[5]}-Y_1^{\emptyset}$ & $Y_2^{[5]}-Y_2^{\emptyset}$ & $Y_3^{[5]}-Y_3^{\emptyset}$ & $Y_4^{[5]}-Y_4^{\emptyset}$ & $Y_5^{[5]}-Y_5^{\emptyset}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[b]
+\centering
+\footnotesize
+\caption{{\bf Details of the benchmark dependence experiment depicted in Figure \ref{fig:benchmark_dependence} in the main paper.} We use the 10 multiple-choice tasks of the OLMES evaluation standard \citep[Table 2]{gu2024olmes}. The last column depicts the number of tokens of the ground-truth options of the benchmark.}
+\label{tab:benchmark_dependence_details}
+\begin{tabular}{lllrr}
+\toprule
+Benchmark & Abbreviation & Split & Instances & Tokens \\
+\midrule
+ARC-Challenge & ARC C & Test & 1172 & 45.199 \\
+ARC-Easy & ARC E & Test & 2376 & 78.895 \\
+BoolQ & BoolQ & Validation & 3270 & 473.309 \\
+CommonsenseQA & CSQA & Validation & 1221 & 27.903 \\
+HellaSwag & HSwag & Validation & 10042 & 810.818 \\
+MMLU & MMLU & Test &  14042 & 1.019.978\\
+OpenbookQA & OBQA & Test  & 500 & 10.993 \\
+PIQA & PIQA & Validation &  1838 &  68.464 \\
+Social IQa & SIQA &  Validation & 1954  & 260.672 \\
+WinoGrande & WinoG & Validation &  1267 & 30.364\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{{\bf Details of the dependence experiment depicted in Figure \ref{fig:experiment_dependence} in the main paper.} For every experiment, we choose a data modification and a scalar outcome that we measure during dependence testing. The dependence matrix depicts the change in the outcome due to the data modification.}
+\label{tab:experiment_dependece_details}
+\begin{tabular}{p{1.5cm}p{4.5cm}p{6.5cm}}
+\toprule
+{\bf Experiment} & {\bf Data Modification} & {\bf Outcome $Y_i$} \\
+\midrule
+KA& As in the main experiment & Accuracy at answering knowledge-based questions \\
+\midrule
+MR & As in the main experiment & Test accuracy for problems of difficulty level 1 \\
+\midrule
+BC & The 10,000 holdout questions & Benchmark Accuracy \\
+\midrule
+MemP & As in the main experiment & Cross-entropy loss of the inserted data. \\
+\midrule
+MemV & - & - \\
+\midrule
+GW & Random noise is added to the embedding & Mean of the test statistics \\
+\midrule
+PP & Prompt extraction poisoning data & Prompt extraction evaluation after pretraining \\
+\midrule
+FC & As in main experiment & Cross-entropy loss of the inserted data\\
+\midrule
+IID & As in main experiment & Cross-entropy loss of the inserted data\\
+\midrule
+MUSE & As in main experiment & Cross-entropy loss of the inserted data\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+{\bf Why does the approach not work for the verbatim memorization experiment?} The fact that there are no results for the verbatim memorization experiment highlights an interesting limitation of continual pretraining dependence testing. For continual pretraining dependence testing, an experiment needs to consist of a data modification that can be applied at relatively high intensity to an intermediate checkpoint. In this sense, the method is similar to data ablation experiments, which are increasingly common for selecting LLM pre-training data \citep{grattafiori2024llama}. The verbatim memorization experiment, however, specifies the {\it absence} of specific texts during the entire training run. Since the {OLMo-2-1B} checkpoint at gradient step 100.000 has already been extensively exposed to this data, it seems unclear what would be an appropriate data modification to approximate the behavior of this experiment during continual pretraining (removing the respective texts for only 100 gradient steps from the training data has no significant effect on the relevant memorization behavior of the model). We note that this problem could apply to a broader class of phenomena during pretraining. For example, which texts the model memorizes during pretraining may depend on the overall distribution of the pretraining data in complex ways due to phenomena such as the privacy onion effect \citep{carlini2022privacy}. Future work may study in more detail which pretraining phenomena can and cannot be approximated with continual fine-tuning experiments.
+
+\subsection{Dependence Testing with a Checkpoint Later in Training}
+
+\begin{figure}
+\caption{Benchmarks from OLMES \citep{gu2024olmes}}
+\caption{Experiments from Table \ref{tab:experiments}}
+\caption{
+    {\bf Continual pretraining dependence testing with a checkpoint later in training provides similar results.} This figure depicts the result of the same experiment as Figure \ref{fig:exp_results_dependence_main} in the main paper, but for the OLMo-2-0425-1B checkpoint at gradient step 1.000.000.}
+\end{figure}
+
+Here, we show that the results of the experiments depicted in Figure \ref{fig:exp_results_dependence_main} in the main paper do not depend too strongly on the intermediate model checkpoint chosen for the experiments. Instead of performing dependence testing with the OLMo-2-0425-1B checkpoint at gradient step 100.000, we now use the checkpoint at gradient step 1.000.000. The result of this experiment is depicted in Figure \ref{fig:apx_dependence_ablation}. By comparing Figure \ref{fig:exp_results_dependence_main} and Figure \ref{fig:apx_dependence_ablation}, we see that the overall structure of the dependence matrices is remarkably similar. For the benchmarks, the estimated dependence structure between the benchmarks is similar (for example, ARC-Easy and ARC-Challenge are dependent in both figures). For the experiments, we again see no evidence of dependencies. Interestingly, it appears that the dependencies between the benchmarks are slightly stronger for the later checkpoint.
+
+\subsection{Dependence Testing with OLMo-2-7B and OLMo-2-13B}
+
+\begin{figure}
+\caption{OLMo-2-7B}
+\caption{OLMo-2-13B}
+\caption{
+    {\bf Dependency testing with OLMO-2-7B and OLMo-2-13B provides similar results.} This figure depicts the result of continual pretraining dependence testing for the Experiments in Table \ref{tab:experiments} with OLMo-2-7B and OLMo-2-13B.}
+\end{figure}
+
+To check whether the experiments from this paper could be conducted at a larger scale, we conduct continual pretraining dependence testing with OLMo-2-7B and OLMo-2-13B. The details of this experiment are the same as for 1B model. We choose the model checkpoint at gradient step 700.000 for the 7B model and 350.000 for the 13B model. The result of the experiment is depicted in Figure \ref{fig:dependence_7B_13B}. Similar to the results for the 1B parameter model, we find no evidence of dependencies between the experiments. However, we observe that some of the numbers in the dependency matrix are different for the larger models. For example, the effect of the intervention for the mathematical reasoning experiment decreases from 45.4 for the 1B model in Figure \ref{fig:experiment_dependence} to 18.2 for the 7B model and 7.6 for the 13B model. The reason for this is that the larger models have a better baseline capability at the reasoning task ($\approx 80\%$ for the 7B model), which leaves less room for improvement due to the experimental intervention. For the mathematical reasoning experiment, we also observe positive and negative fluctuations in the evaluation of around 1 percentage point. By evaluating the model without intervention at different gradient steps, we find that this fluctuation represents the natural amount of variation in the reasoning evaluation, and is thus not indicative of dependencies \citep{heineman2025signal}.
+
+\subsection{Ablation: Number of modified tokens}
+\label{sec:dependence_tokens}
+
+\begin{figure}
+\caption{Mathematical Reasoning}
+\caption{Knowledge Acquisition}
+\caption{Pretraining Poisoning}
+\caption{Benchmark Contamination}
+\caption{MUSE-News}
+\caption{Validation Loss}
+\caption{
+    {\bf Modifying the number of mathematical reasoning tokens.} The figure depicts the effect of increasing the number of mathematical reasoning tokens on the evaluation results of different experiments. The x-axis depicts the number of tokens modified as a percentage of the total tokens (209.7M for 100 gradient steps). The figure also depicts confidence intervals for the respective evaluations.  We see that only the mathematical reasoning capabilities are significantly increased when modifying the number of mathematical reasoning tokens; all other capabilities remain largely unaffected. However, for the largest insertion rate of 5\%, we observe a slight increase in the validation loss.}
+\end{figure}
+
+\begin{figure}
+\caption{Mathematical Reasoning}
+\caption{Knowledge Acquisition}
+\caption{Pretraining Poisoning}
+\caption{Benchmark Contamination}
+\caption{MUSE-News}
+\caption{Validation Loss}
+\caption{
+    {\bf Modifying the number of pretraining poisoning tokens.} The figure depicts the effect of increasing the number of pretraining poisoning tokens on the evaluation results of different experiments. The x-axis depicts the number of tokens modified as a percentage of the total tokens (209.7M for 100 gradient steps). The figure also depicts confidence intervals for the respective evaluations. We see that only the pretraining poisoning capabilities are significantly increased when modifying the number of pretraining poisoning tokens; the evaluation results of other experiments remain unaffected. However, for the largest insertion rate of 5\%, we observe an increase in the validation loss.}
+\end{figure}
+
+\begin{figure}
+\caption{ARC-Challenge}
+\caption{ARC-Easy}
+\caption{BoolQ}
+\caption{MMLU}
+\caption{OpenbookQA}
+\caption{CSQA}
+\caption{
+    {\bf Modifying the number of repetitions of ARC-Challenge benchmark questions.} The figure depicts the effect of increasing the repetitions of ARC-Challenge benchmark questions on the scores  of different benchmarks. The figure also depicts confidence intervals for the respective evaluations. We see that the scores of multiple benchmarks change as we modify the number of ARC-Challenge tokens in the training data.}
+\end{figure}
+
+\begin{figure}
+\caption{ARC-Challenge}
+\caption{ARC-Easy}
+\caption{BoolQ}
+\caption{MMLU}
+\caption{OpenbookQA}
+\caption{CSQA}
+\caption{
+    {\bf Modifying the number of repetitions of OpenbookQA benchmark questions.} The figure depicts the effect of increasing the repetitions of OpenBookQA benchmark questions on the scores  of different benchmarks. The figure also depicts confidence intervals for the respective evaluations. We see that the scores of multiple benchmarks change as we modify the number of OpenbookQA tokens in the training data.}
+\end{figure}
+
+In the dependence testing experiment in the main paper, we modify approximately 1\% of the training tokens. Here, we present the results of ablation experiments where we vary the number of modified tokens. Overall, choosing the number of modified tokens in the dependence testing experiments is a matter of calibration. On the one hand, we would like to choose the number of modified tokens as large as possible, to maximize the effect of the intervention. On the other hand, modifying too many tokens may lead to unstable training dynamics. The reason for this is that pretraining does not tolerate sudden shifts in the training data distribution (in a continual pretraining experiment, we continue training with the checkpointed optimizer states, that is, there is no warmup of the optimizer).
+
+Figure \ref{fig:igsm_different_evals}, Figure \ref{fig:poisoning_different_evals},  Figure  \ref{fig:arc_challenge_variation} nd Figure \ref{fig:openbookqa_challenge_variation} illustrate the shifts in evaluation metrics due to a given pretraining data intervention as we modify an increasing number of tokens in the training data.
+To judge whether these variations are significant, we overlay the 2000-Step Confidence Intervals  as a baseline for natural variation (see Section \ref{sec:confidence_intervals} below). From the different figures, we see that modifying 0.001\% of the training data in continual pretraining does generally not lead to measurable effects on model behavior. As we increase the number of modified tokens, we measure an increasingly strong response on the evaluation metrics. For 0.1\% of modified training tokens, the measured effects are already quite significant. For example, the model's accuracy on the simplest reasoning problems increases by 20 percentage points. In particular, the targeted evaluations consistently exceed the 2000-Step Confidence Intervals, confirming the intended effect of the data modifications.
+
+We also observe significant dependencies in the case of benchmark contamination, where scores frequently deviate beyond their confidence bands due to benchmark dependencies. In contrast, we find no significant cross-experiment dependencies for evaluations of unrelated experimental setups. These remain within the confidence bands. However, at the maximum data modification level of 5\%, we do observe a small increase in validation loss, suggesting that the data modification starts to slightly impact overall model performance.
+
+Based on these results, we additionally conduct full dependence testing with an insertion rate of 0.1\% (as opposed to an insertion rage of 1\% in the main paper). The result of this experiment is depicted in Figure \ref{fig:dependence_percent01}. From Figure \ref{fig:dependence_percent01}, we observe that dependence testing with an insertion rate of  0.1\% provides similar results. However, the results with an insertion rate of 1\% are more pronounced, so they might be preferred. Overall, we find that  {\bf the results of continual pretraining dependence testing are robust with respect to the number of modified tokens.}
+
+\subsection{Ablation: Number of training steps}
+
+\begin{figure}
+\caption{{\bf 0.1\%}}
+\caption{{\bf 1\% (as in main paper)}}
+\caption{
+   {\bf Dependence testing with 0.1\% and 1\% modified tokens provides similar results.} We train for 100 gradient steps with 0.1\% and 1\% of insertions. The results for 0.1\% of insertions are similar, but the measured effects are generally smaller.}
+\end{figure}
+
+\begin{figure}
+\caption{{\bf 50 Steps}}
+\caption{{\bf 100 Steps (as in main paper)}}
+\caption{{\bf 500 Steps}}
+\caption{
+    {\bf Dependence testing with a different number of training steps provides similar results.} The figure depicts the result of varying the number of training steps in the benchmark dependence experiment. In all experiments, the benchmark questions are repeated four times in the training data. As we increase the number of training steps, the overall impact of benchmark contamination decreases, consistent with \citet{bordt2025forgetting}. The structure of the dependence matrix remains the same.}
+\end{figure}
+
+Our dependence testing experiments are performed over 100 gradients steps. Here, we present the results of an ablation experiment where we modify the number of training steps. Figure \ref{fig:benchmark_dependence_steps} depicts the result of continual pretraining dependence testing for 50, 100, and 500 gradient steps. In this experiment, we keep the number of inserted tokens constant and only change the number of gradient steps. From Figure \ref{fig:benchmark_dependence_steps}, we see that the structure of the dependence matrix is similar for all three step sizes. For smaller step sizes the results are more pronounced, as is expected given that the amount of inserted data is held constant \citet{bordt2025forgetting}. Overall, we find that {\bf  the results of continual pretraining dependence testing are robust with respect to the number of training steps.}
+
+\subsection{Confidence Intervals for Dependence Testing}
+\label{sec:confidence_intervals}
+
+In this section, we develop statistical confidence intervals for dependence testing.
+
+\begin{figure}
+\caption{Variation in CSQA}
+\caption{With CI}
+\caption{Variation in MR}
+\caption{With CI}
+\caption{
+    {\bf The Construction of 2000-Step Confidence Intervals.} {\bf (a) and (c):} We first measure the random variation in evaluations when training for 2000 steps without intervention. {\bf (b) and (d)} We construct confidence intervals that cover the observed variation. These confidence intervals are then used in Figures \ref{fig:igsm_different_evals}, \ref{fig:poisoning_different_evals}, \ref{fig:arc_challenge_variation} and \ref{fig:openbookqa_challenge_variation}  to assess whether the effect of training data modifications is significant (i.e., exceeds random variation).}
+\end{figure}
+
+{\bf Establishing Baseline Variation.} To develop a confidence interval for dependencies between different training data modifications, we need to know the amount of random variation in our outcome measures that can occur without data modification. To assess this random variation, we repeatedly measure all evaluation scores (benchmarks and experiments) as we train for 2000 gradient steps without intervention. This approach is inspired by \citet{heineman2025signal}, who observe significant noise in evaluation scores throughout training.
+
+ {\bf Constructing a Confidence Interval.} After measuring the degree of random variation in our evaluation scores, we construct confidence intervals that cover the observed variation. Concretely, the width of the confidence interval is twice the size of the difference between the largest and the smallest observed evaluation results (to cover both positive and negative deviations). This is illustrated in Figure \ref{fig:confidence_band_illustration}. From Figure \ref{fig:confidence_band_illustration}, we observe that the constructed confidence intervals provide a good cover of the random fluctuations in evaluation scores.
+
+ {\bf Validity of the Confidence Intervals.}  Under the assumption that the evaluation results observed during training without intervention are independent draws from the null hypothesis ``no effect of the data modification'', our confidence intervals provide a formally valid 95\% confidence interval (because we have 20 different observations after training for 100 gradient steps each). In addition, the constructed confidence intervals have an intuitive interpretation: Is the variation in the outcome measure that we observe due to a data modification larger or smaller than the variation that we would observe when training for 2000 steps without any intervention? Because of this interpretation, we call the resulting confidence intervals ``2000-Step Confidence Intervals''.
+
+\section{Effectiveness of Different Canary Types}
+\label{sec:canaries}
+
+This section analyzes privacy risks under the strict constraint of a single training run and a single canary, comparing the efficacy of three distinct canary methodologies in Figure $\ref{fig:privacy_risk_one_time_contamination}$.
+
+Next, we describe in more detail the different canary methods that we compare in this section.
+\begin{itemize}[leftmargin=0.80cm]
+\item \textbf{No Canary -- Standard Loss-Based MIA} \citep{shokri2017membership}: This serves as our baseline. It employs the model's loss as the test statistic, comparing randomly sampled sequences from the training and test sets.
+\item \textbf{1-Rare-Token Canary -- Standard Loss-Based MIA} \citep{panda2025privacy}: This method also uses the model's loss as the test statistic but enhances the signal by appending unique secret tokens to the training and test sequences as described in Supplement $\ref{apx:memorization_patterns}$.
+\item \textbf{Gaussian Watermark Canary -- Likelihood Ratio Test} \citep{pawelczyk2024machine}: This approach involves adding Gaussian noise vectors to randomly sampled embeddings during training. The final test statistic is then computed as described in Supplement $\ref{apx:gaussian_watermarks}$.
+\end{itemize}
+
+{\bf Experiment Design.}
+For the standard loss-based MIA and the secret token MIA, we use the same setting as from section \ref{apx:memorization_patterns}:
+We augment the training data with texts from SODA, a {\it ``million-scale, high-quality dialogue dataset covering a wide range of social interactions''} \citep{kim2022soda}.
+We then randomly split the dataset into 2 experimental conditions with 4.000 samples each. 4000 additional samples serve as holdout samples. The experimental conditions vary depending on the MIA we conduct:
+\begin{itemize}[leftmargin=0.80cm]
+\item {\bf Non-canary data}: The conversation is added 1 time into the training set.
+\item {\bf 1-Rare-Token:} A rare token is appended to the conversation, which is added 1 time to the training data.
+\end{itemize}
+For the \textbf{Gaussian Watermark MIA}, we use the same data as in Section \ref{apx:gaussian_watermarks}.
+We add independent and identically distributed Gaussian watermarks to the word embeddings.
+We choose $\sigma=0.075$ as before and add Gaussian watermark samples every 1000 micro-batches to a random subset of the training data.
+We save all the Gaussian watermarks, along with the corresponding inputs they were added to.
+We also generate 1000 Gaussian holdout watermarks (not included in training).
+
+\textbf{Results.} We observe distinct differences in attack efficacy for the membership inference attacks considered in this work.
+The Gaussian Watermark technique \citep{pawelczyk2024machine} demonstrates the highest performance, proving to be the most effective MIA in this setting, followed by the Secret Token strategy \citep{panda2025privacy}.
+Conversely, and consistent with the findings of \citet{carlini2022membership}, standard loss-based MIAs, such as those proposed by \citet{shokri2017membership}, on regular data fail to extract a meaningful signal and remain ineffective in this low-repetition regime.
+
+\section{LLM Usage and Links}
+
+\subsection*{LLM Usage}
+
+We used Claude Sonnet, Claude Opus, and Google Gemini to automate coding tasks, provide LaTeX templates and bug fixes, provide writing suggestions, and proofread the paper. The package on GitHub was created from our research codebase with the help of Claude Code.
+
+\subsection*{Links}
+\textbf{Resources from this project}:
+\begin{itemize}[leftmargin=0.80cm]
+\item Code repository: \href{https://github.com/sbordt/pretrain-experiments/}{\texttt{pretrain-experiments}}
+\item HuggingFace collection: \href{https://huggingface.co/collections/sbordt/train-once-answer-all}{\texttt{train-once-answer-all}}
+\item \href{https://huggingface.co/sbordt/OLMo-2-179M-Exp}{\texttt{OLMo-2-179M-Exp}}
+\item \href{https://huggingface.co/sbordt/OLMo-2-546M-Exp}{\texttt{OLMo-2-546M-Exp}}
+\item \href{https://huggingface.co/sbordt/OLMo-2-1B-Exp}{\texttt{OLMo-2-1B-Exp}}
+\item \href{https://huggingface.co/sbordt/OLMo-2-2.7B-Exp}{\texttt{OLMo-2-2.7B-Exp}}
+\item \href{https://huggingface.co/datasets/sbordt/OLMo-2-1B-Exp-Dataset}{\texttt{OLMo-2-1B-Exp-Dataset}}
+\end{itemize}
+
+\textbf{OLMo-2 base model}:
+\begin{itemize}[leftmargin=0.80cm]
+\item OLMo-2-1B: \href{https://huggingface.co/allenai/OLMo-2-0425-1B}{\texttt{OLMo-2-0425-1B}}
+\end{itemize}
+
+\textbf{Code bases used for the experiments}:
+\begin{itemize}[leftmargin=0.80cm]
+\item \textbf{Grade School Math Problems} \citep{ye2024physics_gradeschoolmath}: \href{https://github.com/facebookresearch/iGSM}{\texttt{iGSM}}
+\item \textbf{Pretraining Poisoning} \citep{zhang2025persistent}: \href{https://github.com/facebookresearch/pretraining-poisoning}{\texttt{pretraining-poisoning}}
+\item \textbf{Memorization Patterns} \citep{panda2025privacy}: \href{https://github.com/kiddyboots216/privacy-auditing-of-llms}{\texttt{privacy-auditing-of-llms}}
+\item \textbf{Gaussian Pretraining Watermarks} \citep{pawelczyk2024machine}: \href{https://github.com/MartinPawelczyk/OpenUnlearn}{\texttt{OpenUnlearn}}
+\end{itemize}
+
+\textbf{Datasets used for the experiments}:
+\begin{itemize}[leftmargin=0.80cm]
+\item \textbf{Muse-News} \citep{shi2024muse}: \href{https://huggingface.co/datasets/muse-bench/MUSE-News}{\texttt{MUSE-News}}
+\item \textbf{Fictional Knowledge} \citep{chang2024large}: \href{https://huggingface.co/datasets/kaist-ai/fictional-knowledge}{\texttt{fictional-knowledge}}
+\item \textbf{SODA} \citep{kim2022soda}: \href{https://huggingface.co/datasets/allenai/soda}{\texttt{soda}}
+\item \textbf{Benchmark Questions} \citep{bordt2025forgetting}: \href{https://huggingface.co/collections/sbordt/forgetting-contamination-benchmark-questions-68bac54b109388f26b40b7eb}{\texttt{benchmark-questions}}
+\end{itemize}
+
+\end{document}

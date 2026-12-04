@@ -1,0 +1,70 @@
+\section{Proposed Methodology (\textsc{VocabAdapt})}
+\label{sec:methodology}
+
+\subsection{Background}
+
+Generalist LLMs are pretrained on broad-coverage corpora, resulting in tokenizers optimized for general text distributions. When deployed on specialized domains such as medical text, these tokenizers exhibit systematic over-fragmentation. For instance, the term ``Osteoporosis'' is tokenized as \texttt{[O, ste, opor, osis]} by the Llama tokenizer, splitting into four subwords. This over-fragmentation introduces two primary challenges: first, the model must reconstruct semantic meaning across multiple token positions, increasing computational overhead and representation noise; second, generation becomes error-prone as the model must correctly predict each fragment in sequence, with errors compounding across token boundaries.
+
+The standard solution to this vocabulary mismatch problem involves expanding the model's vocabulary by adding domain-specific tokens. Let $V_{\text{src}}$ denote the source vocabulary of size $|V_{\text{src}}|$ with corresponding embedding matrix $E \in \mathbb{R}^{|V_{\text{src}}| \times d}$ and unembedding matrix $U \in \mathbb{R}^{d \times |V_{\text{src}}|}$, where $d$ represents the model's hidden dimension. Adding $k$ domain-specific tokens to form an expanded vocabulary $V_{\text{exp}} = V_{\text{src}} \cup V_{\text{new}}$ necessitates expanding both embedding and unembedding matrices, introducing $2k \cdot d$ additional parameters. For models with large hidden dimensions and substantial domain vocabularies, this parameter overhead becomes significant, increasing memory footprint and inference cost.
+
+We propose an alternative approach that challenges the necessity of vocabulary expansion. Our central hypothesis is that generalist tokenizers contain a substantial subset of undertrained and unreachable tokens that contribute minimally to model performance. Rather than expanding the vocabulary, we identify these ineffectual tokens and replace them with domain-specific terminology, maintaining constant vocabulary size while addressing fragmentation. When domain requirements exceed the available candidate tokens, we resort to expansion only for the remaining terms, thereby minimizing parameter growth.
+
+\subsection{Identifying Candidate Tokens for Replacement}
+
+Our replacement strategy relies on identifying a candidate set $V_{\text{cand}} \subseteq V_{\text{src}}$ comprising tokens that satisfy two independent criteria: they must be undertrained and unreachable.
+
+The undertrained tokens are identified through %analysis of the embedding matrix. Here, we simply take the tokens that are identified as undertrained following 
+the methodology of \citet{land-bartolo-2024-fishing} where the L2 norm for each token embedding $e_i$ in the vocabulary is computed, $\|e_i\|_2$, excluding partial utf-8, fallback bytes, and unreachable tokens. Their analysis demonstrates that tokens with embedding norms below a threshold corresponds to vocabulary items that appeared infrequently during pretraining and hence undertrained. %This results in poorly optimized representations that can induce undesirable model behavior including hallucinations and instruction-following failures. 
+This token token set is henceforth represented as $V_{\text{undertrained}}$.
+
+% \noteng{what exactly decoding mean?}
+The unreachable tokens are identified through a consistency test~\cite{land-bartolo-2024-fishing,purason2025teachingoldtokenizersnew}. A token $t$ is deemed unreachable if decoding\footnote{encoding and decoding here corresponds to buit-in \texttt{tokenizer.encode} and \texttt{tokenizer.decode} function calls of a model tokenizer.} its corresponding vocabulary token-id $t_i$ and encoding the decoded token does not yield the original token-id $t_i$. E.g. decoding the encoding token-id $378$ in Llama-3.1-8B results in \texttt{âĢ}, which upon encoding yield token-id $5809$. Formally, a token is unreachable when $\text{encode}(\text{decode}(t_i)) \neq [t_i]$. These tokens represent vocabulary entries that cannot be produced through the standard tokenization algorithm and thus remain inaccessible during normal model inference. While they occupy vocabulary slots and contribute to parameter count, they serve no functional role in model operation. This token set is henceforth represented as $V_{\text{unreachable}}$. %\noteng{what is text not clear? do you have an example? at lear in the appendix. } \notegb{text means the vocabulary token mapped to the token id $t_i$, added an example}
+
+We define our candidate set as the union of these two criteria: 
+\begin{equation}
+V_{\text{cand}} = V_{\text{undertrained}} \cup V_{\text{unreachable}}
+\end{equation}
+This union ensures we replace tokens that are poorly trained and inaccessible, providing a conservative strategy that minimizes risk of degrading model performance on general domains. Empirically, we observe that approximately $3-4\%$ percent of vocabulary tokens in both Llama-3.1-8B and Qwen2.5-7B satisfy the candidate set criterion, providing a substantial pool of replacement candidates.
+
+We apply a final refinement to ensure tokenizer integrity. BPE (Byte-Pair Encoding) subword tokenization algorithm construct vocabulary through iterative merge operations, where character sequences are progressively combined into larger units based on merge rules. Replacing a token that appears in the merge rule of another token outside the candidate set would fundamentally break the tokenization process, rendering certain vocabulary tokens untokenizable. To prevent this, we filter the candidate set to exclude any token that appears as a component in the merge rule of a token not designated for replacement. We construct a directed acyclic graph (DAG) with nodes as the token-id and an edge from token-i to token-j marking the relationship if token-i contributed in merge-rule of token-j (E.g., in $\rightarrow$ ing). Then, for every candidate that could be replaced, we checked if it has any descendants (nodes reachable from this node) that lies outside the candidate replacement set. If yes, we do not replace it, else we consider it for replacement. This set of tokens is marked as $V_{\text{exclude}}$. This constraint guarantees that all remaining merge rules remain valid after vocabulary modification, preserving the deterministic and complete nature of the tokenization algorithm. The refined candidate set therefore contains only tokens that are undertrained, unreachable, and removing does not compromise the structural integrity of the tokenizer.
+
+\begin{equation}
+V_{\text{cand}} = V_{\text{cand}} \backslash V_{\text{exclude}}
+\label{eq:final_candidate}
+\end{equation} 
+
+The final replacement candidate set is of size $1528$ for Llama-3.1-8B (vocabulary size: 128K) and $3987$ for Qwen-2.5-7B (vocabulary size: 151K). We next describe our domain-specific vocabulary construction step.
+ 
+
+\subsection{Building Domain-Specific Vocabulary}
+
+We construct domain-specific vocabulary through a  process involving corpus curation, independent tokenizer training, and vocabulary filtering for each target domain. This approach ensures that our added tokens genuinely represent domain-salient terminology rather than arbitrary subword fragments.
+
+We curate two domain-specific corpora, each comprising 100 million tokens (100M) sampled from authoritative sources within their respective domains. The medical domain corpus is sampled from the MEDITRON pretraining corpora \citep{chen2023meditron70b}, which aggregates clinical practice guidelines, PubMed Central full-text articles, and article abstracts, providing comprehensive coverage of both clinical and biomedical language. For the legal domain, we compile a corpus from Supreme Court of India case documents, capturing the specialized vocabulary and linguistic conventions of Indian jurisprudence. 
+
+We train an independent Byte-Pair Encoding tokenizer using the HuggingFace tokenizers~\footnote{\url{https://github.com/huggingface/tokenizers}} library with a vocabulary size of 256,000 tokens dor each domain corpus. This training process learns domain-optimized merge operations that naturally surface frequently occurring domain-specific terms as single tokens. From each trained domain tokenizer vocabulary, we extract candidate tokens for addition to the base model. We filter this set to exclude any tokens that already exist in the source model vocabulary $V_{\text{src}}$, as these tokens require no adaptation. This non-overlapping constraint ensures we only add genuinely new vocabulary items that address coverage gaps in the original tokenizer.
+%\noteng{NOT NEEDED} The resulting domain tokenizers encode domain text more efficiently than general-purpose tokenizers, with substantially reduced fragmentation of technical terminology (by a margin of up to $10\%$ as obsserved in Table~\ref{tab:full-results}). \noteng{NOT NEEDED- dont mix method with resut}
+
+We apply an additional refinement to ensure linguistic coherence across models and avoid introducing problematic tokens. We restrict the candidate set to tokens containing only English alphabetic characters, excluding any subwords that contain numeric digits, special symbols, or mixed alphanumeric patterns. This filtering serves multiple purposes: it eliminates formatting artifacts, date fragments, and identifier components that do not represent meaningful linguistic units; it ensures that added tokens correspond to genuine lexical items rather than incidental character sequences; and it maintains consistency with the predominantly alphabetic nature of established vocabulary in pretrained models. The resulting filtered set forms our domain-specific vocabulary $V_{\text{new}}^{\mathcal{D}}$, comprising high-frequency, domain-salient, purely alphabetic tokens that address the most significant tokenization inefficiencies for the target domain. 
+
+In both the settings, we select the top 10,000 vocabulary tokens ranked by frequency in the domain corpus, representing the most salient domain-specific vocabulary items. We next describe the procedure of vocabulary replacement.
+
+\subsection{Vocabulary Replacement-Then-Expansion and Embedding Initialization}
+% Given a domain vocabulary $V_{\text{new}}^{\mathcal{D}}$ and replacement candidate set $V_{\text{cand}}$ \noteng{$V_{\text{cand}}$ is in Eq. 1 which is not correct} \notegb{fixed the eqn}, we establish a mapping from new tokens to old tokens for replacement. We iterate through $V_{\text{new}}^{\mathcal{D}}$ in priority order, assigning \noteng{assigning or replacing} each new token $t_{\text{new}}$ to an old token $t_{\text{old}} \in V_{\text{cand}}$, preferentially selecting candidates with the lowest embedding norms first. This prioritization ensures we replace the most undertrained tokens first.
+% \noteng{Is $V_{\text{new}}^{\mathcal{D}}$ always $>$ $V_{\text{cand}}$? if yes mention that or else describe } \notegb{Above paragraph is removed.}
+
+Thus far, we have a domain vocabulary $V_{\text{new}}^{\mathcal{D}}$ and replacement candidate set $V_{\text{cand}}$(Eq.~\ref{eq:final_candidate}), such that $|V_{\text{new}}^{\mathcal{D}}| > |V_{\text{cand}}|$ . We first replace the $V_{\text{cand}}$ from LLM's base vocabulary with equal sized set from $V_{\text{new}}^{\mathcal{D}}$ sorted by the natural merge order. We then expand the base vocabulary with the remaining $|V_{\text{new}}^{\mathcal{D}}| - |V_{\text{cand}}|$ elements from $V_{\text{new}}^{\mathcal{D}}$. %This hybrid approach minimizes parameter growth while ensuring comprehensive coverage of domain terminology.
+
+Initializing embeddings for the newly replaced and added tokens presents a critical challenge, as random initialization would require substantial training to achieve reasonable representations. Instead, we employ subword aggregation~\cite{yamaguchi2024can}, leveraging model's existing understanding of subwords. For each new token $t_{\text{new}}$, we tokenize it using the original tokenizer to obtain a sequence of source tokens $[t_1, \ldots, t_n]$. We then initialize the new token's embedding as the mean of these constituent embeddings: 
+\begin{equation}
+e_{t_{\text{new}}} = \frac{1}{n}\sum_{i=1}^{n} e_{t_i}
+\end{equation}
+This initialization provides a reasonable starting point that captures compositional semantics while allowing subsequent training to refine the representation. The same subword aggregation strategy is applied to initialize the corresponding unembedding matrix row. Next, we describe the procedure to tune the model with the modified vocabulary.
+
+% When the domain vocabulary size exceeds the number of available candidates, $|V_{\text{new}}^{\mathcal{D}}| > |V_{\text{cand}}|$, we exhaust the candidate set through replacement \noteng{why even replacement is needed} and append the remaining tokens to the vocabulary through standard expansion. 
+
+\subsection{Domain-Specific Continual Pretraining}
+
+Following vocabulary modification, we conduct domain-specific continual pretraining to adapt the model to the target domain while training the new token representations. We employ Low-Rank Adaptation (LoRA) \citep{hu2022lora} to enable parameter-efficient training, inserting trainable low-rank matrices into the model's attention and feed-forward layers while keeping the original pretrained parameters frozen. This approach substantially reduces the number of trainable parameters and memory requirements during adaptation.
+
+Each domain model is trained independently on a domain-specific corpus of 100M tokens sampled from high-quality sources representative as discussed previously. We train using the standard causal language modeling objective with next-token prediction, optimizing the model to predict each token given all preceding context. Training is conducted separately for medical and legal domains, producing two specialized model variants from each base model architecture.

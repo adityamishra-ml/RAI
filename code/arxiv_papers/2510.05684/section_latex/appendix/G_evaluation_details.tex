@@ -1,0 +1,61 @@
+\section{Evaluation Details}
+\label{app:evaluation_details}
+
+\subsection{Generation Methods}
+
+\input{fig_latex/algorithm_inference}
+
+We implemented an efficient autoregressive inference pipeline for predicting keyboard and mouse actions from desktop screen captures or YouTube videos. Starting from MCAP files containing synchronized, timestamped data streams (screen captures and mouse/keyboard events), we resample the events at fixed intervals (50 ms for screen and mouse events, pass-through for keyboard inputs) and tokenize them as described in Appendix~\ref{app:tokenization_details}. A dynamic context manager maintains a sliding window of recent events with efficient embedding caching, using a token context length of 2048. To accelerate inference, we apply several optimization techniques, including PyTorch model compilation, FlashAttention, and mixed-precision computation with bfloat16. For multi-GPU inference, we leverage \href{https://docs.nvidia.com/deploy/mps/index.html}{NVIDIA MPS}. The generated token sequences are decoded back into structured MCAP events and subsequently evaluated. For pseudo-labeling YouTube videos, we generate MCAP files consisting of two-minute segments of screen events, excluding the first minute and last two minutes to mitigate the influence of introductions and outros.
+
+Throughout this work, we evaluate the \generalistidm using fully autoregressive action decoding, both for the experiments in Section~\ref{sec:results} and for pseudo-labeling YouTube videos. Teacher forcing was not used.
+
+\subsection{Evaluation Metrics}
+\label{app:evaluation_metrics}
+
+We evaluate the \generalistidm using fine-grained metrics that capture the correctness of predicted actions across both continuous (mouse) and discrete (keyboard, mouse button) modalities.
+All metrics operate on \textbf{non-overlapping 50\,ms temporal bins} (corresponding to 20\,Hz): within each bin, raw events are aggregated before comparison.
+Given an evaluation episode spanning $[t_{\text{start}}, t_{\text{end}})$, we partition the timeline into $n = \lceil (t_{\text{end}} - t_{\text{start}}) / 50\text{ms} \rceil$ bins.
+For each bin $i$, all mouse movement deltas $(\Delta x, \Delta y)$ are summed to obtain a single ground-truth vector $\mathbf{s}_i = (s_{i,x},\, s_{i,y})$ and a predicted vector $\mathbf{d}_i = (d_{i,x},\, d_{i,y})$.
+
+\paragraph{Pearson Correlation (X/Y).}
+Pearson correlation measures the linear correspondence between ground-truth and predicted mouse displacement sequences, computed independently for the X and Y axes:
+\begin{equation}
+    r_x = \frac{
+        \sum_{i=1}^{n}(s_{i,x} - \bar{s}_x)(d_{i,x} - \bar{d}_x)
+    }{
+        \sqrt{\sum_{i=1}^{n}(s_{i,x} - \bar{s}_x)^2}\;\sqrt{\sum_{i=1}^{n}(d_{i,x} - \bar{d}_x)^2}
+    },
+\end{equation}
+where $\bar{s}_x = \frac{1}{n}\sum_i s_{i,x}$ and $\bar{d}_x = \frac{1}{n}\sum_i d_{i,x}$ (analogously for $r_y$).
+A value of $1.0$ indicates perfect directional agreement; values near $0$ indicate no linear relationship.
+This metric captures whether the model predicts movement in the correct direction and with the correct relative timing, independent of magnitude.
+
+\paragraph{Scale Ratio (X/Y).}
+Scale ratio quantifies the magnitude mismatch between ground-truth and predicted movements along each axis:
+\begin{equation}
+    \text{ScaleRatio}_x =
+    \frac{\frac{1}{n}\sum_{i=1}^n |s_{i,x}|}{\frac{1}{n}\sum_{i=1}^n |d_{i,x}|}.
+\end{equation}
+To ensure interpretability, ratios $< 1$ are inverted so that all reported values satisfy $\text{ScaleRatio} \geq 1$.
+A value of $1.0$ indicates perfect magnitude match; larger values indicate that predictions are systematically scaled up or down relative to the ground truth.
+This metric is complementary to Pearson correlation: a model may achieve high correlation (correct direction) but poor scale ratio (wrong sensitivity), which is particularly relevant for mouse sensitivity calibration across games.
+
+\paragraph{Keyboard Accuracy.}
+Keyboard accuracy measures whether the model correctly predicts the set of key events within each 50\,ms bin.
+For each bin, we extract the multiset of key events, where each event is identified by its type (press/release) and virtual key code (e.g., \texttt{press\_W}, \texttt{release\_Shift}).
+Let $K_i^{\text{src}}$ and $K_i^{\text{pred}}$ denote the ground-truth and predicted multisets for bin $i$.
+For each unique key $k \in K_i^{\text{src}} \cup K_i^{\text{pred}}$, we assign a binary accuracy:
+\begin{equation}
+    \text{acc}(k, i) =
+    \begin{cases}
+        1 & \text{if } \text{count}(k, K_i^{\text{src}}) = \text{count}(k, K_i^{\text{pred}}), \\
+        0 & \text{otherwise}.
+    \end{cases}
+\end{equation}
+The final keyboard accuracy is the mean over all key-bin pairs:
+$\text{KbdAcc} = \frac{1}{|\mathcal{K}|}\sum_{(k,i) \in \mathcal{K}} \text{acc}(k, i)$,
+where $\mathcal{K}$ is the set of all (key, bin) pairs with at least one event in either source or prediction.
+
+\paragraph{Mouse Button/Scroll Accuracy.}
+Mouse button accuracy follows the same per-bin binary matching as keyboard accuracy, applied to button events (left/right/middle, down/up).
+Mouse scroll accuracy compares the total scroll amount within each bin, assigning binary correctness based on exact match.

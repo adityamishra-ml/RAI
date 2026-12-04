@@ -1,0 +1,82 @@
+\section{Method}
+
+\subsection{Overview}
+% In our following discussions, we adopt the diffusion settings as discussed in Section~\ref{sec:background}, including definitions and notation for SDEs and variables naming conventions. We first formalize the core principles of the pre-training method and subsequently introduce the fine-tuning method.
+In this section, we first formalize the core principles of our pre-training method and subsequently introduce the fine-tuning stage. Building upon the diffusion framework established in Section~\ref{sec:background}, we adhere to the SDE formulations and notational conventions defined therein. 
+% then introduce our improvements to it, addressing the original hyperparameter brittleness while enabling seamless adaptation to generation tasks.
+
+\subsection{Representation consistency learning}
+\label{sec:pretrain}
+% As discussed above, we first capture visual semantics from clean images and align them with corresponding points along the same PF ODE trajectories. 
+% We adopt the consistency training framework, including definition of SDEs and training objective, as detailed in Section~\ref{}. 
+Specifically, the pre-training objective is composed of two components: a \textit{contrastive loss} that facilitates semantic learning, and a \textit{representation consistency loss} that enforces alignment of semantics across points on the same ODE trajectory. Both objectives are in the form of the~\eqref{eq:consistency_model_obj}, while adopting the  NT-Xent~\citep{chen2020simpleframeworkcontrastivelearning} as the distance metric.
+Formally, the NT-Xent metric for both terms can be written as
+\begin{equation}
+\label{eq:contrastive_obj}
+    \vd_{\text{NT-Xent}}(\vq, \vq^+) = -\log{\frac{ \exp\left(\vq\cdot\vq^{+}/\tau\right)}{\exp\left(\vq\cdot\vq^{+}/\tau\right)+\sum_{\vq^{-}}{ \exp\left(\vq\cdot\vq^{-}/\tau\right)}}},
+\end{equation}
+where $\vq$ is an encoded sample, with $\vq^{+}$ and $\vq^{-}$ representing its positive and negative counterparts respectively.
+For the contrastive loss, the positive pairs are constructed through data augmentation, while other samples in the batch are treated as negatives.
+The representation consistency loss uses temporally adjacent points along the ODE trajectory as positive pairs, e.g., $(\vx_{t_n}, \vx_{t_{n-1}})$, while adjacent points from different trajectories serve as negatives, e.g., $(\vx_{t_n}, \vx'_{t_{n-1}})$. The temporal data pairs is crafted following \eqref{eq:temporal_pair} as discussed in Section~\ref{sec:background}.
+% Besides, we merely adopt augmented images $\vz$ when computing $L_z$ and utilize points $\vx_{t}$, $t\in[0, T]$ sampled along the ODE trajectory when computing $L_{\vx_{t_n}}$. 
+As a result, the overall pre-training objective can be formally depicted as
+\begin{equation}
+    \label{eq:pretraining_obj}
+    % \argmin_\theta\quad L_{\vz} + L_{\vz_{t_n}},\quad\text{with}\quad\vz=D_\theta(\vy, t_0), \vz_{t_n}=D_\theta(\vx_{t_n}, t_n).
+    % \argmin_\theta L(t_0, \vx, \vy, \vd_z ,\theta, \theta^{ema}) +  L(t_n, \vx, \vx_{t_n}, \vd_{z_{t_n}} ,\theta, \theta^{-}) \\ 
+    \E{\biggl[ \underbrace{\vd_{\text{NT-Xent}}(L_\theta(E_\theta(\vy_1, t_0)), L_{\theta^-}(E_{\theta^-}(\vy_2, t_0)))}_{\text{Contrastive Loss}} + \underbrace{\vd_{\text{NT-Xent}}(E_\theta(\vx_{t_n}, t_n), E_{\bm{sg}(\theta)}(\vx_{t_{n-1}}, t_{n-1}))}_{\text{Representation Consistency Loss}} \biggr]}, 
+\end{equation}
+where $\theta$ denotes model parameter and is updated to minimize the above objective, $(\vy_1, \vy_2)$ are augmented views of $\vx$, $E_{\theta^-}$ and  $E_{\bm{sg}(\theta)}$ are target models used when computing corresponding loss term.
+% {\color{blue} 
+$\theta^-$ denotes exponential moving average of $\theta$, respectively.
+% } 
+% $sg$ means stop gradient operation. 
+$L_\theta$ is projector layer, a 3-layer MLP, $n\sim\mathcal{U}(0, N)$, and $\lambda(t)=1$.
+% rRCM uses the same fixed temperature value (e.g., 0.2) in both loss terms.
+
+Figure~\ref{fig:pretraining} illustrates the pre-training framework, which features three branches: a semantic learning branch ($E_{\theta^-}$ and $L_{\theta^-}$), an online branch ($E_{\theta}$ and $L_\theta$), and a semantic alignment branch ($E_{\textbf{}{sg}(\theta)}$).
+The input of each encoder includes a learnable token [CLS], a time condition token, and image tokens. Notably, the online model $E_\theta$ encodes both augmented samples and noisy samples $\vx_{t_n}$ that contain more noises during each step.
+When computing losses, both contrastive and representation consistency loss utilize model outputs at the class token position, while contrasting the projector outputs and encoder outputs respectively.
+
+A core design of the original pre-training framework involves annealing EMA coefficient of $\theta^-$ following a manually designed schedule. 
+This mechanism aims to regulate the learning rate of representations on clean images, mitigating the challenges of aligning them with noisy samples at large diffusion time steps, critical for representation quality at high noise levels.
+This philosophy parallels consistency model training, where consistency at small time steps governs behavior at larger steps~\citep{song2023improved}.
+However, this approach introduces intricately coupled hyper-parameters and a brittle training process, where even minor deviations from the prescribed configuration risk training collapse. As a result, such fragility poses a significant barrier to adaptation in image generation tasks, where achieving better generation quality demands greater hyperparameter flexibility. 
+
+% While achieving SOTA performance in certified robustness tasks, its original framework suffers from intricately coupled hyper-parameters.
+% This interdependency introduces extreme sensitivity to perturbations—even minor deviations from prescribed hyperparameter configurations often lead to training collapse.
+% Such fragility poses a significant barrier to adaptation in image generation tasks, where achieving better generation quality demands greater hyperparameter flexibility. 
+In contrast, the temperature value $\tau$ in representation consistency loss intuitively plays a pivotal role in determining the learned representation quality on noisy images. Specifically, a small $\tau$ enforces strong separability between samples on distinct PF ODE trajectories while tightly aligning points within the same trajectory to their clean-image endpoints.  
+To begin with, we set the temperature value to $0.1$, achieving downstream performance comparable to our final results
+However, its early training exhibits transient instability.
+We speculate this is because the gradient signals from noisy samples introduces bias as the model lacks meaningful features to reconcile alignment. 
+To mitigate this, we implement a linear interpolated temperature schedule: $\tau(t)=\tau_{1}*(1-t) + \tau_{2}*t$, with $\tau_1 \leq \tau_2$, $t\in[0,1]$, leading to a loose alignment for points at large time steps. As training progresses, $\tau_2$ converges to $\tau_1$ via a cosine schedule. Crucially, this schedule operates independently of other hyper-parameters. While this design resolves potential early-stage instability, we emphasize that a fixed small temperature value (e.g., 0.1) remains a viable solution and acts as strong baseline. We ablate this design in Appendix~\ref{sec:appendix_ablation}. We also study the learned semantics of pre-trained model on noisy images (See Appendix~\ref{sec:appendix_semantic_analysis}).
+
+\subsection{Fine-tuning}
+After pre-training, the projector is discarded and we combine $E_\theta$ with a randomly initialized decoder $D_\theta$ and then fine-tune the complete model $f_\theta$ end-to-end under either diffusion or consistency model training configurations (see Figure~\ref{fig:finetune}). 
+
+\textbf{Diffusion model.} We fine-tune the complete model with the denoising objective in \eqref{eq:diffusion_obj}. We also incorporate time-dependent weighting function and sample noise levels following a LogNormal distribution.
+% We note that our model is compatible with the rectified flow~\citep{} and can be easily adapted by modifying the 
+We choose diffusion model, instead of flow matching~\citep{liu2022flow, lipman2023flowmatchinggenerativemodeling}, as it works seamlessly with our pre-training method, which builds on the theoretical foundations of consistency models~\citep{song2023consistencymodels}. We argue that our pre-training model also supports flow matching in downstream task as the time condition and noise schedules are properly aligned, akin to the recent effort~\citep{lu2025simplifyingstabilizingscalingcontinuoustime}. 
+% We leave this to our future exploration.
+%We name our fine-tuned generative models as End-to-end Pixel-space Generative models (\textbf{EPG}).
+
+\textbf{Consistency model.} 
+% We initially train consistency models with \eqref{eq:consistency_model_obj} while following the continuous time schedule in ECT~\citep{geng2025consistency}. However, 
+In early experiments, we observe standard consistency training suffers from slow convergence and suboptimal generation quality due to the supervising signals only come from the clean data. 
+To address this, we empirically introduce an auxiliary loss between the model outputs $f_{\theta}(\vx_{t_n}, t_n)$ and their corresponding clean images $\vx_0$ used to generate the noisy inputs $x_{t_n}$. It can be formally depicted by
+\begin{equation}
+    \label{eq:auxiliary_loss}
+    \argmin_{\theta} \E{\biggl[ \vd_{\text{NT-Xent}}(W_{\phi}(f_{\theta}(\vx_{t_n}, t_n), t_n), W_{\phi}(\vx_{t_0}, t_0))}\biggr].
+\end{equation}
+% {\color{blue}
+Here, $W_{\phi}$ is a frozen copy of the pre-trained encoder $E_\theta$ (without projector layer $L_\theta$) and won't be updated during fine-tuning.
+% }
+% Note that the gradients are merely computed over $\theta^{'}$, meaning that $\theta$ are frozen and won't be updated.
+% we initialize encoder of $f_{\theta^{'}}$ with pre-trained weights $\theta$, and
+This approach provides complementary supervision when training consistency model while incurring negligible cost, and has a similar spirit to the concurrent works~\citep{stoica2025contrastive, wang2025diffuse}. Note that we do not use any external models. Instead, we take full advantage of our pre-trained weights. 
+As a result, we train consistency models by combining \eqref{eq:consistency_model_obj} and \eqref{eq:auxiliary_loss}. 
+% following the continuous time schedule in ECT~\citep{geng2025consistency}.
+
+We defer detailed diffusion and consistency model training settings (e.g. weighting, time proposal distribution, parameterization, etc.) to Appendix~\ref{sec:hyperparameters}.
+

@@ -1,0 +1,445 @@
+% paper_id: 2510.08177
+% compute information is masked as [REDACTED]
+\title{Long-tailed Recognition with Model Rebalancing}
+
+\begin{abstract}
+Long-tailed recognition is ubiquitous and challenging in deep learning and even in the downstream finetuning of foundation models, since the skew class distribution generally prevents the model generalization to the tail classes.   Specifically, MORE introduces a low-rank parameter component to mediate the parameter space allocation guided by a tailored loss and sinusoidal reweighting schedule, but without increasing the overall model complexity or inference costs. Extensive experiments on diverse long-tailed benchmarks, spanning multi-class and multi-label tasks, demonstrate that MORE significantly improves generalization, particularly for tail classes, and effectively complements existing imbalance mitigation methods.
+\end{abstract}
+
+\section{Introduction}
+Deep learning has revolutionized numerous domains, from computer vision to large language models, with unprecedented performance largely fueled by large-scale well-curated datasets~\citep{DBLP:journals/ijcv/RussakovskyDSKS15}. However, many real-world uncurated data in diverse scenarios like medical diagnosis follows long-tailed distributions, where a small subset of dominant classes comprises the majority of samples, while numerous minority classes remain severely underrepresented~\citep{krizhevsky2009learning}.  It thus has been critical to explore robust methods against long-tailed challenges under multi-label, multi-class and even finetuning scenarios~\citep{DBLP:journals/corr/abs-2501-15955}.
+
+   For data augmentation ways~\citep{DBLP:conf/nips/Shi0XL23}, although proper re-sampling balances the class bias, the incurring cost is non-negligible, especially for the finetuning of large foundation models.
+
+  This process is further optimized through a sinusoidal reweighting schedule that dynamically adjusts the influence of our reallocation loss throughout training—starting low to establish generalizable features (\cref{eq:sinusoidal_weight}).
+\begin{itemize}[itemsep=1pt,parsep=1pt,topsep=4pt,partopsep=1pt,leftmargin=10pt]
+
+    \item We propose a novel method, MOdel REbalancing (MORE), for long-tailed recognition without increasing the overall model complexity or inference costs, which builds on low-rank parameter decomposition and designs a tailored discrepancy-based loss with sinusoidal scheduling that guides the proper space for minority classes and simultaneously safeguards the training of majority classes.
+    \item We conduct extensive experiments across a diverse set of datasets, and the results show that MORE consistently improves long-tailed recognition in both single-label and multi-label settings, including those integrated with CLIP-based finetuning. The in-depth analysis discloses that MORE reduces the tendency to converge to saddle points, and proves the rationale of the module design.
+
+\end{itemize}
+
+\section{Method}
+
+\subsection{Problem Setup}
+Consider a standard classification task under imbalanced data settings. Let the training dataset be denoted as $S = \bigcup_{i=1}^{N} \{(\boldsymbol{x}_i, y_i)\}$, where $|\mathcal{S}|=N$ is the total number of training samples, $\boldsymbol{x}_i \in \mathcal{X}$ is an input sample, and $y_i \in \mathcal{Y} \subseteq \{1, \dots, C\}$ is its corresponding label from a total of $C$ classes. We denote the number of samples in each class as $\{N_1, N_2, \dots, N_C\}$, and assume, without loss of generality, that $N_i < N_j$ for any $i < j$. In practice, the disparity in sample counts can be substantial, with $N_1 \ll N_C$, capturing the essence of long-tailed distributions commonly found in real-world datasets. The relative class proportions are represented by $\{\pi_1, \pi_2, \dots, \pi_C\}$, where each $\pi_i = {N_i}/{N}$ reflects the empirical prior of class $i$. For multi-label classification, for each sample $\boldsymbol{x}_i \in \mathcal{X}$, $y_i \in \{0, 1\}^C$ represents its corresponding one-hot label vector, indicating the set of labels assigned to $\boldsymbol{x}_i$. Let $N'_i$ denote the total number of samples in which label $i$ appears, and let the total number of label occurrences across all samples be $N' = \sum_{i=1}^{C} N'_i$. The empirical prior for label $i$ is then defined as $\pi'_i = {N'_i}/{N'}$, representing the proportion of samples containing label $i$.
+
+\subsection{Space Decomposition}
+Prior research~\citep{DBLP:conf/nips/WangX00CH23} has established class-wise fine-grained generalization bounds for the balanced risk, in which a critical factor is shrinking Rademacher complexity of the model.
+Intuitively, in long-tailed learning, minority classes usually suffer from the limited representational capacity due to their scarce examples, resulting in substantially higher Rademacher complexity for these classes. This raises an interesting hypothesis: \emph{whether can we manipulate the model space for majority classes and minority classes to pursue a better generalization?}
+
+We start our intuition by decomposing the parameter space with a low-rank decomposition technique, which is, though, similar to the well-known Low-Rank Adaptation (LoRA)~\citep{DBLP:conf/iclr/HuSWALWWC22} in the form, but fundamentally different in the optimization process.
+Formally, for a neural network with parameters $\theta$, comprising weight matrices $\{W_i\}_{i=1}^M$ across various layers, our core design lies in systematically decomposing each weight matrix into specialized components:
+\begin{equation}
+\label{eq:decomposition}
+W_i = W_i^{g} + W_i^{t}=W_i^{g} + B_i^t A_i^t, \quad \forall i \in \{1,2,\ldots,M\},
+\end{equation}
+where $W_i^{g} \in \mathbb{R}^{m_i \times k_i}$ captures generalizable knowledge primarily benefiting majority classes, $W_i^{t} \in \mathbb{R}^{m_i \times k_i}$ specializes in representing minority-specific patterns, $B_i \in \mathbb{R}^{m_i \times r}$ and $A_i \in \mathbb{R}^{r \times k_i}$ with rank $r < \min(m_i, k_i)$ guarantee the low-rank property of $W_i^{t}$.
+At the network level, this decomposition yields two complementary parameter subsets $\theta^g = \{W_1^g, W_2^g, \ldots, W_M^g\}$ and $\theta^t = \{W_1^t, W_2^t, \ldots, W_M^t\}$, and composes as a whole by $\theta = \theta^g \oplus \theta^t = \{W_1^g + W_1^t,  \ldots, W_M^g+W_M^t\}$. In the following, we provide a theoretical proof that if we properly preserve the space $\theta^t$ for minority classes, we will have some potential to achieve a better generalization bound for long-tailed learning.
+\subsection{Theoretical Understanding}\label{method:theoretical_understanding}
+\textbf{Basics.} To begin with, we provide some necessary notations and basics. For a baseline model $\mathcal{F}_0$ and our proposed model $\mathcal{F}$, where $\mathcal{F}_0 = \{ f(x; \theta) \mid \theta \in \Theta \}, \Theta \subseteq \mathbb{R}^d$, and $\mathcal{F} = \{ f(x; \theta^g, \theta^t) \mid \theta^g \in \Theta_g, \theta^t \in \Theta_t \}, \Theta_g \subseteq \mathbb{R}^{d_g}, \Theta_t \subseteq \mathbb{R}^{d_t}$, $d_t \ll d$. In long-tailed learning, standard generalization bounds fail to adequately capture performance across the class spectrum. Prior works~\citep{DBLP:conf/nips/RenYSMZYL20,DBLP:conf/nips/WangX00CH23} established class-wise generalization bounds that highlight how empirical Rademacher complexity significantly limits the generalization capabilities for minority classes. This insight motivates our further analysis in the following theorem when we manipulate the model space for majority and minority classes. For the detailed proof, please refer to Appendix~\ref{appendix: sec: theory}.
+\begin{theorem}
+\label{theorem:the1}
+Given a function set $\mathcal{F}$, loss function ${\mathcal{L}}$, and training set $S$ following class-conditional distribution $D$, the balanced risk for any function $f$ is defined as $R_{\text{bal}}^{\mathcal{L}}(f) := \frac{1}{C} \sum_{y=1}^C \mathbb{E}_{x \sim D_y} [{\mathcal{L}}(f(x), y)]$. For the baseline model $\mathcal{F}_0$ and our proposed model $\mathcal{F}$ as defined above, with class proportions $\pi_y = N_y / N$ for each class $y$, the proposed model $\mathcal{F}$ enjoys a tighter generalization bound compared to the baseline $\mathcal{F}_0$. That is, for any $f \in \mathcal{F}$ and $f_0 \in \mathcal{F}_0$, it holds that $R_{\text{bal}}^{\mathcal{L}}(f) \lesssim R_{\text{bal}}^{\mathcal{L}}(f_0)$.
+\end{theorem}
+\textbf{Remark 1.}
+By decomposing model functionality into general and minority-specific components, we  separately examine their contributions to the overall complexity. Our analysis of class-specific Rademacher complexities reveals that the proposed approach redistributes modeling capacity toward minority classes while maintaining the overall complexity bound. The tighter generalization bound proves that our intuition has formal guarantees for more equitable performance across all classes.
+
+\begin{figure}
+\caption{An overview of the proposed method's framework. The left figure illustrates how our model rebalancing is designed. The right figure presents the performance on the NUS-WIDE-SCENE dataset across the Many/Medium/Few splits. Our method demonstrates a significant improvement in the performance of minority classes, while maintaining or enhancing the performance of other classes.}
+\end{figure}
+
+\subsection{Model Rebalancing}
+Motivated by the theoretical analysis in \cref{method:theoretical_understanding} on decomposing model parameters, we now detail the practical instantiation of parameter rebalancing through low-rank adaptation and a tailored discrepancy-based loss, which adaptively emphasizes tail-specific learning to enhance performance in long-tailed distributions.
+
+\subsubsection{Parameter Space Reallocation}
+Given the parameter decomposition $\theta = \theta^g \oplus \theta^t$, our objective during training is to allocate $\theta^t$ for minority expertise while reserving $\theta^g$ for majority classes and general knowledge, thereby enhancing minority classes' representation through space reallocation. Remember that $f(\boldsymbol{x};\theta)$ denotes the output logits produced by parameters $\theta$ for input $\boldsymbol{x}$. Under optimal training conditions, the complete model output $f(\boldsymbol{x}; {\theta})$ demonstrates robust performance across the entire class distribution. Concurrently, $f(\boldsymbol{x};\theta^g)$ exhibits strong performance exclusively on majority classes while performing poorly on minority classes, confirming that $\theta^g$ successfully avoids encoding minority-specific knowledge.
+
+To this end, we propose a tailored loss function that encourages such space reallocation by leveraging logit-level contrastive supervision. Concretely, we use a discrepancy-based method to measure the influence of $\theta^{t}$ on the model's output logits. We compute the $\ell_2$ distance between the output logits of the model with $\theta^{g} \oplus \theta^{t}$ and the model with $\theta^{g}$:
+\begin{equation}
+\label{eq:discrepancy}
+\mathcal{M}(\boldsymbol{x}; \theta) = \left\| f(\boldsymbol{x};\theta^{g} \oplus \theta^{t}) - f(\boldsymbol{x};\theta^{g}) \right\|_2^2.
+\end{equation}
+This discrepancy term $\mathcal{M}$ quantifies the contribution of $\theta^{t}$ to the model's prediction. Intuitively, this term captures the class-specific knowledge introduced by $\theta^{t}$ that is not present in $\theta^{g}$. We propose a model rebalancing loss, which encourages $\theta^t$ to learn minority expertise and $\theta^g$ to capture generalized knowledge, with a class-wise weight based on the empirical class distribution:
+\begin{equation}
+\label{eq:reweighted_loss}
+{\mathcal{L}}_{\mathrm{MORE}}(\theta) = \frac{1}{|\mathcal{S}|}\sum_{(\boldsymbol{x},y)\in \mathcal{S}} \pi_y \mathcal{M}(\boldsymbol{x}; \theta).
+\end{equation}
+This reweighting approach is intentionally designed to assign larger values to the majority. As a result, the loss will enforce stronger penalties for discrepancies on majority-class samples, thereby driving $\theta^{t}$ to minimize its influence on majority predictions. In contrast, for samples in minority classes, which have smaller weights, the loss imposes weaker penalties, allowing $\theta^{t}$ to retain and amplify its distinct representational contribution. This shifts the learning focus of $\theta^{t}$ toward minority classes, promoting effective reallocation of the model's internal capacity. In multi-label recognition, the label $y \in \{0, 1\}^C$ is a one-hot label vector. The multi-label version of ${\mathcal{L}}_{\mathrm{MORE}}$ is defined as follows,
+\begin{equation} \label{eq:MORE_multi}
+{\mathcal{L}}_{\mathrm{MORE}}^{\mathrm{m}}(\theta) = \frac{1}{|\mathcal{S}|}\sum_{(\boldsymbol{x},y)\in \mathcal{S}}  \sum_{j=1}^{C} \frac{y_j}{\sum^C_{i=1} y_i}  \pi'_j  \, \mathcal{M}(\boldsymbol{x}; \theta^{g}, \theta^{t}),
+\end{equation}
+where the summation is taken over all active labels (\textit{i.e.,} $y_j = 1$) to ensure that capacity reallocation remains effective and balanced across all labels, even in complex label distributions.
+
+\subsubsection{Sinusoidal Reweighting}
+To further facilitate learning through the model rebalancing loss, we introduce a dynamic weighting scheme $\alpha(\tau)$ based on a sinusoidal schedule on training time step $\tau$, which is characterized as follows,
+\begin{equation}
+\label{eq:sinusoidal_weight}
+\alpha(\tau) = A \cdot \sin\left(\pi \frac{\tau}{T}\right),
+\end{equation}
+where $A$ is the peak amplitude controlling the maximum influence of the rebalancing loss, and $T$ is the total number of training iterations. The explanation behind this design is to gradually adjust the strength of the ${\mathcal{L}}_{\mathrm{MORE}}$ to balance learning priorities across different phases of optimization. At the early stage of training, the model should prioritize learning coarse-grained, easily separable representations, which are predominantly governed by majority-class samples. Therefore, we assign a small weight to the reallocation loss ${\mathcal{L}}_{\mathrm{MORE}}$, reducing its regularization effect and allowing $\theta^g$ to establish strong generalizable features. As training progresses into the middle phase, the weight assigned to ${\mathcal{L}}_{\mathrm{MORE}}$ increases, enabling the low-rank parameters $\theta^t$ to effectively learn from minority classes that are often overlooked. In the later stages, the weight is reduced again to prevent overfitting to the reallocation signal and to maintain unbiased convergence behavior.
+
+\subsubsection{Optimization and Inference}
+Our overall training framework integrates standard objective optimization with specialized space reallocation through a dynamic weighting mechanism. Given our decomposed parameter structure $\theta = \theta^g \oplus \theta^t$, the training objective is defined as follows,
+\begin{equation}
+\label{eq:joint_loss}
+\min_{\theta} {\mathcal{L}}(\theta, \tau) = {\mathcal{L}}_{\mathrm{base}}(\theta) + \alpha(\tau){\mathcal{L}}_{\mathrm{MORE}}(\theta),
+\end{equation}
+where ${\mathcal{L}}_{\mathrm{base}}$ denotes the primary loss function of different baseline methods, and ${\mathcal{L}}_{\mathrm{MORE}}$ functions as a specialized regularizer that systematically reallocates model space to protect minority classes. This dual-objective approach guides parameter optimization toward a more balanced allocation of model parameter space across majority and minority classes. \cref{fig: main} illustrates this training process. The pseudo-code of our training process is shown in Appendix~\ref{appendix: sec: algorithm}.
+
+During inference, we seamlessly merge the decomposed parameters, yielding two crucial benefits: 1) Identical inference computational complexity to standard models. 2) No increase in model storage requirements. These efficiency characteristics are particularly valuable in production environments, where inference speed constitutes a primary bottleneck~\citep{DBLP:conf/sc/AminabadiRALLZRSZRH22}.
+
+\section{Experiments}
+
+\subsection{Experimental Setup}\label{sec: Experimental Setup}
+\textbf{Datasets and evaluation metrics.} We evaluate the proposed method on a suite of widely used long-tailed benchmarks, covering both single-label and multi-label image recognition settings. We conduct experiments under varying imbalance factors (IF), defined as the ratio of sample counts in the most frequent class ($N_{\max}$) to the least frequent class ($N_{\min}$). For single-label recognition, we adopt CIFAR-100-LT~\citep{krizhevsky2009learning} and Places-LT~\citep{DBLP:conf/cvpr/0002MZWGY19}. CIFAR-100-LT is a long-tailed variant of the standard CIFAR-100 dataset, consisting of 100 classes with an imbalance factor of 10 and 100, where the number of samples per class follows an exponential decay. Places-LT contains 62.5k training images from 365 scene classes, with the number of samples per class varying from 5 to 4,980, and an imbalance factor of 996. For multi-label recognition, we conduct experiments on four diverse datasets: MIML~\citep{DBLP:conf/nips/ZhouZ06}, Pascal-VOC~\citep{DBLP:journals/ijcv/EveringhamGWWZ10}, NUS-WIDE-SCENE~\citep{DBLP:conf/civr/ChuaTHLLZ09}, and MS-COCO~\citep{DBLP:conf/eccv/LinMBHPRDZ14}. These datasets represent a spectrum of complexity, with the number of classes ranging from 5 (MIML) to 80 (MS-COCO). The average number of labels per image varies from 1.24 (MIML) to 3.5 (MS-COCO), while the imbalance factors span from relatively balanced (1.53 for MIML) to severely imbalanced (352.92 for MS-COCO). For more information about multi-label datasets, please refer to Appendix~\ref{appendix: dataset_statistics}. This comprehensive evaluation suite enables us to assess our method's robustness across different multi-label recognition scenarios with varying degrees of class imbalance.
+We follow standard protocols in long-tailed classification by treating all classes equally during testing and reporting results across three splits: \textit{Many}, \textit{Medium}, and \textit{Few}, based on the number of training samples per class. For single-label and multi-label datasets, we report top-1 accuracy and mean Average Precision (mAP) respectively as the evaluation metrics.
+
+\textbf{Baselines.}
+We compare our method with a range of strong baselines commonly used in long-tailed classification. For single-label tasks, we include models trained with standard cross-entropy loss (CE), class-balanced loss (CB)~\citep{DBLP:conf/cvpr/CuiJLSB19}, logit adjustment (LA)~\citep{DBLP:conf/iclr/MenonJRJVK21}, balanced contrastive learning (BCL)~\citep{DBLP:conf/cvpr/ZhuWCCJ22}, and probabilistic contrastive learning (ProCo)~\citep{DBLP:journals/pami/DuWSH24}. For multi-label classification, we evaluate against binary cross entropy (BCE), focal loss (Focal)~\citep{DBLP:conf/iccv/LinGGHD17}, and asymmetric loss (ASL)~\citep{DBLP:conf/iccv/RidnikBZNFPZ21}, which are widely adopted for handling label imbalance. Additionally, since recent advances have shown the effectiveness of vision-language models in multi-label settings, we also perform experiments based on the CLIP framework, enabling a broader evaluation across modalities.
+
+\textbf{Implementation details.}
+Our code is implemented with Pytorch 1.12.1. Experiments based on CIFAR-100-LT and MIML are carried out on [REDACTED], while other experiments are carried out on [REDACTED]. For a fair comparison, we use ResNet32 on CIFAR-100-LT, ResNet34 on MIML, Pascal VOC and NUS-WIDE-SCENE, ResNet50 on ImageNet-LT and pre-trained ResNet-152 on Places-LT. We train each model with batch size of 64 (for Pascal-VOC) / 128 (for ImageNet-LT) / 256 (for CIFAR-100-LT, MIML and NUS-WIDE-SCENE) / 512 (for Places-LT) / 1024 (for MS-COCO), SGD optimizer with momentum of 0.9, weight decay of 0.0002. For multi-label tasks, the initial learning rate is set to 3e-4, with cosine learning-rate scheduling along training. For tasks based on CLIP model, we use CLIP's Transformer-based pre-trained text encoder to extract label features. During training, only vision encoder is fine-tuned, using a pre-trained ResNet34 model. Other settings are aligned with those of non-CLIP-based models.
+
+\subsection{Comparison Results}\label{sec: Comparison Results}
+
+The efficacy of our proposed method, {MORE}, is assessed through comparative experiments on widely used single-label and multi-label long-tailed classification benchmarks, including finetuning pre-trained CLIP model scenarios.
+
+   The performance advantages become even more critical on the large-scale Places-LT dataset, which presents a far more severe imbalance (IF = 996) and a substantially larger number of classes (365). {MORE} continues to deliver substantial gains, particularly for the under-represented (\textit{Medium} and \textit{Few}) classes, which are the primary bottleneck for such severe class imbalance.
+
+\textbf{Multi-label recognition.}
+Our proposed method, {MORE}, demonstrates notable effectiveness in enhancing multi-label long-tailed classification, consistently improving performance when integrated with established baseline methods across diverse benchmarks, as detailed in~\cref{tab:multi-label}.  The versatility of {MORE} is initially showcased on the MIML dataset, where its application with BCE, Focal, and ASL loss functions yields significant overall mAP gains of 3.8\%, 4.0\%, and 3.2\%, respectively.
+As the dataset complexity increases, such as in PASCAL-VOC and NUS-WIDE-SCENE—both of which exhibit larger label spaces (20 and 33 classes) and more severe class imbalance (with imbalance factors of 20.92 and 159.933)—the benefits of MORE become more pronounced for under-represented classes.     This could be attributed to the varying levels of intrinsic difficulty between classes.
+
+\textbf{Finetuning the pretrained CLIP model.}
+We further evaluate the effectiveness of {MORE} by finetuning a pretrained CLIP on the above multi-label datasets.
+With the powerful pre-trained model, we observe that MORE continues to provide consistent improvements across datasets, with more pronounced gains on \textit{Medium} and \textit{Few} classes.
+As detailed in \cref{tab:multi-label}, {MORE}'s application to the MIML dataset enhances BCE, Focal, and ASL baselines, increasing overall mAP by 1.7\%, 1.8\%, and 1.8\%, respectively.
+On the more challenging PASCAL-VOC dataset, MORE combined with ASL achieves a notable 8.3\% improvement for the \textit{Few} classes, accompanied by a 3.2\% gain in overall mAP.  On the MS-COCO dataset, MORE also yields substantial gains, improving \textit{Few} classes performance by 3.2\% and overall mAP by 2.9\%. These results indicate the compatibility of MORE with finetuning foundation models.
+
+\begin{table}[t!]
+  \centering
+  \caption{mAP (\%) performance ($\uparrow$) for \textit{Many}, \textit{Medium}, \textit{Few}, and overall classes. Experimental evaluations conducted across four benchmarks for multi-label image recognition. Results presented for two training paradigms: training from scratch and finetuning pretrained CLIP, combining with different baseline loss functions.}
+
+  \resizebox{\linewidth}{!}{
+    \begin{tabular}{@{}!{\vrule width 0pt}p{1.5cm}l*{12}{N}@{}}
+    \toprule
+    \multirow{3}[6]{*}{\parbox{1.3cm}{Dataset}} & \multirow{3}[6]{*}{Split} & \multicolumn{6}{c}{From Scratch} & \multicolumn{6}{c}{Finetuning Pretrained CLIP} \\
+\cmidrule(lr){3-8} \cmidrule(lr){9-14}        &       & \multicolumn{2}{c}{BCE} & \multicolumn{2}{c}{Focal} & \multicolumn{2}{c}{ASL} & \multicolumn{2}{c}{BCE} & \multicolumn{2}{c}{Focal} & \multicolumn{2}{c}{ASL} \\
+\cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){13-14}    &       & /     & MORE  & /    & MORE  & /    & MORE  & /     & MORE  & /    & MORE  & /   & MORE \\
+    \midrule
+    \midrule
+    \multirow{4}[2]{*}{\parbox{1.3cm}{\textbf{MIML}}} & Many  & 85.1  & \cellcolor{colorours}88.8  & 84.1  & \cellcolor{colorours}88.4  & 84.9  & \cellcolor{colorours}88.4  & 96.3  & \cellcolor{colorours}96.4  & 95.8  & \cellcolor{colorours}96.6  & 96.4  & \cellcolor{colorours}96.8  \\
+          & Medium  & 77.9  & \cellcolor{colorours}81.2  & 78.1  & \cellcolor{colorours}82.7  & 79.5  & \cellcolor{colorours}82.5  & 90.8  & \cellcolor{colorours}93.0  & 91.4  & \cellcolor{colorours}93.2  & 91.9  & \cellcolor{colorours}93.7  \\
+          & Few   & 85.3  & \cellcolor{colorours}88.2  & 86.2  & \cellcolor{colorours}88.3  & 85.8  & \cellcolor{colorours}89.2  & 93.2  & \cellcolor{colorours}95.0  & 92.8  & \cellcolor{colorours}95.6  & 92.5  & \cellcolor{colorours}95.9  \\
+          & All   & 80.8  & \cellcolor{colorours}84.6  & 80.9  & \cellcolor{colorours}85.0  & 81.8  & \cellcolor{colorours}\textbf{85.0} & 92.4  & \cellcolor{colorours}94.1  & 92.6  & \cellcolor{colorours}94.4  & 92.9  & \cellcolor{colorours}\textbf{94.7} \\
+    \midrule
+    \multirow{4}[2]{*}{\parbox{1.3cm}{\textbf{PASCAL-VOC}}} & Many  & 68.6  & \cellcolor{colorours}69.7  & 68.1  & \cellcolor{colorours}69.9  & 69.9  & \cellcolor{colorours}69.1  & 86.9  & \cellcolor{colorours}87.1  & 86.9  & \cellcolor{colorours}87.4  & 87.3  & \cellcolor{colorours}88.9  \\
+          & Medium  & 57.6  & \cellcolor{colorours}59.6  & 57.7  & \cellcolor{colorours}60.2  & 59.0  & \cellcolor{colorours}60.0  & 84.0  & \cellcolor{colorours}84.2  & 84.5  & \cellcolor{colorours}84.8  & 85.1  & \cellcolor{colorours}87.1  \\
+          & Few   & 52.6  & \cellcolor{colorours}55.0  & 53.6  & \cellcolor{colorours}54.1  & 52.9  & \cellcolor{colorours}55.8  & 81.4  & \cellcolor{colorours}84.5  & 83.6  & \cellcolor{colorours}89.1  & 82.2  & \cellcolor{colorours}90.5  \\
+          & All   & 58.8  & \cellcolor{colorours}60.7  & 59.0  & \cellcolor{colorours}60.9  & 59.9  & \cellcolor{colorours}\textbf{61.0} & 84.1  & \cellcolor{colorours}84.9  & 84.8  & \cellcolor{colorours}86.5  & 84.9  & \cellcolor{colorours}\textbf{88.1} \\
+    \midrule
+    \multirow{4}[2]{*}{\parbox{1.3cm}{\textbf{NUS-WIDE-SCENE}}} & Many  & 77.8  & \cellcolor{colorours}78.2  & 77.6  & \cellcolor{colorours}78.1  & 78.0  & \cellcolor{colorours}78.3  & 75.1  & \cellcolor{colorours}73.6  & 74.3  & \cellcolor{colorours}74.9  & 75.6  & \cellcolor{colorours}74.8  \\
+          & Medium  & 47.6  & \cellcolor{colorours}48.8  & 47.4  & \cellcolor{colorours}48.7  & 48.5  & \cellcolor{colorours}49.3  & 44.7  & \cellcolor{colorours}44.0  & 45.0  & \cellcolor{colorours}45.0  & 44.4  & \cellcolor{colorours}46.0  \\
+          & Few   & 39.5  & \cellcolor{colorours}41.2  & 40.2  & \cellcolor{colorours}42.0  & 40.7  & \cellcolor{colorours}42.6  & 32.5  & \cellcolor{colorours}36.5  & 33.0  & \cellcolor{colorours}39.4  & 35.2  & \cellcolor{colorours}38.7  \\
+          & All   & 54.3  & \cellcolor{colorours}55.4  & 54.4  & \cellcolor{colorours}55.6  & 55.1  & \cellcolor{colorours}\textbf{56.1} & 50.2  & \cellcolor{colorours}50.7  & 50.2  & \cellcolor{colorours}52.3  & 51.0  & \cellcolor{colorours}\textbf{52.5} \\
+    \midrule
+    \multirow{4}[2]{*}{\parbox{1.3cm}{\textbf{MS-COCO}}} & Many  & 64.2  & \cellcolor{colorours}65.1  & 64.5  & \cellcolor{colorours}65.2  & 64.9  & \cellcolor{colorours}65.2  & 52.9  & \cellcolor{colorours}50.4  & 52.1  & \cellcolor{colorours}50.4  & 49.0  & \cellcolor{colorours}51.7  \\
+          & Medium  & 60.5  & \cellcolor{colorours}61.8  & 61.3  & \cellcolor{colorours}62.0  & 61.5  & \cellcolor{colorours}62.3  & 53.8  & \cellcolor{colorours}55.4  & 54.2  & \cellcolor{colorours}56.5  & 54.9  & \cellcolor{colorours}57.9  \\
+          & Few   & 26.9  & \cellcolor{colorours}27.9  & 27.3  & \cellcolor{colorours}27.7  & 27.2  & \cellcolor{colorours}28.0  & 23.7  & \cellcolor{colorours}26.8  & 23.7  & \cellcolor{colorours}27.4  & 25.5  & \cellcolor{colorours}28.7  \\
+          & All   & 57.9  & \cellcolor{colorours}59.1  & 58.6  & \cellcolor{colorours}59.3  & 58.8  & \cellcolor{colorours}\textbf{59.6} & 51.1  & \cellcolor{colorours}52.5  & 51.3  & \cellcolor{colorours}53.4  & 51.9  & \cellcolor{colorours}\textbf{54.8} \\
+    \bottomrule
+    \end{tabular}
+  }
+  \label{tab:multi-label}
+\end{table}
+
+ We conducted additional experiments on the CIFAR-100-LT with the imbalance factor of 10 on a single [REDACTED] [REDACTED] over 200 epochs.  In our implementation, we apply low-rank decomposition to all convolutional layers of the ResNet backbones, with other layers remaining unchanged. For CLIP-based models, we freeze the text encoder and fine-tune only the vision encoder and decompose all convolutional layers within it.  For parameter comparisons during training: on a ResNet-34 backbone, the learnable parameters are approximately 25.4M with MORE and 21.3M without. Similarly, for ResNet-50, the counts are about 29.4M with MORE and 25.6M without. This modest training overhead stems from the low-rank parameters and is relatively contained.
+
+\textbf{Differential impact of tail-specific parameters on logits.} To gain a deeper understanding of our mechanism, we analyze the absolute logit difference, $|f_y(\boldsymbol{x};\theta^{g} \oplus \theta^{t}) - f_y(\boldsymbol{x};\theta^{g})|$, gauging the impact of the tail-specific parameters $\theta^{t}$. \cref{tab:abladd2} shows a consistent trend across all datasets: the difference is smallest for \textit{Head} classes and largest for \textit{Few} classes.
+
+\begin{table*}[t!]
+  \centering
+
+  \begin{minipage}{0.49\textwidth}
+    \centering
+    \caption{Training overhead analysis. Experiments are conducted on CIFAR-100-LT with the imbalance factor of 10 on a single [REDACTED] [REDACTED].}
+    \label{tab:time}
+    \begin{tabular}{lc}
+      \toprule
+      \textbf{Method} & \textbf{Training Time (Minutes)} \\
+      \midrule
+      \midrule
+      LA    & [REDACTED] \\
+      LA w/ MORE & [REDACTED] \\
+      BCL   & [REDACTED] \\
+      ProCo & [REDACTED] \\
+      \bottomrule
+    \end{tabular}
+  \end{minipage}
+  \hfill
+  \begin{minipage}{0.49\textwidth}
+    \centering
+    \caption{Analysis of $|f_y(\boldsymbol{x};\theta^{g} \oplus \theta^{t}) - f_y(\boldsymbol{x};\theta^{g})|$ across samples from Many, Medium, Few classes in the final trained models on various datasets.}
+    \label{tab:abladd2}
+    \begin{tabular}{lccc}
+      \toprule
+      \textbf{Dataset} & \textbf{Head} & \textbf{Medium} & \textbf{Few} \\
+      \midrule
+      \midrule
+      MIML  & 0.016  & 0.018  & 0.020  \\
+      MIML w/ CLIP & 0.064  & 0.083  & 0.091  \\
+      \midrule
+      VOC   & 0.062  & 0.067  & 0.071  \\
+      VOC w/ CLIP & 0.026  & 0.028  & 0.036  \\
+      \bottomrule
+    \end{tabular}
+  \end{minipage}
+\end{table*}
+
+\subsection{Ablation Study}
+
+We perform additional ablation studies on crucial aspects of our proposed {MORE}: its key components and hyperparameter choices, including the reweighting schedule (\cref{eq:sinusoidal_weight}), peak amplitude $A$ (\cref{fig:abl_a}), rank $r$ (\cref{fig:abl_r}), the discrepancy metric (\cref{eq:discrepancy}, \cref{fig:miml_kl}, and \cref{fig:miml_kl_clip}), and ${\mathcal{L}}_{\mathrm{MORE}}$ as a whole (\cref{eq:joint_loss}, \cref{fig:voc_bce}, and \cref{fig:coco_bce}). We validate {MORE}'s robustness across different image resolutions (\cref{fig:abl_size_miml} and \cref{fig:abl_size_nus}). Moreover, we analyze the loss landscape (\cref{tab:hessian}) to provide further evidence for the model rebalancing achieved.
+
+\textbf{Ablation on different reweighting schedules (\cref{eq:sinusoidal_weight}).}
+To assess the impact of different weighting schedules on the rebalancing loss, we conduct ablation experiments using three distinct methods for the coefficient $\alpha(\tau)$: a constant setting, a cosine-based decay schedule $\alpha(\tau)=A\cdot\cos(\pi \tau/2T)$ that gradually reduces the influence of the rebalancing loss, and a sinusoidal schedule as defined in \cref{eq:sinusoidal_weight}. These methods reflect different assumptions regarding the optimal timing and intensity of supervision from the rebalancing loss. We apply this ablation across both single-label and multi-label recognition settings.
+In \cref{tab:ablation}, the sinusoidal method consistently improves performance over the constant and cosine-based schedules in both single-label and multi-label settings, showing benefits across all datasets. These results validate that modulating the strength of rebalancing loss over time via sinusoidal scheduling allows the model to better balance generalization.
+
+\begin{table}[t!]
+  \centering
+  \caption{Top-1 accuracy (\%) ($\uparrow$) results on single-label dataset and mAP (\%) ($\uparrow$) results on multi-label datasets with different weighting schedules on $\alpha(\tau)$. Experiments conducted on single-label dataset (CIFAR-100-LT) and multi-label datasets, comparing different method combinations. \textit{Const.} denotes constant weighting, \textit{cos} denotes cosine-based weighting, and \textit{sin} denotes sinusoidal weighting.}
+  \resizebox{\linewidth}{!}{
+    \begin{tabular}{cccccccccc}
+    \toprule
+    \multicolumn{4}{c}{Multi-Class Dataset} & \multicolumn{6}{c}{Multi-Label Dataset} \\
+    \cmidrule(lr){1-4} \cmidrule(lr){5-10}
+    Method & $\alpha(\tau)$  & IF=10 & IF=100 & Method & $\alpha(\tau)$  & MIML  & VOC   & NUS   & COCO \\
+    \midrule
+    \midrule
+    \multirow{3}[2]{*}{LA+MORE} & const. & 63.9  & 50.7  & \multirow{3}[2]{*}{BCE+MORE} & const. & 82.3  & 59.3  & 54.9  & 58.2  \\
+          & cos   & 64.0  & 50.9  &       & cos   & 84.0  & 59.6  & 55.2  & 58.4  \\
+          & sin  & 64.8  & 51.2  &       & sin  & 84.6  & 60.7  & 55.4  & 59.1  \\
+    \midrule
+    \multirow{3}[2]{*}{ProCo+MORE} & const. & 65.2  & 52.1  & \multirow{3}[2]{*}{ASL+MORE} & const. & 83.1  & 60.4  & 55.5  & 59.1  \\
+          & cos   & 65.4  & 52.4  &       & cos   & 83.8  & 60.8  & 55.7  & 59.3  \\
+          & sin  & \textbf{65.9} & \textbf{52.9} &       & sin  & \textbf{85.0} & \textbf{61.0} & \textbf{56.1} & \textbf{59.6} \\
+    \bottomrule
+    \end{tabular}
+  \label{tab:ablation}
+  }
+\end{table}
+
+\begin{figure}
+\caption{(a, b) mAP (\%) ($\uparrow$) at 112$\times$112 and 224$\times$224 resolutions, on MIML and NUS-WIDE-SCENE, respectively. (c) The impact of the peak amplitude $A$ in MORE. (d) The impact of the rank $r$ in MORE. In (c) and (d), experiments are conducted on MIML combined with BCE.
+}
+\end{figure}
+
+\textbf{Ablation on peak amplitude $A$ and rank $r$.} We analyze the influence of the peak amplitude $A$ and rank the $r$ in MORE, as illustrated in \cref{fig:abl_a} and \cref{fig:abl_r}, respectively. Due to the weight normalization in \cref{eq:reweighted_loss}, $A$ exhibits sensitivity to $C$, thus we report the normalized amplitude $A'=A/C$ for clarity. Experimental results demonstrate that MORE consistently yields performance improvements across a broad spectrum of $A'$ values, with optimal performance observed at approximately 2.0. Similarly, MORE maintains robust improvement across various rank values $r$, achieving peak performance at approximately 0.1. Notably, the baseline mAP remains below 83\%.
+
+\textbf{Ablation on the discrepancy metric (\cref{eq:discrepancy}).}
+We conduct experiments to evaluate different methods for measuring distributional divergence. In our approach, we use $\ell_2$ distance to measure the discrepancy between the distributions of $f(\theta)$ and $f(\theta^g)$. For this purpose, KL divergence is also a common metric for this purpose. We compare the performance of both KL divergence and $\ell_2$ distance, as shown in~\cref{fig:miml_kl} and~\cref{fig:miml_kl_clip}. The results demonstrate that while KL divergence yields some improvement over the baseline, $\ell_2$ distance leads to significantly better results. This indicates that $\ell_2$ distance is a more effective measure of distributional differences in our method.
+
+\textbf{Ablation on ${\mathcal{L}}_{\mathrm{MORE}}$ as a whole (in \cref{eq:joint_loss}).} In \cref{fig:voc_bce} and \cref{fig:coco_bce}, we compare our proposed {MORE} with the baseline method BCE, and {MORE} w/o ${\mathcal{L}}_{\mathrm{MORE}}$ on VOC and COCO. Evidently, {MORE} w/o ${\mathcal{L}}_{\mathrm{MORE}}$ performs comparably to the baseline. However, {MORE} (incorporating ${\mathcal{L}}_{\mathrm{MORE}}$) markedly improves overall performance, with notable gains on \textit{Few} classes. This indicates that the LoRA-like parameter decomposition (\cref{eq:decomposition}) alone does not effectively alleviate class imbalance; effective mitigation is only achieved when this decomposition is combined with ${\mathcal{L}}_{\mathrm{MORE}}$ to realize model space rebalancing.
+
+\textbf{Robustness across input resolutions.}
+We evaluate {MORE} under resolutions of 112$\times$112 and 224$\times$224 on MIML and NUS-WIDE-SCENE datasets. As shown in \cref{fig:abl_size_miml} and \cref{fig:abl_size_nus}, {MORE} consistently improves performance across both resolutions and with both BCE and ASL losses, demonstrating robustness to different resolutions.
+
+\begin{figure}
+\caption{(a,b) mAP (\%) ($\uparrow$) using KL divergence and $\ell_2$ distance (MORE) as the discrepancy measure, with and without CLIP, respectively. (c,d) mAP (\%) ($\uparrow$) of the baseline model,
+{MORE} w/o ${\mathcal{L}}_{\mathrm{MORE}}$, compared to MORE, on Pascal-VOC and MS-COCO, respectively.}
+\end{figure}
+
+\begin{table}[t!]
+  \centering
+  \caption{Loss landscape metrics across different methods on MIML. We report four class-wise imbalance indicators: Imb.$\lambda_{\min}$ ($\downarrow$), Imb.$\lambda_{\max}$ ($\downarrow$), Imb.$\operatorname{Tr}$ ($\downarrow$), and Imb.$\gamma$ ($\downarrow$), computed as the ratio between the largest and smallest absolute values of each Hessian-based metric across classes. Lower values indicate a more balanced curvature across classes. $\lambda_{min}^{(0)}$ ($\uparrow$) and $\gamma_0$ ($\downarrow$) represent $\lambda_{min}$ and $\gamma$ for the class with the fewest samples (class 0), where higher $\lambda_{min}$ and lower $\gamma$ suggest a flatter landscape and a reduced tendency to converge to saddle points.}
+  \label{tab:hessian}
+  \resizebox{0.92\linewidth}{!}{
+  \begin{tabular}{l>{\centering\arraybackslash}p{1.1cm}>{\centering\arraybackslash}p{1.2cm}>{\centering\arraybackslash}p{1.2cm}>{\centering\arraybackslash}p{1.2cm}>{\centering\arraybackslash}p{1.2cm}>{\centering\arraybackslash}p{1.2cm}>{\centering\arraybackslash}p{1.2cm}}
+    \toprule
+    Method & CLIP & Imb.$\lambda_{min}$ & Imb.$\lambda_{max}$  & Imb.$\operatorname{Tr}$  & Imb.$\gamma$ & $\lambda_{min}^{(0)}$ & $\gamma_0$ \\
+    \midrule
+    \midrule
+    BCE   & $\checkmark$ & 6.837  & 53.48  & 182.2  & 24.67  &  -2181 &  0.1896 \\
+    \rowcolor{colorours} BCE w/ MORE & $\checkmark$ & 5.193  & 8.303  & 11.33 &  1.612 &  -597.3  & \textbf{0.0137} \\
+    \midrule
+    BCE   &    /   & 13.30  & 21.90  & 23.51  & 2.832  & -3168 & 0.1257 \\
+    \rowcolor{colorours} BCE w/ MORE &   /    & \textbf{2.175} & \textbf{1.671} & \textbf{1.436} & \textbf{1.461} & \textbf{-1.932} & 0.0200 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\textbf{Flat minima of loss landscape.} In imbalanced learning, minority classes tend to converge to saddle points in the loss landscape, which often leads to poor generalization~\citep{DBLP:conf/nips/DauphinPGCGB14,DBLP:conf/iccv/ZhouQXS23}. Following~\citep{DBLP:conf/nips/RangwaniAMR22}, we focus on four metrics derived from the Hessian matrix: the minimum eigenvalue \(\lambda_{\min}\), the maximum eigenvalue \(\lambda_{\max}\), the eigenvalue ratio \(\gamma\), and the trace of the Hessian \(\operatorname{Tr}\). These four metrics could indicate the sharpest directions of curvature and the overall sharpness of the landscape for each class. A low value of $\lambda_{\min}$ and a large value of $\gamma$ indicate a non-convex region and empirically suggest convergence to a saddle point, where optimization is less stable and generalization is typically weaker. To measure the degree of imbalance in the curvature across different classes, we use four class-wise imbalance indicators: Imb.$\lambda_{min}$, Imb.$\lambda_{max}$, Imb.$\operatorname{Tr}$, and Imb.$\gamma$, where each is computed as the ratio between the largest and smallest absolute values of the respective metric across all classes. \Cref{tab:hessian} demonstrates that our method substantially mitigates curvature imbalances across metrics. When combined with the MORE method, all four imbalance factors show significant reductions. Additionally, for the class with the fewest samples (class 0), the combination with MORE leads to noticeable optimizations in both \(\lambda_{\min}\) and \(\gamma\). These results indicate that our method not only smoothens the loss landscapes but also effectively balances the per-class curvature, particularly for underrepresented classes, thereby enhancing generalization performance. For more ablation studies, please refer to Appendix~\ref{appendix: more_comparison_results}.
+
+\appendix
+\section{Algorithm} \label{appendix: sec: algorithm}
+
+We summarize the pseudo-code of MORE to demonstrate the procedure of implementing our method in detail, as shown in \cref{alg: MORE}.
+
+\begin{algorithm}[H]
+    \caption{Algorithm of {MORE}}
+    \label{alg: MORE}
+    \begin{algorithmic}
+		\STATE \textbf{Initialize}: $\theta^g = \{W_1^g, W_2^g, \ldots, W_M^g\}$ and $\theta^t = \{W_1^t, W_2^t, \ldots, W_M^t\}$
+		\FOR {$\tau=1$ to $T$}
+			\STATE \ \ \  Sample mini batch $\mathcal{B} \leftarrow S$
+			\STATE \ \ \  Calculate ${\mathcal{L}}_{\mathrm{base}}$ via $f(\boldsymbol{x};\theta^g\oplus\theta^t)$ and $y$, $(\boldsymbol{x},y) \in \mathcal{B}$
+			\STATE  \ \ \ Calculate ${\mathcal{L}}_{\mathrm{MORE}}$ via \cref{eq:reweighted_loss}
+            \STATE  \ \ \ Calculate $\alpha(\tau)$ via \cref{eq:sinusoidal_weight}
+			\STATE \ \ \ Take gradient descent on $\nabla_{\theta^g,\theta^t} ({\mathcal{L}}_{\mathrm{base}} + \alpha(\tau) {\mathcal{L}}_{\mathrm{MORE}}$ )
+		  \STATE \ \ \ Optional: anneal the learning rate with $\tau$
+        \ENDFOR
+    \end{algorithmic}
+\end{algorithm}
+
+\section{Theoretical Supplement}\label{appendix: sec: theory}
+
+In this section, we present a formal proof for Theorem~\ref{theorem:the1}. In imbalanced learning, the effectiveness of a model is typically evaluated based on its ability to minimize the balanced risk, which averages the risk across all classes to mitigate the impact of class imbalances. For any $f\in\mathcal{F}$, the balanced risk is defined as:
+\begin{equation} \label{eq:equation1}
+R_{\text{bal}}^\mathcal{L}(f) = \frac{1}{C} \sum_{y=1}^C \mathbb{E}_{x \sim D_y} [\mathcal{L}(f(x), y)],
+\end{equation}
+where $C$ denotes the number of classes, $D_y$ represents the data distribution for class $y$, $\mathcal{L}$ is a loss function. Let $\mathcal{G}_0=\left\{\mathcal{L}\circ f_0:f_0\in\mathcal{F}_0\right\}$ denote the hypothesis space of baseline model, and $\mathcal{G}=\left\{\mathcal{L}\circ f:f\in\mathcal{F}\right\}$ denote the hypothesis space of our proposed model.
+
+\begin{lemma} Following \cite{DBLP:conf/nips/WangX00CH23}, for any $f\in\mathcal{F}$, the balanced risk can be bounded by the following inequality:
+\begin{equation} \label{eq:equation2}
+R_{\text{bal}}^\mathcal{L}(f) \leq \frac{1}{C} \sum_{y=1}^C\hat{R}_y^\mathcal{L}(f) + \frac{1}{C} \sum_{y=1}^C \hat{\mathcal{R}}_{S_y}(\mathcal{G}) + \epsilon,
+\end{equation}
+where $\hat{R}^\mathcal{L}(f)$ denotes the empirical risk, $\hat{\mathcal{R}}_{S_y}(\mathcal{G})$ denotes class-specific Rademacher complexity, and $\epsilon$ is a confidence term. The class-specific Rademacher complexity is defined as:
+\begin{equation} \label{eq:equation3}
+  \hat{\mathcal{R}}_{S_y}(\mathcal{G}) = \mathbb{E}_{\sigma} \left[ \sup_{g \in \mathcal{G}} \frac{1}{N_y} \sum_{i: y_i = y} \sigma_i g(x_i) \right],
+\end{equation}
+where $\sigma_i \in \{+1, -1\}$ are independent random variables.
+\end{lemma}
+
+To prove Theorem~\ref{theorem:the1}, we introduce the following necessary assumptions that are formally required in the proof:
+
+\begin{assumption}\label{assumption1}
+The hypothesis space $\mathcal{G}$ is sufficient to fit the data distribution $D$ on dataset $S$. Formally, there exist $g_{\text{opt}} = \{ g_1, g_2, \dots \}, g_i \in \mathcal{G}$ and $g_i$ that are optimal to fit $D$, so that there exists a subspace $\mathcal{G}_{\text{sub}} \subseteq \mathcal{G}$ sufficient to fit $D$. This is a common assumption, ensuring that $\mathcal{G}$ has adequate expressive power.
+\end{assumption}
+
+\begin{assumption}\label{assumption2}
+Through parameter decomposition, the hypothesis space is partitioned as $ \mathcal{G} = \mathcal{G}_{\text{maj}} \cup \mathcal{G}_{\text{res}}$, where $\mathcal{G}_{\text{res}}$ is constrained by a low-rank parameter $r$, as shown in \cref{fig:space}. For an appropriate choice of $r$, $\mathcal{G}_{\text{sub}} \subseteq \mathcal{G}_{\text{maj}} \subseteq \mathcal{G}$ is sufficient to fit the majority class distribution $D_{\text{maj}}$.
+\end{assumption}
+
+\textbf{Remark 2.} The decomposition in Assumption~\ref{assumption2} implies that the empirical risk is approximately preserved, i.e., $\hat{R}^\mathcal{L}(f) \approx \hat{R}^\mathcal{L}(f_0)$, where $f \in \mathcal{F}$ and $f_0 \in \mathcal{F}_0$, which is generally satisfied by a proper $r$. The empirical verification presented in \cref{fig:loss} supports this point inherent in Assumption~\ref{assumption2}.
+
+\textbf{Proof.} The class-specific Rademacher complexity in \cref{eq:equation3} quantifies the capacity of $\mathcal{G}$ to fit random noise in the samples of each class. In our approach, we decompose $\mathcal{G}$ based on class roles; for majority classes ($y \in Y_{\text{maj}}$), the effective hypothesis space is $\mathcal{G}_{\text{maj}} \subseteq \mathcal{G}$; for minority classes ($y \in Y_{\text{min}}$), the effective hypothesis space is $\mathcal{G}_{\text{min}} = \mathcal{G}$. The risk of decomposed Rademacher complexity terms is defined as:
+\begin{equation} \label{eq:equation4}
+\begin{aligned}
+\hat{R}_1 = \sum_{y \in Y_{\text{maj}}} \hat{\mathcal{R}}_{S_y}(\mathcal{G}_{\text{maj}}),
+\hat{R}_2 = \sum_{y \in Y_{\text{min}}} \hat{\mathcal{R}}_{S_y}(\mathcal{G}_{\text{min}}),
+\sum_{y=1}^C \hat{\mathcal{R}}_{S_y}(\mathcal{G}) = \hat{R}_1 + \hat{R}_2.
+\end{aligned}
+\end{equation}
+
+We now demonstrate that the decomposed hypothesis space effectively reduces the overall risk of Rademacher complexity. For minority classes, $\mathcal{G}_{\text{min}} = \mathcal{G}$, which maintains identical to the baseline hypothesis space $\mathcal{G}_0$ in expressive power. Thus for any $y \in Y_{\text{min}}$, we have:
+\begin{equation} \label{eq:equation5}
+\hat{\mathcal{R}}_{S_y}(\mathcal{G}_{\text{min}}) = \hat{\mathcal{R}}_{S_y}(\mathcal{G}) = \hat{\mathcal{R}}_{S_y}(\mathcal{G}_0).
+\end{equation}
+
+Summing over all minority classes, we obtain the following:
+\begin{equation} \label{eq:equation6}
+\hat{R}_2 = \sum_{y \in Y_{\text{min}}} \hat{\mathcal{R}}_{S_y}(\mathcal{G}_{\text{min}}) = \sum_{y \in Y_{\text{min}}} \hat{\mathcal{R}}_{S_y}(\mathcal{G}_0).
+\end{equation}
+
+For majority classes, $\mathcal{G}_{\text{maj}} \subseteq \mathcal{G}$. For any $y \in Y_{\text{maj}}$, since the supremum is taken over a smaller set, we have:
+\begin{equation} \label{eq:equation7}
+\hat{\mathcal{R}}_{S_y}(\mathcal{G}_{\text{maj}}) = \mathbb{E}_{\sigma} \left[ \sup_{g \in \mathcal{G}_{\text{maj}}} \frac{1}{N_y} \sum_{i: y_i = y} \sigma_i g(x_i) \right] \leq \mathbb{E}_{\sigma} \left[ \sup_{g_0 \in \mathcal{G}_0} \frac{1}{N_y} \sum_{i: y_i = y} \sigma_i g_0(x_i) \right] = \hat{\mathcal{R}}_{S_y}(\mathcal{G}_0).
+\end{equation}
+
+Summing over all majority classes, we obtain the following:
+\begin{equation} \label{eq:equation8}
+\hat{R}_1 = \sum_{y \in Y_{\text{maj}}} \hat{\mathcal{R}}_{S_y}(\mathcal{G}_{\text{maj}}) \leq \sum_{y \in Y_{\text{maj}}} \hat{\mathcal{R}}_{S_y}(\mathcal{G}_0).
+\end{equation}
+
+By combining \cref{eq:equation4}, \cref{eq:equation6} and \cref{eq:equation8}, we obtain the reduced risk of Rademacher complexity:
+\begin{equation} \label{eq:equation9}
+\frac{1}{C} \sum_{y=1}^C \hat{\mathcal{R}}_{S_y}(\mathcal{G}) \leq \frac{1}{C} \sum_{y=1}^C \hat{\mathcal{R}}_{S_y}(\mathcal{G}_0).
+\end{equation}
+
+Finally, by combining \cref{eq:equation9} and \cref{eq:equation2}, we derive the tighter bound for the balanced risk under Assumption~\ref{assumption1} and Assumption~\ref{assumption2}, for any $f \in \mathcal{F}$ and $f_0 \in \mathcal{F}_0$:
+\begin{equation} \label{eq:equation10}
+R_{\text{bal}}^\mathcal{L}(f) \leq R_{\text{bal}}^\mathcal{L}(f_0).
+\end{equation}
+
+\begin{figure}
+\caption{(a) Decomposition of hypothesis space $\mathcal{G}$. (b) Empirical risk comparison between baseline and MORE. Experiments are conducted on MIML using BCE as base loss.}
+\end{figure}
+
+\section{Experimental Supplement} \label{appendix: sec: experiments}
+
+\subsection{Statistics of Datasets} \label{appendix: dataset_statistics}
+To assess the effectiveness of the proposed approach, we perform an extensive set of experiments across four benchmark multi-label datasets, each with distinct characteristics, as outlined in \cref{tab: dataset}. These datasets span a broad range of complexities, including variations in scale, domain, and class distribution, providing a comprehensive evaluation of the robustness and generalizability of our method. This allows us to examine the performance of our approach in multi-label recognition tasks, particularly in the presence of varying degrees of class imbalance—a challenge commonly encountered in real-world applications.
+
+\begin{table}[htbp]
+\centering
+\caption{Statistics of multi-label datasets used in our experiments. The datasets exhibit varying levels of complexity in terms of class count, training sample size, and class imbalance. The imbalance factor is calculated as the ratio between the maximum and minimum number of samples per class, with higher values indicating more severe class imbalance.}
+\label{tab:datasets}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{l>{\centering\arraybackslash}p{1cm}>{\centering\arraybackslash}p{2cm}>{\centering\arraybackslash}p{2cm}>{\centering\arraybackslash}p{2cm}>{\centering\arraybackslash}p{2cm}>{\centering\arraybackslash}p{1.8cm}}
+\toprule
+\textbf{Dataset} & \textbf{Classes} & \textbf{Samples} & \textbf{Min Samples/Class} & \textbf{Max Samples/Class} & \textbf{Avg. Labels/Sample} & \textbf{Imbalance Factor} \\
+\midrule
+\midrule
+MIML & 5 & 3,000 & 289 & 441 & 1.24 & 1.53 \\
+Pascal-VOC 2007 & 20 & 5,000 & 96 & 2,008 & 2.5 & 20.92 \\
+NUS-WIDE-SCENE & 33 & 17,500 & 75 & 11,995 & 3.4 & 159.93 \\
+MS-COCO & 80 & 82,800 & 128 & 45,174 & 3.5 & 352.92 \\
+\bottomrule
+\end{tabular}
+\label{tab: dataset}
+}
+\end{table}
+
+\subsection{More Comparison Results} \label{appendix: more_comparison_results}
+\textbf{Single-label recognition.} Our approach may be conceptually analogous to Mixture-of-Experts (MoE) methods like RIDE~\citep{DBLP:conf/iclr/WangLM0Y21} and BalPoE~\citep{DBLP:conf/cvpr/AimarJFK23}, as both paradigms augment model capacity for \textit{Few} classes, albeit through fundamentally different optimization schemes.   Crucially, while MoE methods increase model size and computational cost with expert branches, MORE achieves these improvements with no additional inference-time parameters, highlighting its efficiency. To further verify the scalability of MORE, we evaluated our method on the large-scale ImageNet-LT dataset with a ResNet-50 backbone.  These findings are consistent with our results on other datasets (e.g., CIFAR-100-LT, Places-LT), confirming that our method scales effectively to larger and more diverse data.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Top-1 accuracy (\%) ($\uparrow$) for more comparison results on CIFAR-100-LT. Results are categorized by imbalance factors (IF).}
+    \begin{tabular}{lcccc}
+    \toprule
+    \textbf{Method} & \textbf{Backbone} & \textbf{Params} & \textbf{IF=10} & \textbf{IF=100} \\
+    \midrule
+    \midrule
+    CE    & Resnet32 & 0.57 M & 61.4  & 44.1  \\
+    CB    & Resnet32 & 0.57 M & 62.1  & 44.7  \\
+    RIDE (4 experts) & Resnet32 & 1.04 M & 62.5  & 51.4  \\
+    BalPoE & Resnet32 & 1.37 M & 65.2  & 51.9  \\
+    \midrule
+    ProCo & Resnet32 & 0.57 M & 65.0  & 51.9  \\
+    \rowcolor{colorours} ~+MORE & Resnet32 & 0.57 M & \textbf{65.9}  & \textbf{52.9}  \\
+    \bottomrule
+    \end{tabular}
+  \label{tab:moe}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{mAP (\%) performance metrics ($\uparrow$) for overall classes. Experimental evaluations conducted across MIML, PASCAL-VOC, NUS-WIDE-SCENE, and MS-COCO benchmarks for multi-label image recognition.}
+    \begin{tabular}{lcccccc}
+    \toprule
+    \multirow{2}[4]{*}{Dataset} & \multicolumn{2}{c}{BCE} & \multicolumn{2}{c}{Focal} & \multicolumn{2}{c}{ASL} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}        &    /   & MORE  &   /    & MORE  &   /    & MORE \\
+    \midrule
+    \midrule
+    MIML  & 80.8$\scriptstyle\pm{0.6}$  & \cellcolor{colorours} 84.6$\scriptstyle\pm{0.3}$  & 80.9$\scriptstyle\pm{0.5}$  & \cellcolor{colorours} 85.0$\scriptstyle\pm{0.4}$  & 81.8$\scriptstyle\pm{0.4}$  & \cellcolor{colorours} \textbf{85.0}$\scriptstyle\pm{0.4}$ \\
+    PASCAL-VOC & 58.8$\scriptstyle\pm{0.4}$  & \cellcolor{colorours} 60.7$\scriptstyle\pm{0.3}$  & 59.0$\scriptstyle\pm{0.4}$  & \cellcolor{colorours}  60.9$\scriptstyle\pm{0.3}$  & 59.9$\scriptstyle\pm{0.6}$  & \cellcolor{colorours} \textbf{61.0}$\scriptstyle\pm{0.3}$ \\
+    NUS-WIDE-SCENE & 54.3$\scriptstyle\pm{0.2}$  & \cellcolor{colorours} 55.4$\scriptstyle\pm{0.1}$  & 54.4$\scriptstyle\pm{0.2}$  & \cellcolor{colorours} 55.6$\scriptstyle\pm{0.1}$  & 55.1$\scriptstyle\pm{0.3}$  & \cellcolor{colorours} \textbf{56.1}$\scriptstyle\pm{0.2}$ \\
+    MS-COCO & 57.9$\scriptstyle\pm{0.7}$  & \cellcolor{colorours} 59.1$\scriptstyle\pm{0.3}$  & 58.6$\scriptstyle\pm{0.3}$  & \cellcolor{colorours} 59.3$\scriptstyle\pm{0.3}$  & 58.8$\scriptstyle\pm{0.4}$  & \cellcolor{colorours} \textbf{59.6}$\scriptstyle\pm{0.2}$ \\
+    \bottomrule
+    \end{tabular}
+  \label{tab:std}
+\end{table}
+
+\textbf{More ablation studies.} To further analyze our method's contributions, we ablate it against two low-rank baselines on the VOC dataset: 1) BCE ($\theta^{g} + \theta^{t}$), which pairs our decomposition with BCE loss, and 2) BCE (LoRA), which fine-tunes with LoRA under BCE.   While LoRA only alters update dynamics in a fixed-capacity model, our approach rebalances model capacity to specifically counter class imbalance.
+
+\section{Further Discussions} \label{appendix: sec: discussion}
+\textbf{Beyond a unified tail space.} Our framework represents all \textit{Few} classes within a unified low-rank space, which may introduce representational trade-offs when certain classes are semantically disparate. While our parameter decomposition already isolates tail-specific features from the influence of \textit{Head} classes, future work could further mitigate this intra-tail competition. One promising direction is to partition \textit{Few} classes into semantically coherent groups (e.g., via clustering) and learn a dedicated set of low-rank parameters for each group. A simpler alternative is to increase the rank of the shared tail space to enhance its expressive capacity.
+
+\textbf{Decoupling general and tail-specific parameters.} The interplay between the general parameters $\theta^g$, and the tail-specific parameters $\theta^t$, presents another promising direction for future investigation. Although guided by different objectives, their joint optimization may still result in representational overlap. Enforcing a stricter decoupling, for instance via an orthogonality constraint between $\theta^g$ and $\theta^t$, could yield a more modular model by minimizing this redundancy. Although certain constraints can introduce optimization challenges like impeded convergence~\citep{DBLP:conf/icml/VorontsovTKP17}, exploring appropriate regularization approaches remains a valuable direction that could further improve performance on \textit{Few} classes.
+
+\section{Social Impact}\label{appendix: sec: Social Impact}
+Our research for long-tailed recognition has significant societal implications beyond its technical contributions. By addressing the fundamental challenge of class imbalance in machine learning, our work contributes to more equitable AI systems that can better serve diverse populations and use cases. Long-tailed distributions are ubiquitous in real-world scenarios, particularly in critical domains such as medical diagnosis, where rare conditions often receive inadequate representation in training data. By improving model performance on minority classes without sacrificing accuracy on majority classes, our approach helps create more reliable and fair AI systems that can recognize and respond appropriately to less common but equally important cases. The parameter space manipulation technique enables more effective learning from imbalanced datasets without requiring additional computational resources during inference. This efficiency is particularly valuable for resource-constrained environments and applications where equitable performance across all classes is essential for ethical deployment. By advancing the theoretical understanding of model space allocation in imbalanced learning scenarios and providing a practical, efficient implementation, our work contributes to the development of more inclusive AI technologies that can better serve the full spectrum of human needs, including those of underrepresented groups whose data may naturally fall into the "long tail" of many real-world distributions.
+
+\section{Limitations, Discussions, and Future Work}\label{appendix: sec: Limitations}
+Our work introduces MORE as a novel approach to long-tailed recognition through model space manipulation, demonstrating strong empirical results across diverse datasets. While effective, we acknowledge several limitations and future directions. First, our current static parameter decomposition applies uniformly across layers, whereas a dynamic decomposition strategy could adaptively allocate capacity based on layer importance for minority classes. Second, given limited training resources, we have primarily validated MORE on visual recognition tasks; extending our approach to other modalities (text, audio, video) could reveal broader applications of our parameter space manipulation principles. As foundation models continue to grow in importance, adapting MORE for extremely large-scale pre-trained models while maintaining parameter efficiency remains an exciting avenue for future exploration.

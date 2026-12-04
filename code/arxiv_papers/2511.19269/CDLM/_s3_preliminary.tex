@@ -1,0 +1,56 @@
+\section{Preliminary: Inference in Diffusion Language Models}
+\label{preliminary}
+
+We formalize DLM inference by defining the iterative refinement process, the sampling strategies, and the decoding trajectory that underpins our training objectives.
+
+\paragraph{Iterative Refinement Process.}
+
+DLM generation is an iterative refinement over $N$ discrete sampling steps.
+It gradually transforms a fully masked sequence $\mathbf{x}_1$ at time $t=1$ \,(step $0$)\, into a clean sequence $\mathbf{x}_0$ at $t=0$ \,(step $N$).
+Here, $N$ serves as a hyperparameter controlling the trade-off between generation speed and sample quality.
+We denote the sequence at a discrete step $k$ (where $k = 0,1,\dots,N$) as $\mathbf{x}_{t_k}$ with
+$t_k = 1 - \frac{k}{N}$ (so $t_0{=}1$, $t_N{=}0$).
+At each step, approximately $L_g / N$ tokens are finalized on average, where $L_g$ is the target generation length.
+
+This refinement process is modeled probabilistically. 
+Specifically, the transition from a state $\mathbf{x}_t$ to a subsequent state $\mathbf{x}_s$ $0 \le s < t \le 1$ is governed by the model $p_\theta$'s prediction of the clean sequence $\mathbf{x}_0$ given the current noisy sequence $\mathbf{x}_t$ and a conditioning prompt $c$, i.e.,
+\begin{equation}
+    p_\theta(\mathbf{x}_0 \mid \mathbf{x}_t, c).
+\end{equation}
+Following prior formulations~\cite{austin2021structured}, the reverse-time transition
+$q_{s|t}(\mathbf{x}_s \mid \mathbf{x}_t)$ is defined for $0 \le s < t \le 1$ and factorizes across tokens.
+For each token $i$, the transition probability is defined as:
+\begin{equation}
+q_{s|t}(x_s^i \mid x_t^i) =
+\begin{cases}
+1, & \\
+\quad\quad\text{if } x_t^i \neq \texttt{[MASK]},\; x_s^i = x_t^i, \\[6pt]
+\frac{s}{t}, & \\
+\quad\quad\text{if } x_t^i = \texttt{[MASK]},\; x_s^i = \texttt{[MASK]}, \\[6pt]
+\frac{t-s}{t}\, q_{0|t}(x_s^i \mid \mathbf{x}_t, c), & \\
+\quad\quad\text{if } x_t^i = \texttt{[MASK]},\; x_s^i \neq \texttt{[MASK]}.
+\end{cases}
+\end{equation}
+
+where \(q_{0|t}\) is the predictive distribution induced by \(p_\theta(\mathbf{x}_0 \mid \mathbf{x}_t, c)\).
+This formulation reflects three token-level transitions: preserving an unmasked token, keeping a token masked, or unmasking it to a new token.
+
+\paragraph{Sampling Strategies.}
+To instantiate the probabilistic distribution $q_{s|t}$ into an actual generation procedure, practical deterministic strategies are employed. 
+A common choice is \textit{low-confidence remasking}, where instead of stochastic sampling, the model greedily selects the tokens to unmask~\cite{nie2025large}.  
+Based on the confidence scores from $p_\theta(\mathbf{x}_0 \mid \mathbf{x}_t, c)$, the top-$m$ masked tokens with the highest probabilities are revealed, while all others remain masked. 
+In practice, this process is often constrained to operate within \textit{blocks} of tokens, called \textit{block-wise decoding}, limiting unmasking to localized regions of the sequence.  
+This prevents unnatural early generation~\cite{nie2025large} and, more importantly, enables KV caching for finalized blocks.
+Parallel denoising implicitly assumes \textit{independence} among simultaneously finalized tokens, an idealized assumption that can degrade generation quality as more tokens are unmasked at once~\cite{liu2025tidar}.
+
+\paragraph{Decoding Trajectory.}
+Given this iterative and probabilistic refinement process, we define the \textit{decoding trajectory} $\mathcal{T}$ as the sequence of states that the model traverses during inference:
+\begin{equation}
+\mathcal{T}_{\textbf{x}}
+= \big(\mathbf{x}_{t_0},\, \mathbf{x}_{t_1},\, \ldots,\, \mathbf{x}_{t_N}\big),
+\quad t_k = 1 - \frac{k}{N}.
+\end{equation}
+
+Each \(\mathbf{x}_{t_k}\) is a partially refined sequence;
+the trajectory \(\mathcal{T}_{\mathbf{x}}\) records its evolution across steps. Figure~\ref{fig:trajectory} (left) visualizes an example.
+This trajectory serves as the foundation for our consistency-based training below.

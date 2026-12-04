@@ -1,0 +1,73 @@
+\section{Method}
+\label{sec:method}
+\subsection{\nasshort Motivation and Roadmap}
+\label{subsec:motivation_and_roadmap}
+
+\input{figures/roadmap_results}
+
+Designing new language model architectures is challenging and risky due to the high cost of pre-training. Moreover, the significant gap in computational resources and training data makes it difficult for researchers outside of major organizations to match the accuracy of state-of-the-art full-attention models developed by large industry players \cite{yang2024qwen2,team2025gemma,grattafiori2024llama}. This disparity hinders innovation in language model architecture design.
+
+This paper proposes an alternative strategy for developing new language model architectures. Rather than pre-training models from scratch, we explore novel architectures by building on top of existing full-attention models. This approach dramatically reduces both training costs and data requirements.
+
+While architectures designed within this framework may not yield optimal results when trained from scratch, we argue that they remain highly valuable. First, as demonstrated in Figure~\ref{fig:figure1}, they can deliver immediate gains in efficiency and accuracy over state-of-the-art full-attention models, translating to practical benefits such as improved services and reduced operational costs. Second, our framework serves as a rapid testbed for architectural innovation. If a new design fails to perform well in this setting, it will be unlikely to succeed in full pre-training~\cite{zoph2018learning}. This filtering mechanism helps researchers avoid wasting substantial computational resources on unpromising designs.
+
+Figure~\ref{fig:roadmap} illustrates the roadmap of \nasshort. Starting from a pre-trained full-attention model, it freezes the MLP weights and explores attention block designs in a coarse-to-fine manner through four key steps: full attention placement and elimination (Section~\ref{subsec:full_attention_placement}), linear attention block selection (Section~\ref{subsec:attention_block_search}), new attention block design (Section~\ref{subsec:new_attention_block_design}), and hardware-aware architecture search (Section~\ref{subsec:hardware_aware_architecture_search}). Figure~\ref{fig:roadmap_results} shows the accuracy improvement breakdown from these steps. We observe substantial accuracy improvements across all benchmarks: +5.3 on MMLU, +8.4 on math, +7.8 on retrieval, and +3.2 on commonsense reasoning.
+
+\subsection{Full Attention Placement and Elimination}
+\label{subsec:full_attention_placement}
+
+\input{figures/layer_placement}
+\input{figures/attention_heatmap}
+
+Incorporating a few full-attention layers has become a common strategy for improving accuracy \cite{waleffe2024empirical,glorioso2024zamba2,dong2024hymba,ren2024samba}. The standard approach applies full attention uniformly across a fixed subset of layers, with the remaining layers using linear attention. However, this uniform strategy is suboptimal, especially in our setting, where we begin with a pre-trained full-attention model.
+
+To address this, we propose an automatic method for efficiently determining the placement of full-attention layers. The overall approach is illustrated in Figure~\ref{fig:layer_placement}. We construct a once-for-all super network \cite{cai2018proxylessnas,cai2019once} by augmenting the pre-trained full-attention model with alternative linear attention paths. During training, we randomly sample an active path at each step, forming a subnetwork, which is trained using feature distillation loss \cite{hinton2015distilling,minillm,minilm}.
+
+After training, we perform beam search~\cite{beam_search} to determine the optimal placement of full-attention layers under a given constraint (e.g., two full-attention layers). The search objective is task-dependent: for MMLU, we select the configuration with the lowest loss on the correct answer (i.e., maximizing $-loss$), while for mathematical and retrieval tasks, we choose the one with the highest accuracy. As shown in Figure~\ref{fig:attention_heatmap}(b), \nasshort significantly outperforms uniform placement in terms of accuracy.
+
+Figure~\ref{fig:attention_heatmap}(a) presents the search results for Qwen2.5-1.5B. For each layer, we extract the corresponding subnetwork from the super network by configuring that layer as full attention while setting all remaining layers to linear attention. We evaluate the accuracy or loss of each subnetwork on a given task and visualize the results using a heatmap. Our analysis reveals three key findings:
+
+\finding{1}{In the pre-trained full-attention model, not all attention layers contribute equally. For MMLU, only two layers exhibit critical importance, while for retrieval tasks, just two to three layers are particularly crucial.}
+
+\finding{2}{Different attention layers contribute to different capabilities. Layers that are critical for MMLU accuracy are not necessarily important for retrieval tasks.}
+
+\finding{3}{The pattern of attention importance becomes more intricate for complex tasks like mathematical reasoning. Fortunately, the combined set of top critical layers identified for MMLU and retrieval already encompasses most of the key layers needed for math.}
+
+In addition to these key findings, we observe that the search results remain consistent when using different linear attention operations. In our final experiments, we use GLA \cite{yang2023gated} in the once-for-all super network training for simplicity and slightly improved training throughput.
+
+\subsection{Linear Attention Block Selection}
+\label{subsec:attention_block_search}
+
+Building on the discovered full-attention layer placement, we conduct an attention block search to identify the most suitable linear attention block for our setup. In our experiments, we evaluate six SOTA linear attention blocks, including RWKV7 \cite{peng2025rwkv}, RetNet \cite{sun2023retentive}, Mamba2 \cite{dao2024transformers}, GLA \cite{yang2023gated}, Deltanet \cite{yang2024parallelizing}, and Gated DeltaNet \cite{yang2024gated}.
+
+After initial efficiency profiling, we observe that RWKV7 exhibits significantly lower training throughput compared to other linear attention blocks, possibly due to suboptimal kernel implementation. Consequently, we exclude it from our training experiments. The results, summarized in Table~\ref{tab:ablation_block_search}, indicate that Gated DeltaNet achieves the best overall accuracy among the evaluated linear attention blocks. This is attributed to the combination of two factors: (1) the Data-Dependent Gating Mechanism~\cite{unreasonable_effectiveness_gating}, which dynamically controls whether the model should focus more on the current token or the history state, and (2) the Delta Rule~\cite{prados1989neural}, which updates the history state with the information increment from the current token, to save the limited state memory. Therefore, we proceed with Gated DeltaNet in our experiments.
+
+\input{tables/ablation_block_search}
+\input{tables/ablation_architecture_hyperparameter_search}
+
+\subsection{New Attention Block Design}
+\label{subsec:new_attention_block_design}
+
+We propose a new linear attention block, \blockname, designed to enhance the model's expressive power by incorporating dynamic convolution \cite{wu2019pay,cai2024condition} into linear attention. Convolution has been shown to be essential for achieving strong accuracy in many linear attention blocks \cite{yang2024gated,cai2023efficientvit}. However, prior works typically use static convolution kernels, which cannot adapt their feature extraction patterns based on the input.
+
+To address this limitation, we introduce a kernel generator module that dynamically produces convolution kernels based on the input features. The overall structure is shown in Figure~\ref{fig:roadmap} (\#3). This module shares the same input as the Q/K/V projection layer and begins with a linear reduction layer to improve efficiency, using a reduction ratio of 8. A SiLU activation function \cite{elfwing2018sigmoid} is applied, followed by a final linear layer that outputs the convolution kernel weights. 
+%While we experimented with adding layer normalization \cite{ba2016layer}, we found that it provided negligible improvements in accuracy but significantly reduced efficiency.
+% Therefore, we omit layer normalization in the kernel generator. 
+We adopt Gated DeltaNet for time-mixing, as it performs best compared with other designs as discussed in Section~\ref{subsec:attention_block_search}. 
+
+We apply the dynamic convolution kernels to the value (V) tokens, as applying them to the query (Q) or key (K) tokens offers little benefit. 
+Furthermore, we find that static convolutions on Q and K can be removed with negligible impact on the final model accuracy once dynamic convolution is applied to V. 
+We adopt this design in our final experiments for its slightly improved efficiency. Table~\ref{tab:ablation_block_search} compares \blockname with previous linear attention blocks. It provides better accuracy on math reasoning and retrieval tasks than Gated DeltaNet while maintaining similar efficiency. 
+
+
+\subsection{Hardware-Aware Architecture Search}
+\label{subsec:hardware_aware_architecture_search}
+
+After finalizing the macro architecture, specifically the placement of full-attention layers, and selecting the linear attention block, we perform a hardware-aware architecture search to optimize core architectural hyperparameters, including key/value dimension and the number of attention heads.
+
+Conventionally, parameter size is the primary efficiency metric used to guide model architecture design. However, this approach is suboptimal, as parameter count does not directly correlate with hardware efficiency. We address this limitation by using the generation throughput as a direct target for selecting architectural hyperparameters. We find that:
+\finding{4}{KV cache size is the most critical factor influencing long-context and long-generation throughput. When the KV cache size is constant, models with different parameter counts exhibit similar generation throughput (Table~\ref{tab:ablation_architecture_hyperparameter_search}).}
+This is because the decoding stage is typically memory-bandwidth-bound rather than compute-bound. In long-context scenarios, the KV cache often consumes more memory than the model weights. Reducing its size decreases memory transfer time per decoding step and enables a larger batch size, thereby improving the generation throughput.
+
+Based on Finding 4, we fix the KV cache size to match the original design and conduct a small-scale grid search over the key dimension, value dimension, and number of attention heads. Table~\ref{tab:ablation_architecture_hyperparameter_search} summarizes the results, where all variants use the same linear attention block (i.e., Gated DeltaNet) but have different configurations. The blue row represents our final design, while the gray row corresponds to the original design. Our final configuration achieves a generation throughput comparable to the original while incorporating more parameters and improving accuracy. From Table~\ref{tab:ablation_block_search}, we can see that our hardware-aware search in \nasshort boosts the \blockname's accuracy, while maintaining training and inference throughput.
+

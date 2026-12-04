@@ -1,0 +1,707 @@
+% paper_id: 2505.11165
+% compute information is masked as [REDACTED]
+\title{Maximizing Asynchronicity in Event-based Neural Networks}
+
+\begin{abstract}
+Event cameras deliver visual data with high temporal resolution, low latency, and minimal redundancy, yet their asynchronous, sparse sequential nature challenges standard tensor-based machine learning (ML).
+
+In demonstration, EVA outperforms prior A2S methods on recognition tasks (DVS128-Gesture and N-Cars), and represents the first A2S framework to successfully master demanding detection tasks, achieving a 0.477 mAP on the Gen1 dataset.
+
+\end{abstract}
+
+\section{Introduction}
+
+Event cameras have advantages in high temporal resolution (up to 1 \(\mu\)s) and low spatial redundancy \citep{gallego2020event, gehrig2024low, he2024microsaccade, he2024neuromorphic}, but challenge standard machine learning (ML) algorithms, which typically demand tensor-like inputs because of the asynchronous and sparse nature of the data \citep{sironi2018hats, lagorce2016hots, gehrig2019end, innocenti2021temporal, zubic2023chaos}.
+
+By designing an efficient asynchronous encoder that recurrently integrates events into tensor-like features on an event-by-event basis and an on-demand sample strategy that feeds features to downstream ML algorithms at flexible rates, this paradigm successfully leverages the fine-grained temporal information and inherent sparsity of events while benefiting from advances in standard ML.
+
+On one hand, the asynchronous encoder relies on preliminary models as a compromise for computational efficiency considerations, which demands parallel training and equivalent recurrent inference.
+
+\begin{figure}
+\caption{
+    Overview of the proposed EVA A2S framework. It has an asynchronous LA-based encoder (top middle) producing event-by-event updated features for synchronous downstream tasks (right). These features are learned by self-supervision (bottom middle) and are event-by-event updated during inference to be sampled on demand by downstream tasks.
+    }
+\end{figure}
+
+These two similarities inspire us to treat each event as one token and leverage recent linear attention (LA) architectures for efficient sequence modeling \citep{katharopoulos2020transformers, yang2023gated, peng2023rwkv, sun2023retentive} and auto-regressive prediction \citep{radford2018improving} for feature learning.
+
+In this work, we introduce a new A2S framework with a more expressive asynchronous encoder, which achieves event-by-event feature updating, and a self-supervised method for generalizable feature learning (Figure \ref{fig:framework}).
+The asynchronous encoder is built on the basis of LA, which enables recurrent inference and parallel training.
+We propose to use the matrix-value hidden state (MVHS) introduced in LA as output to expand the model's expressivity on the aggregated global information and propose patch-wise encoding to leverage the locality.
+For ease of implementation and better performance, our model is built on an open source high-performance LA architecture RWKV-6 \citep{peng2024eagle}, which implements MVHS and is stable to train.
+
+We propose a self-supervised learning (SSL) method to learn generalizable features, which consists of two tasks: multi-representation prediction (MRP) and next-representation prediction (NRP).
+
+Our framework is superior to the previous A2S work \citep{martin2024alert} on recognition tasks, and it is the first A2S framework, to the best of our knowledge, that successfully masters demanding detection tasks, achieving a 0.477 mAP on the Gen1 dataset.
+
+ An asynchronous LA-based encoder architecture derived from RWKV-6, enabling efficient event-by-event feature updating with improved expressivity.
+
+ We present EVA, a new A2S framework that combines the asynchronous encoder with self-supervised feature learning, outperforming the previous A2S work on recognition tasks and, for the first time, successfully masters demanding detection tasks with a 0.477 mAP on the Gen1 dataset.
+
+\section{Method}
+
+Our framework leverages the event-language analogy, and we first analyze their similarities and distinctions.
+On one hand, events and language are similar in their (i) \emph{sequential nature} and (ii) \emph{incremental manner}.
+Events convey local intensity changes, similar to language tokens that incrementally build the context (Figure \ref{fig:language}).
+On the other hand, key distinctions exist in their (i) \emph{information density} and (ii) \emph{spatial locality}.
+An individual language token has explicit semantics.
+In contrast, events only record pixel-level intensity changes and require temporal aggregation to become informative.
+
+\begin{figure}
+\caption{
+    Parallels between events and language: their sequential nature and incremental manner.
+    }
+\end{figure}
+
+As illustrated in Figure \ref{fig:architecture}, our A2S framework first transforms raw events into tokens and embeds them with their spatial and temporal attributes.
+These embeddings are then asynchronously encoded into features by the RWKV-6-based encoder.
+The features are learned via SSL during training and are generated event-by-event at inference for real-time downstream applications.
+
+\begin{figure}
+\caption{
+    Architecture of the A2S framework: (a) Tokenizing and embedding events. (b) Asynchronous encoding via LA. (c) MRP and NRP for self-supervised feature learning.
+    }
+\end{figure}
+
+\subsection{Architecture: asynchronous encoder}
+
+Key challenges in designing an asynchronous event encoder include:
+(i) allowing recurrent inference for real-time feature updates and parallel training on long event sequences,
+(ii) continuously encoding events with variable temporal intervals, and
+(iii) efficiently and expressively aggregating information into the feature.
+To address the first challenge, drawing from the event-language analogy, we find that recent linear attention (LA) supports both recurrent inference and parallel training.
+Building on LA, we incorporate temporal embedding, MVHS as output, and patch-wise encoding for the other challenges.
+
+\subsubsection{Event tokenization and embedding}
+
+We define an event sequence as \(\mathcal{E} = \{e_i = \left(t_i, x_i, y_i, p_i\right), i=1, 2, \dots\}\), where \(t, x, y, p \in \mathbb{R}\) are the timestamp, coordinates, and polarity of events, with \(p \in \{0, 1\}\) indicating the two polarities.
+The spatial component of each event is tokenized using a bijection \(\operatorname{Tok}\) as:
+\begin{equation}
+    \begin{aligned}
+        \operatorname{Tok}: \mathcal{E} & \to \mathbb{N} \\
+        \left(x, y, p\right) & \mapsto p \times H \times W + y \times W + x,
+    \end{aligned}
+\end{equation}
+where \(H, W\) denote the height and width of the spatial area containing the event sequence.
+The vocabulary size is thus \(2\times H \times W\).
+This mapped token represents the spatial location of the event.
+
+Each tokenized event \(e_i = \left(t_i, \operatorname{Tok}\left(x_i, y_i, p_i\right)\right)\) is then embedded as an input vector \(\bm{x}_i \in \mathbb{R}^D\) to the encoder.
+For event tokens that represent spatial locations, we employ a learnable embedding layer on the tokens and get \(\operatorname{Emb}_{\text{spatial}}\left(e_i\right) \in \mathbb{R}^D\).
+
+Events are inherently asynchronous, so temporal information must be embedded in the input.
+Considering that event cameras generate events at high temporal resolution, the absolute timestamp (in \(\mu s\)) quickly grows large in continuous operation; embedding the absolute timestamp would push the model beyond the range observed during the pretraining period, leading to the same kind of length-extrapolation failures in language models \citep{press2021train, su2024roformer, chen2023extending}.
+We therefore embed the time difference \(\Delta t_i = t_i - t_{i-1}\) instead of the absolute timestamp, and use sinusoidal embedding \citep{vaswani2017attention}.
+The final embedding is then formed by summing the spatial and temporal embeddings.
+
+\subsubsection{Modeling event sequence with linear attention}
+
+\textbf{Background: Linear attention in RWKV-6.} The asynchronous encoder is built on RWKV-6, a high-performance linear attention architecture for language modeling\citep{peng2024eagle}.
+For an input sequence \(\{\bm{x}_i \in \mathbb{R}^{D\times1}\}_{i=1}^T\) of length \(T\), a single RWKV-6 block performs token mixing (TM) and channel mixing (CM).
+
+In TM, inputs are first mapped to \(\{\bm{r}_i, \bm{w}_i, \bm{k}_i, \bm{v}_i \in \mathbb{R}^{D\times 1}\}_{i=1}^T\) and subsequently mixed by the \(\bm{rwkv}\) operator:
+\begin{equation}
+\label{eq:rwkv-parallel}
+\begin{aligned}
+\bm{y}_i =
+  \left[
+    \sum_{t=1}^{\,i-1}
+        \operatorname{diag}\left(
+            \bigotimes_{j=t+1}^{\,i-1} \bm{w}_j
+            \right)
+        \bm{k}_t \bm{v}_t^{\mathrm T}
+    \;+\;
+        \operatorname{diag}\left(
+            \bm{u}
+        \right)
+        \bm{k}_i\bm{v}_i^{\mathrm T}
+    \right]
+  \bm{r}_i \in \mathbb{R}^{D\times1},
+\end{aligned}
+\end{equation}
+where \(\bm{u} \in \mathbb{R}^{D\times1}\) is a learnable parameter.
+This \(\bm{rwkv}\) operator involves only element-wise prefix summations and products and therefore enables parallel training with scan \citep{martin2018parallelizing}.
+Equation \ref{eq:rwkv-parallel} can be expressed in a recurrent form:
+\begin{equation}
+\label{eq:rwkv-recurrent}
+    \begin{aligned}
+        \bm{S}_i & = \operatorname{diag}\left(\bm{w}_i\right) \bm{S}_{i-1} + \bm{k}_i\bm{v}_i^{\mathrm{T}} \in \mathbb{R}^{D\times D}, \\
+        \bm{y}_i & = \left(\bm{S}_{i-1} + \operatorname{diag}\left(\bm{u}\right) \bm{k}_i\bm{v}_i^{\mathrm{T}}\right)\bm{r}_i \in \mathbb{R}^{D\times 1}.
+    \end{aligned}
+\end{equation}
+Consequently, the hidden state \(\bm{S}\) can be updated recurrently at inference upon the arrival of each new event, allowing efficient training and recurrent inference on  continuous long event sequences.
+
+To better capture diverse information aspects, RWKV-6 uses multi-head TM.
+Each input is split into \(N\) heads of dimension \(D_{\text{head}} = D/N\), and the \(\bm{rwkv}\) operator acts on each head individually.
+The hidden state in multi-head TM is \(\bm{S}\in \mathbb{R}^{N\times D_{\text{head}}\times D_{\text{head}}}\).
+
+The CM layer transforms TM outputs using a feed-forward network, similar to Transformers \citep{vaswani2017attention}.
+Appendix \ref{appendix:rwkv6} provides details.
+
+\textbf{Matrix-value hidden states (MVHS) as output.}
+NLP tasks typically involve sequence-to-sequence models mapping 1-D embeddings to 1-D embeddings.
+We propose to train directly on the 2-D MVHS \(\bm{S}\), rather than the 1-D output \(\bm{y}\), and use \(\bm{S}\) as the event feature, which offers several benefits.
+First, MVHS, as the hidden state, naturally contains aggregated information.
+This aggregated feature is precisely what we want, instead of the mapping from embeddings to embeddings in standard auto-regressive pretraining (our attempt to predict the next single event embedding failed to converge).
+Secondly, MVHS provides an expanded memory of size \(N\times D_{\text{head}}\times D_{\text{head}}\) without increasing model width \(D\), thus improving the expressivity of the learned feature and enabling a lightweight architecture for real-time event processing.
+\begin{figure}
+\caption{Patch-wise feature encoding. Events are partitioned and encoded by patch. The patch feature could be concatenated for downstream tasks.}
+\end{figure}
+Using MVHS as output can reduce model size by approximately \(D_{\text{model}}/N\) versus 1-D outputs (Appendix \ref{appendix:reduction}).
+Moreover, the 2-D structure of MVHS helps to learn fine-grained spatial features, improving performance over prior 1-D features \citep{sekikawa2019eventnet, martin2024alert}.
+
+\subsubsection{Patch-wise encoding of features}
+
+To exploit the locality of the event, we follow the practice in \citet{martin2018parallelizing} and use Patch-wise encoding (PWE) for the feature.
+Specifically, for an event camera with resolution \(\left(H_\text{sensor}, W_\text{sensor}\right)\) and patch size \(P\), we separate events to \({H_\text{sensor}\times W_\text{sensor}}/{P^2}\) sequences by their coordinates.
+As Figure \ref{fig:patch} illustrates, we encode a feature for each patch separately.
+With PWE, the model size of the encoder can be reduced by a factor of approximately the number of patches (\(\# \;patches\)), which helps real-time inference (see Appendix \ref{appendix:reduction} for discussion).
+Furthermore, since the asynchronous encoder trains on fixed-size patches, this patch-wise encoding allows the application to event cameras with different resolutions.
+
+\subsection{Self-supervised feature learning on asynchronous events}
+
+We employ SSL to train the asynchronous encoder.
+Since this training procedure is task-irrelevant, the resulting event feature is not tailored to a certain task, thereby exhibiting better generalizability.
+The proposed SSL method consists of two tasks: multi-representation prediction (MRP) and next representation prediction (NRP).
+
+\subsubsection{Multi-representation prediction}
+
+For MRP, we force the encoded feature to predict multiple handcrafted (converted) event representations \citep{lagorce2016hots, sironi2018hats, innocenti2021temporal}, such as event count (EC) and time surface (TS), to learn a more comprehensive feature.
+For events \(\mathcal{E}=\{e_i=(t_i, x_i, y_i, p_i), i=1, 2, \dots\}\), we expect the asynchronous encoder \(\mathcal{M}_{\bm{\theta}}\) parametrized by \(\bm{\theta}\) to learn an event-by-event feature as
+\(\mathcal{F}_i = \mathcal{M}_{\bm{\theta}}(\{e_j\}_{j\leq i})\).
+Given \(K\) handcrafted representations \(\{\mathcal{R}^k\}_{k=1}^K\), we predict these representations from \( \mathcal{F}\) with \(K\) specific heads parameterized by \(\bm{\Theta}=\{\bm{\theta}_k\}_{k=1}^K\).
+The objective is
+\begin{equation}
+    \label{eq:mrp}
+    \begin{aligned}
+        \arg \max_{\bm{\theta}, \bm{\Theta} }
+        \mathbb{E}_i \prod_{k=1}^K
+        \mathbf{Pr}\left(
+            \mathcal{R}^k_i
+            | \mathcal{F}_i=\mathcal{M}_{\bm{\theta}}\left(\{e_j\}_{j\leq i}\right); \bm{\theta}_k\right),
+    \end{aligned}
+\end{equation}
+where \(\mathbf{Pr}\) means probability.
+MRP is motivated by the insight that different handcrafted representations capture different aspects of information about the raw events.
+They provide the required information for various tasks.
+Therefore, we anticipate that learning from multiple converted representations will yield a feature generalizable to diverse downstream tasks.
+
+\subsubsection{Next representation prediction}
+
+Inspired by auto-regressive pretraining of language models, where models learn by next-token prediction \citep{radford2018improving}, NRP forces the encoded feature to predict handcrafted representations for a future time interval.
+For a future time window \(\Delta T\), the objective of NRP is
+\begin{equation}
+    \label{eq:nrp}
+    \begin{aligned}
+        \arg \max_{\bm{\theta}, \bm{\Theta}'}
+        \mathbb{E}_i \prod_{k=1}^{K'}
+        \mathbf{Pr}\left(
+            \mathcal{R}^k \left(\{e| t_i < t(e) \leq t_i + \Delta T \}\right)
+            | \mathcal{F}_i = \mathcal{M}_{\bm{\theta}}\left(\{e_j\}_{j\leq i}\right); \bm{\theta}'_k\right).
+    \end{aligned}
+\end{equation}
+We aim for the model to understand inherent motion patterns and go beyond just memorizing the history by learning to predict the future.
+In particular, individual events are ineffective as prediction targets due to their limited information and unpredictable noise.
+In contrast, converted representations are more informative and noise-robust, offering a more reliable supervision signal.
+
+\section{Experiments}
+
+\subsection{Object recognition}
+
+\textbf{Datasets.} To compare with previous A2S work \citep{martin2024alert}, we evaluate our EVA on two event-based recognition tasks: action recognition (DVS128-Gesture \citep{amir2017low}) and binary classification (N-Cars \citep{sironi2018hats}).
+DVS128-Gesture provides human actions recorded by the DVS128 event camera, containing 1342 files of around 6 seconds from 29 subjects under 3 different lighting conditions.
+N-Cars provides a benchmark for the binary classification task of car recognition, containing 24029 files of 100 ms recorded by the ATIS event camera.
+
+\textbf{Implementations.} We present an asynchronous encoder with embedding width \(D=128\), 3 RWKV-6 blocks of width \(D=128\), and 1 MVHS layer as output to generate the learned feature.
+For PWE, we use \(P=16\).
+On DVS128-Gesture, to reduce the latency of downstream classification, we use \(D_{\text{head}}=8\) for a 2\(\times\) shrink in height and width of the feature and use a lightweight 14-layer ResNet \citep{he2016deep} (referred to as ResNet-14) for classification.
+On N-Cars, however, since the samples are cropped to small sizes \citep{sironi2018hats}, we also present an encoder with \(D_{\text{head}}=16\) for a full height and width feature.
+To maintain the feature size, we use only half of the theoretical 8 channels of the MVHS output.
+The model implementation details are given in Appendix \ref{appendix:impl}.
+
+On DVS128-Gesture, the encoder is pretrained on event sequences of length 8192 with batch size 32 and Adam optimizer \citep{kingma2014adam} with learning rate 0.001.
+It takes [REDACTED] to train 100 epochs with [REDACTED].
+On N-Cars, the encoder is pretrained with a sequence length of 512 with batch size 32 and learning rate 0.001.
+It takes [REDACTED] to train 20 epochs on [REDACTED].
+We use EC and TS for MRP and EC for NRP as the target.
+To balance the multi-task losses, we use uncertainty weights \citep{kendall2018multi}.
+The details of loss items are given in Appendix \ref{appendix:ssl}.
+
+\textbf{Metrics.} On DVS128-Gesture, following previous work \citep{martin2024alert}, we evaluate the model on samples of length 8192 and report the accuracy on samples (sample accuracy, SA) and the accuracy after majority voting on all the samples of each file (file voting accuracy, FVA).
+We also report the complexity (MAC) and inference latency on the [REDACTED].
+On N-Cars, we report accuracy.
+
+\textbf{Results.} On DVS128-Gesture, our model achieves 96.9\% FVA and 92.9\% SA (see Table \ref{tab:result-dvs128gesture}), outperforming the best result in previous A2S work (94.1\% FVA and 84.6\% SA) by 2.8\% and 8.3\% respectively. Compared with ALERT-Tr. (+RM), our EVA achieves better performance with a smaller parameter size and complexity. ALERT-Tr. (+LMM) indeed has fewer parameters, but with a much lower accuracy of 72.6\% in SA, 20\% less accuracy than ours. It is worth noting that our EVA, with a lightweight ResNet classifier, has much lower inference time (1.5 ms) compared with both the LMM and RM.
+Our asynchronous encoder has a larger inference latency compared with previous work because of its hierarchy learning architecture. However, it has a shorter processing time for an 8192-length sample, which is about 100 ms in DVS128-Gesture.
+On N-Cars (Table \ref{tab:result-ncars}), previous A2S work \citep{martin2024alert} did not report the results with their best model (RM), only gave the accuracy of LMM to show its low complexity. Therefore, here we additionally compare our EVA with (i) dense event image-based methods \citep{peng2023get, klenk2024masked} and (ii) methods that learn the representation/feature from raw events \citep{gehrig2019end, cannici2020differentiable}.
+In comparison with ALERT-Tr. (+LMM), our method has better accuracy and less classifier latency.
+Since the files in N-Cars are small in number of events and the pretraining on this dataset is not sufficient, we also present the result with features generated by an encoder pretrained on Gen1 for detection tasks (EVA-L in Table \ref{tab:result-gen1}).
+For a fair comparison with \citet{gehrig2019end} and \citet{cannici2020differentiable}, we follow their practice and use ResNet-34 pretrained on ImageNet \citep{deng2009imagenet} as the classifier. Our model, with the encoder pretrained on Gen1 and ResNet-34, has an accuracy of 96.3\%, higher than the methods with learned representations.
+
+\begin{table}[h]
+  \centering
+  \caption{Results on DVS128-Gesture. Latency refers to the time to process a sample of length 8192. We compare with previous A2S work ALERT-Tr. \citep{martin2024alert}.}
+  \label{tab:result-dvs128gesture}
+  \begin{tabular}{lrccrcc}
+    \toprule
+    \multirow{2}{*}{Model} & \multirow{2}{*}{\# Params} & \multicolumn{2}{c}{MAC per} & \multirow{2}{*}{Latency} & \multicolumn{2}{c}{Acc.} \\
+    \cmidrule(lr){3-4} \cmidrule(lr){6-7}
+    && Event & Sample && SA & FVA \\
+    \midrule
+    ALERT-Tr.  & 1.41 M  & 1.22 M & 8.83 G & 5.8\;ms & \multirow{2}{*}{84.6\%} & \multirow{2}{*}{94.1\%} \\
+    (+RM)    & 13.96 M & 1.30 M & 9.42 G & 9.6\;ms && \\
+     \midrule
+    ALERT-Tr. & 0.04 M  & 0.0040 M  & 0.03 G & \textbf{3.9}\;ms & \multirow{2}{*}{72.6\%} & \multirow{2}{*}{89.2\%}\\
+    (+LMM)    & 0.57 M  & 0.0074 M  & 0.06 G & 6.0\;ms && \\
+    \midrule
+    EVA (ours)    & 0.62 M & 0.60 M & 4.79 G & 14.7\;ms & \multirow{2}{*}{\textbf{92.9\%}} & \multirow{2}{*}{\textbf{96.9\%}} \\
+     (+ResNet-14) & 2.83 M & 0.28 M & 1.82 G & \textbf{1.5}\;ms && \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \centering
+  \caption{Results on N-Cars. EVA is pretrained on N-Cars, and EVA-L is pretrained on Gen1.}
+  \label{tab:result-ncars}
+  \begin{tabular}{lcl}
+    \toprule
+    Model & Event Repr. & Acc. \\
+    \midrule
+    GET \citep{peng2023get}     & Event count \(\rightarrow\) Token & 96.9\% \\
+    MEM \citep{klenk2024masked} & Event count & \textbf{98.4}\% \\
+    \midrule
+    EST \citep{gehrig2019end}                     & Learned & 92.5\%  \\
+    Matrix-LSTM \citep{cannici2020differentiable} & Learned & 95.8\% \\
+    ALERT-Tr. (+LMM)        & Learned & 85.6\% \\
+    \midrule
+    EVA (+ResNet-14) (ours) & Learned & 91.4\% \\
+    EVA (+ResNet-14) (\(D_{\text{head}}=16\)) (ours) & Learned & 91.6\% \\
+    EVA-L (+ResNet-34) (\(D_{\text{head}}=16\)) (ours) & Learned & 96.3\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Object detection}
+
+\textbf{Dataset.} We evaluate our work on the challenging automotive detection dataset Gen1 \citep{de2020large}, which includes 39 hours of data recorded by the Gen1 event camera with a sensor resolution of \(304  \times 240\).
+
+\textbf{Implementations.}
+We present EVA of 3 RWKV-6 blocks, one MVHS layer with \(D=128\). We also present a larger model with \(D=192\) (referred to as EVA-L).  We use patch size \(P = 16\) and \(D_{\text{head}} = 16\) to keep the spatial resolution. Like N-Cars, we use only half of the output channels of the MVHS layer.
+For the downstream detection task, we use RVT-B \citep{gehrig2023recurrent}, a lightweight state-of-the-art (SOTA) Transformer-based synchronous backbone and YOLOX detection head \citep{yolox2021} on the learned features.
+The model implementation details are given in Appendix \ref{appendix:impl}.
+
+We pretrain the encoder with sequence length \(T=2048\) and batch size 64 on [REDACTED].
+The learning rate is initially 0.001 with a decay of \(\gamma=0.9\) every epoch.
+We use EC and TS for MRP objectives and EC for NRP. The details are given in Appendix \ref{appendix:ssl}.
+
+\textbf{Results.} Existing A2S work did not report results on object detection tasks. Therefore, here we compare our method with (i) synchronous dense methods and (ii) end-to-end asynchronous methods. The results are shown in Table \ref{tab:result-gen1}. Asynchronous methods have minimal latency but lower accuracy compared with synchronous methods. Our best model achieves a 47.7 mAP, and improves the SOTA synchronous method \citep{gehrig2023recurrent} with a lower number of channels of the input feature (6 for our EVA compared with 20 for RVT-B). This is the first result by A2S methods on event-based detection tasks, demonstrating the effectiveness of our method.
+
+\begin{table}[h]
+  \centering
+  \caption{Object detection performance on Gen1. A refers to end-to-end asynchronous methods. S refers to synchronous dense methods.}
+  \label{tab:result-gen1}
+  \begin{tabular}{lcc}
+    \toprule
+    Model & Type & mAP (\%) \\
+    \midrule
+    NVS-S \citep{li2021graph}                    & A & 8.6  \\
+    AEGNN \citep{schaefer2022aegnn}              & A & 14.5 \\
+    Asynet \citep{messikommer2020event}          & A & 16.3 \\
+    FARSE-CNN \citep{santambrogio2024farse}      & A & 30.0 \\
+    DAGr-L \citep{gehrig2024low}                  & A & 32.1 \\
+    \midrule
+    ASTMNet \citep{li2022asynchronous}           & S & 46.7 \\
+    HMNet-L3 \citep{hamaguchi2023hierarchical}   & S & 47.1 \\
+    RVT-B \citep{gehrig2023recurrent}            & S & 47.2 \\
+    GET \citep{peng2023get}                      & S & \textbf{47.9} \\
+    \midrule
+    EVA (+RVT-B) (ours) (\(D=128, D_{\text{head}}=16\))  & A2S & 47.5 \\
+    EVA-L (+RVT-B) (ours) (\(D=192, D_{\text{head}}=16\)) & A2S & \underline{47.7} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Timing experiments}
+
+MACs. per event. We timed our EVA models, implemented in Python and CUDA, on [REDACTED].
+We summarize the results in Table \ref{tab:appendix-macs} and the event rate (number of events per second) of the datasets in Table \ref{tab:appendix-density}.
+For DVS128-Gesture and N-Cars, the event rates are both within 100,000 per second, lower than the throughput of the EVA models (at least 541,000 per second).
+For Gen1 with a larger resolution, the event rate surpasses the throughput of our EVA-L model.
+Since patch-wise encoding (PWE) is used in our EVA encoder, the features of each patch could be encoded independently.
+Therefore, considering that the patch event rate of the Gen1 dataset is 2.17 K/s, much lower than the throughput of EVA-L, the real-time encoding on Gen1 could still be achieved.
+
+\begin{table}[h]
+  \centering
+  \caption{Throughput and MACs of EVA models.}
+  \label{tab:appendix-macs}
+  \begin{tabular}{lccc}
+    \toprule
+    Model & \# Param & MACs per Event & Throughput (M/s) \\
+    \midrule
+    EVA   & 0.6 M  & 0.60 M         & 0.611 \\
+    EVA($D_{head}=16$) &  0.6 M & 0.61 M & 0.560 \\
+    EVA-L & 1.4 M   & 1.31 M         & 0.541 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \centering
+  \caption{Event rates of different datasets.}
+  \label{tab:appendix-density}
+  \begin{tabular}{lcccc}
+    \toprule
+    Dataset & Camera & Resolution & Event rate (M/s)& Patch event rate (K/s) \\
+    \midrule
+    DVS128-Gesture & DVS128 & 128$\times$ 128 & 0.058 & 0.90 \\
+    N-Cars         & ATIS   & 100$\times$ 120 & 0.039 & 4.07 \\
+    Gen1           & ATIS   & 304$\times$ 240 & 0.618 & 2.17 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Latency vs. Context length.} We evaluate the inference time with respect to input context length.
+As shown in Figure \ref{fig:latency}, the inference time is basically proportional to the context length (number of input events).
+We could leverage temporal subsampling \citep{santambrogio2024farse} or pooling \citep{soydan2024s7} to reduce MACs, which are commonly used in asynchronous event processing.
+
+\begin{figure}
+\caption{
+    Inference latency on different sequence lengths.
+    }
+\end{figure}
+
+\textbf{Latency vs. Sensor resolution.} For high-resolution event cameras (i.e., Gen 3 with 1280 $\times$ 720 pixels), the event rate would increase proportionally to the sensor size.
+Therefore, these high-frequency event sequences would challenge our EVA encoder. Theoretically, since EVA conducts a PWE strategy, the features of each patch could be computed in parallel. The overall runtime is only determined by the longest computation time among all the patches, and thus only determined by the patch event rate.
+From Table \ref{tab:appendix-density}, the patch event rate is stable across event cameras with different resolutions. Therefore, our method could, in principle, be applicable to event cameras at any resolution, without introducing further latency.
+
+\subsection{Ablation study}
+
+We ablate architecture components (MVHS and temporal embedding) and SSL objectives to check their contribution.
+The effect of patch size is also investigated.
+The ablation is conducted on DVS128-Gesture, following the implementations in the object recognition experiment.
+We report the loss items of SSL during pretraining and downstream accuracy on the validation set.
+
+\textbf{Ablation of MVHS and temporal embedding.} To remove MVHS, we keep the model width \(D=128\) unchanged and let \(D_{\text{head}}=1\) in the output layer. The output becomes a vector with shape \(128\times1\times1\).
+The results are shown in Tab \ref{tab:ablation-architecture}. Models without MVHS or temporal embedding show a decrease in both FVA and SA, and also have a larger pretraining loss.
+\begin{table}[h]
+  \centering
+  \caption{Ablation of MVHS and temporal embedding.}
+  \label{tab:ablation-architecture}
+  \begin{tabular}{ccccccc}
+    \toprule
+    \multirow{2}{*}{MVHS} & \multirow{2}{*}{Tempo. Emb.} & \multicolumn{2}{c}{MRP Loss} & NRP Loss & \multicolumn{2}{c}{Acc.} \\
+    \cmidrule(lr){3-4}  \cmidrule(lr){6-7}
+    && EC (\(\downarrow\)) & TS (\(\downarrow\)) & EC(\(\downarrow\)) & FVA (\(\uparrow\)) & SA (\(\uparrow\))\\
+    \midrule
+    \ding{51} & \ding{51} & \textbf{0.366} & \textbf{3.16\(\bf{\times10^{-3}}\)} & \textbf{0.767} & \textbf{98.1\%} & \textbf{94.7\%} \\
+    \ding{51} &           & 1.870 & 4.56\(\times10^{-2}\) & 0.933 & 87.8\% & 81.1\% \\
+              & \ding{51} & 0.826 & 9.34\(\times10^{-3}\) & 0.834 & 97.4\% & 94.1\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Ablation of SSL objective.} We remove the SSL objectives to show their contribution to the learned feature.
+Results in Table \ref{tab:ablation-ssl} show that removing the items of SSL decreases the performance of the model.
+One interesting thing is that learning only one representation, such as EC, will not contribute to a smaller pretraining loss compared with learning all the representations. This indicates that learning one single representation could benefit from learning other representations.
+\begin{table}[h]
+  \centering
+  \caption{Ablation of objectives of MRP and NRP.}
+  \label{tab:ablation-ssl}
+  \begin{tabular}{cccccccc}
+    \toprule
+    \multicolumn{2}{c}{MRP} & NRP & \multicolumn{2}{c}{MRP Loss} & NRP Loss & \multicolumn{2}{c}{Acc.} \\
+    \cmidrule(lr){1-2}  \cmidrule(lr){4-5} \cmidrule(lr){7-8}
+    EC & TS & EC & EC (\(\downarrow\)) & TS (\(\downarrow\)) & EC(\(\downarrow\)) & FVA (\(\uparrow\)) & SA (\(\uparrow\))\\
+    \midrule
+    \ding{51} & \ding{51} & \ding{51} & \textbf{0.366} & \textbf{3.16\(\bf{\times10^{-3}}\)} & \textbf{0.767} & \textbf{98.1\%} & \textbf{94.7\%} \\
+    \ding{51} & \ding{51} &           & 0.639 & 1.03\(\times10^{-2}\) & --    & 96.8\% & 94.4\% \\
+    \ding{51} &           &           & 0.701 & --                    & --    & 96.8\% & 91.7\% \\
+              & \ding{51} &           & --    & 1.40\(\times10^{-2}\) & --    & 97.4\% & 91.6\% \\
+              &           & \ding{51} & --    & --                    & 0.825 & 96.8\% & 91.8\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Effect of patch size.} We change the patch size from 16 to 128 (w/o patching in this case), while keeping the width of the encoder \(D=128\) and the sequence length \(T=8192\) for different patch sizes.
+The results in Table \ref{tab:ablation-patchsize} show that a small patch size gives better accuracy.
+Patch size \(P=128\) gives a smaller pretraining loss because the spatial sparsity makes a larger patch have more blank areas.
+\begin{table}[h]
+  \centering
+  \caption{Effect of the choice of patch size}
+  \label{tab:ablation-patchsize}
+  \begin{tabular}{cccccc}
+    \toprule
+    \multirow{2}{*}{Patch Size} & \multicolumn{2}{c}{MRP Loss} & NRP Loss & \multicolumn{2}{c}{Acc.} \\
+    \cmidrule(lr){2-3}  \cmidrule(lr){5-6}
+    & EC (\(\downarrow\)) & TS (\(\downarrow\)) & EC(\(\downarrow\)) & FVA (\(\uparrow\)) & SA (\(\uparrow\)) \\
+    \midrule
+    16  & 0.366 & \textbf{3.16\(\bf{\times10^{-3}}\)} & 0.767 & \textbf{98.1\%} & \textbf{94.7\%} \\
+    32  & 0.454 & 1.67\(\times10^{-2}\) & 0.393 & 94.8\% & 91.0\% \\
+    64  & 0.233 & 1.45\(\times10^{-2}\) & 0.149 & 95.5\% & 89.6\% \\
+    128 (w/o patching) & \textbf{0.108} & 9.88\(\times10^{-3}\) & \textbf{0.073} & 97.4\% & 89.3\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section*{Reproducibility statement}
+\textbf{Code}: Code is available \url{https://github.com/haohq19/eva}.
+\textbf{Datasets}: The data preprocessing steps are described in Appendix \ref{appendix:data}. \textbf{Experiments}: All experimental settings, including hyperparameters and model architectures, are detailed in Section 4 and Appendix \ref{appendix:impl}. The random seeds used for all experiments are fixed.
+
+\appendix
+\subsection{Object recognition}
+
+We provide object recognition experiments on static-captured event camera datasets. We evaluate the EVA feature on N-Caltech101 \citep{orchard2015converting} dataset, which is created by moving an event camera that is focused on a screen displaying the original Caltech101 dataset samples.
+The dataset consists of 100 object classes and an additional background class.
+Since the dataset does not provide an official train/test split, we follow the split in EST \citep{gehrig2019end} for fair comparison.
+
+ E2VID reconstructs gray-scale images and introduces an extra latency \citep{rebecq2019high}.
+
+This demonstrates that our EVA feature could also be used on the challenging static-captured datasets.
+
+\subsection{Object detection}
+
+To better demonstrate the expressivity and low-latency advantage of the learned asynchronous EVA feature, here we compare our EVA method with other event-representing methods under an identical neural network backbone (Swin Transformer V2).
+
+\subsection{Timing experiments}
+
+ Considering that in real-world applications, an event camera could generate events at different rates depending on the scene dynamics, and in case of high event rates which surpass the throughput of the EVA encoder, it is critical to understand how it performs under such conditions. We conduct experiments on DVS128-Gesture dataset, and downsample the raw event sequence to lower event rates.  We freeze the pretrained weights of EVA encoder.  For a shorter sequence length, the throughput correspondingly increases, while the accuracy will decrease due to the information loss from downsampling.
+
+\section{Architecture details of the asynchronous encoder} \label{appendix:rwkv6}
+
+\textbf{RWKV-6 details.} As described in \citep{peng2024eagle}, one RWKV-6 block is composed of token mixing (TM) and channel mixing (CM). For input sequence \(\{\bm{x}_i\in\mathbb{R}^D\}_{i=1}^T\) of length \(T\), TM first conduct a data-dependent linear interpolation (ddlerp) between \(\bm{x}_i\) and \(\bm{x}_{i-1}\) by
+\begin{equation}
+    \begin{aligned}
+        & \operatorname{lora}_{\{r, k, v, g\}}(\bm{x}_i)
+        = \bm{\lambda}_{\{r, k, v, g\}} + \operatorname{tanh}(\bm{x}_i\bm{A}_{\{r, k, v, g\}})\bm{B}_{\{r, k, v, g\}}, \\
+        & \operatorname{ddlerp}_{\{r, k, v, g\}}(\bm{x}_i,\bm{x_{i-1}})
+        = \bm{x}_i+(\bm{x}_{i-1} - \bm{x}_i) \odot  \operatorname{lora}_{\{r, k, v, g\}}(
+            \bm{x}_i+(\bm{x}_{i-1} - \bm{x}_i) \odot \bm{\mu}
+        ),
+    \end{aligned}
+\end{equation}
+where \(\bm{\mu}, \bm{\lambda}_{\{r, k, v, g\}} \in \mathbb{R}^D\) are learnable parameters and \(\bm{A}_{\{r, k, v, g\}}\in\mathbb{R}^{D\times D_{\text{lora}}}, \bm{B}_{\{r, k, v, g\}} \in \mathbb{R}^{D_{\text{lora}}\times D}\) are trainable weight matrices.
+The vectors in Equation \ref{eq:rwkv-parallel} are calculated as
+\begin{equation}
+    \label{eq:rwkv-tm-map}
+    \begin{aligned}
+        & \bm{r}_t = \operatorname{ddlerp}_r(\bm{x}_i, \bm{x}_{i-1})\bm{W}_r, \\
+        & \bm{k}_t = \operatorname{ddlerp}_k(\bm{x}_i, \bm{x}_{i-1})\bm{W}_k, \\
+        & \bm{v}_t = \operatorname{ddlerp}_v(\bm{x}_i, \bm{x}_{i-1})\bm{W}_v, \\
+        & \bm{g}_t = \operatorname{ddlerp}_g(\bm{x}_i, \bm{x}_{i-1})\bm{W}_g, \\
+        & \bm{d}_t = \operatorname{lora}_d (\operatorname{ddlerp}_d(\bm{x}_i, \bm{x}_{i-1})), \\
+        & \bm{w}_t = \exp(-\exp(\bm{d}_t)),
+    \end{aligned}
+\end{equation}
+where \(\bm{W}_{\{r, k, v, g\}} \in \mathbb{R}^{D\times D}\), \(\bm{A}_{w}\in\mathbb{R}^{D\times D_{w}}, \bm{B}_{w} \in \mathbb{R}^{D_{w}\times D}\) are trainable weight matrices.
+By Equation \ref{eq:rwkv-parallel} we have \(\bm{y}_i \in \mathbb{R}^{D\times1}\). The output of TM is given as
+\begin{equation}
+    \begin{aligned}
+        \bm{o}_t = \operatorname{concat}\left(\operatorname{SiLU}(\bm{g}_t)\odot \operatorname{LayerNorm}(\bm{y}_t)\right)\bm{W}_o \in \mathbb{R}^{D\times 1}.
+    \end{aligned}
+\end{equation}
+
+In CM, for inputs \(\{\bm{x}'_i\in\mathbb{R}^D\}_{i=1}^T\), a linear interpolation (lerp) is first conducted as
+\begin{equation}
+    \begin{aligned}
+        \operatorname{lerp}_{\{r', k', v'\}} (\bm{x}'_i, \bm{x}'_{i-1}) =
+        \bm{x}'_i + (\bm{x}'_{i-1}-\bm{x}'_i)\bm{\mu}_{\{r', k', v'\}},
+    \end{aligned}
+\end{equation}
+where \(\bm{\mu}_{\{r', k', v'\}}\in\mathbb{R}^D\) is trainable parameter.
+CM is conducted as
+\begin{equation}
+    \begin{aligned}
+        & \bm{r}_t'=\operatorname{lerp}_{r'}(\bm{x}'_i, \bm{x}'_{i-1})\bm{W}_{r'} \in\mathbb{R}^D, \\
+        & \bm{k}_t'=\operatorname{lerp}_{k'}(\bm{x}'_i, \bm{x}'_{i-1})\bm{W}_{k'} \in\mathbb{R}^{D_{\text{ffn}}}, \\
+        & \bm{v}_t'=\operatorname{ReLU}(\bm{k}'_t)^2\bm{W}_{v'}\in\mathbb{R}^D, \\
+        & \bm{o}_t'=\sigma(\bm{r}_t')\odot\bm{v}_t'\in\mathbb{R}^D,
+    \end{aligned}
+\end{equation}
+where \(\bm{W}_{r'}\in\mathbb{R}^{D\times D}, \bm{W}_{k'}\in\mathbb{R}^{D\times D_{\text{ffn}}}, \bm{W}_{v'}\in\mathbb{R}^{D_{\text{ffn}}\times D}\) are trainable matrices.
+
+\textbf{MVHS layer}. The MVHS layer is modified from the TM layer in RWKV-6. For input sequence \(\{\bm{x}_i\in\mathbb{R}^D\}_{i=1}^T\) of length \(T\), MVHS layer first maps them into \(\bm{k}_t, \bm{v}_t, \bm{w}_t\) as Equation \ref{eq:rwkv-tm-map}. Then, given number of heads \(N\) and dimension of head \(D_{\text{head}}=D/N\), the output \(\bm{S}\) of the MVHS layer is given as
+\begin{equation}
+    \begin{aligned}
+    & \bm{w}_i^h=\bm{w}_i\;[hD_{\text{head}}:(h+1)D_{\text{head}}-1] \in \mathbb{R}^{D_{\text{head}}}, \\
+    & \bm{k}_i^h=\bm{k}_i\;[hD_{\text{head}}:(h+1)D_{\text{head}}-1] \in \mathbb{R}^{D_{\text{head}}}, \\
+    & \bm{v}_i^h=\bm{v}_i\;[hD_{\text{head}}:(h+1)D_{\text{head}}-1] \in \mathbb{R}^{D_{\text{head}}}, \\
+    & \bm{S}_i^h=
+    \sum_{t=1}^{i}
+        \operatorname{diag}\left(
+            \bigotimes_{j=t+1}^{i} \bm{w}_j^h
+            \right)
+        \bm{k}_t^h (\bm{v}_t^h)^{\mathrm T}
+    \in\mathbb{R}^{D_{\text{head}}\times D_{\text{head}}}, h=0, 1, \cdots, N-1,\\
+    & \bm{S}_i = \operatorname{concat}(\{\bm{S}_i^h\}_{h=0}^{N-1}) \in \mathbb{R}^{N\times D_{\text{head}}\times D_{\text{head}}}.
+    \end{aligned}
+\end{equation}
+This is equivalent to directly using the multi-channel MVHS of the TM in RWKV-6 as the output.
+The hidden state preserves the aggregated information of the input events, which is precisely what we want for the event feature.
+Moreover, the multi-channel matrix shape matches the multi-channel image-like handcrafted event representations and could convey expressive fine-grained spatial information.
+Therefore, we think using MVHS as output is a key towards expressive event features.
+The data flow of the EVA framework, from raw events to the targets, is summarized in Figure \ref{fig:dataflow}.
+
+\begin{figure}
+\caption{
+    Data flow of the framework.
+    }
+\end{figure}
+
+\section{Dataset preprocess} \label{appendix:data}
+
+\textbf{DVS128-Gesture}. DVS128-Gesture has 11 classes of human actions of 29 different users. The official split of the dataset uses users 0 to 23 as the train split and users 24 to 29 as the test split. We follow this method and use users 21 to 23 in the original train split as a validation set. The pretraining is conducted on the new training set (user 0 to 20) and validated on the val set (user 21 to 23). We report the test accuracy of the best model on the validation set.
+
+For pretraining the model on sequences of length 8192, we first split all the files into patches of patch size \(P=16\). Then, we slice each patch into sequences of length 10240 with a stride of 8192 as samples. In each sample, the first 8192 events are the inputs to the model, and the last 2048 events are used to generate the NRP objectives. We save the samples in the data format of \(\Delta t, x, y, p\) and convert them into uint16 to save storage. The difference of timestamps \(\Delta t\) may be clamped to the numeric range of uint16, but this happens seldom and has little influence on the experiments.
+
+\textbf{N-Cars}. N-Cars has files of duration 100 ms. Each file has around 4000 events. After splitting the files into patches of size \(16\times16\), the average length of each patch is around 200, which is quite small. Therefore, on this dataset, we split the patches into samples of length 768 with a stride of 512. The first 512 events are inputs, and the last 256 events are used for NRP objectives. Following \citep{gehrig2019end, cannici2020differentiable}, we use 20\% of the training set as the validation split. The samples are saved in the same format as DVS128-Gesture.
+
+\textbf{Gen1}. We first filter out all the hot pixels caused by event camera sensor errors in the dataset. For every 10 ms in the file, the events in a pixel are deleted if they activate more than 40 times (we check the normal files and find that this value is no more than 10 regularly). This is similar to limiting the maximum value in the event counts in the synchronous method \citep{gehrig2023recurrent}.
+We use the official train-val-test split of Gen1 and split the files into patches of size \(16\times 16\). Since Gen1 is a large dataset with sufficient events for pretraining the model, we do not use all the events for pretraining in one epoch. Instead, we uniformly sample a slice of length 4096 from each patch. The first 2048 events are inputs, and the last 2048 events are left for NRP objectives.  For pretraining, we save the patches in the same format as DVS128-Gesture.
+For training, all the generated features are multiplied by a factor of 1/8, converted to their absolute value of data type uint8 to be consistent with the numerical range of the original inputs of RVT (0 to 20). We do this because we find that if we use the original float data type of the features, there will probably be a numerical NaN error caused by the YOLOX head \citep{yolox2021}. This could also help save storage.
+
+\section{Implementations} \label{appendix:impl}
+
+Three asynchronous encoders are presented in the experiment. In the experiments on DVS128-Gesture, we present an encoder (EVA) with 3 RWKV-6 blocks and 1 MVHS layer with \(D=128, D_{\text{head}}=8, N=16, D_{\text{ffn}}=256, D_{\text{lora}}=D_w=16\). The shape of the MVHS output is \((16\times8\times8)\). To predict the representation of shape \((*\times16\times16)\), we use a ResNet head with 1 basic ResNet block of width 64, 1 \(\operatorname{ConvTranspose2d}(in=64, out=32, ks=4, stride=2)\) to upsample the \(8\times8\) hidden to \(16\times16\) and 1 basic ResNet block of width 32. We use one \(1\times1\) convolution layer as output. In the experiment on N-Cars, except for the encoder (EVA) on DVS128-Gesture, we also present an encoder with \(N=8, D_{\text{head}}=16\) (referred to as EVA (\(D_{\text{head}}=16\)) in the main context) since the spatial resolution of files in N-Cars is already cropped and small in spatial resolution. Using a shrunk hidden state as feature could indeed help reduce downstream tasks inference latency, but will decrease the accuracy (see Table \ref{tab:result-ncars}). To keep the same total size of the feature, we use only half the channels in the MVHS layer, that is \(N=4,  D_{\text{head}}=16\). The shape of the MVHS output is \(4\times16\times16\). In this case, since there is no need for upsampling, we use a ResNet with 1 basic ResNet block of width 32 as the head. In the experiment on Gen1, we also present a larger encoder with \(D=192, D_{\text{head}}=16, N=8, D_{\text{ffn}}=384\) (referred to as EVA-L (\(D=192, D_{\text{head}}=16\)) in the main context) in the RWKV-6 blocks and \(N=6,  D_{\text{head}}=16\) in the MVHS layer. The same ResNet head as N-Cars is used for pretraining.
+
+For initialization, we use the official initialization method in RWKV-6 for the encoder and Kaiming initialization for the ResNet. The asynchronous encoder, including the RWKV-6 blocks and MVHS layer, is trained with bfloat16 precision as the default value in the original implementations in RWKV-6.
+
+In the recognition task on DVS128-Gesture, we use a 14-layer (ResNet-14) as the classifier by removing the last stage of the original ResNet-18 \citep{he2016deep} to reduce inference latency (see Table \ref{tab:appendix-resnet18}). Interestingly, ResNet-14 has a higher accuracy on the validation set with a smaller parameter size and lower latency. We think this is because a smaller model could help overcome overfitting. Despite this, we find that ResNet-18 could also outperform previous work \citep{martin2024alert}.
+We use batch size 32, Adam optimizer with learning rate 0.001, mixup augmentation, and train 200 epochs on [REDACTED] with a decay of learning rate \(\gamma=0.8\) every 20 epochs.
+\begin{table}[h]
+  \centering
+  \caption{Classification results on DVS128-Gesture with ResNet-18}
+  \label{tab:appendix-resnet18}
+  \begin{tabular}{llrccc}
+    \toprule
+    Model & Classifier & \# Params & Latency & Val. acc. (SA) & Test acc. (SA) \\
+    \midrule
+    ALERT-Tr.& RM & 13.96 M & 9.6 ms & -- & 84.6\% \\
+    EVA & ResNet-18 & 11.28 M & 2.0 ms & 92.8\% & 92.0\% \\
+    EVA & ResNet-14 (used) & 2.83 M & 1.5 ms & 94.1\% & 92.9\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+In the experiments on N-Cars, we follow \citep{cannici2020differentiable, gehrig2019end} to use a ResNet-34 pretrained on ImageNet as the classifier. Following the train settings of previous work, we use a batch size of 64, Adam optimizer with a constant learning rate of 0.0001, random flip as data augmentation, and train 100 epochs on [REDACTED].
+In the experiments on Gen1, we use the default training setups of RVT\citep{gehrig2023recurrent} for a fair comparison. We use batch size 8, learning rate 2e-4, and train 400,000 steps on [REDACTED]. The training takes [REDACTED].
+
+\section{Pretraining objectives} \label{appendix:ssl}
+
+We use event count (EC) and time surface (TS) as the pretraining objectives.
+Consider events \(\mathcal{E}=\{e_i=(t_i, x_i, y_i, p_i)\}_{i=1}^T\) and patch size \(P\), EC of a given time window \([t_s, t_e]\) is constructed as a 2 channel image of shape \(2\times P\times P\) by
+\begin{equation}
+    \label{eq:ec}
+    \begin{aligned}
+        \text{EC}(p, x, y) = \sum_i 1_{x_i=x, y_i=y, p_i=p, t_i \in [t_s, t_e]} \in \mathbb{R}^{2\times P\times P}.
+    \end{aligned}
+\end{equation}
+and TS is calculated as
+\begin{equation}
+    \label{eq:ts}
+    \begin{aligned}
+       \text{TS}(p, x, y) = \max_i \exp(\frac{t_i-t_T}{\tau}) \times 1_{x_i=x, y_i=y, p_i=p} \in \mathbb{R}^{2 \times P \times P},
+    \end{aligned}
+\end{equation}
+where \(\tau > 0\) is a time constant.
+
+\begin{table}[h]
+  \centering
+  \caption{Objectives for the SSL. For EC in MRP}
+  \label{tab:appendix-objectives}
+  \begin{tabular}{lccc}
+    \toprule
+    \multirow{2}{*}{Dataset} & \multicolumn{2}{c}{MRP} & NRP \\
+    \cmidrule(lr){2-3}
+    & EC time window (ms) & TS \(\tau\) (ms) & EC time window (ms) \\
+    \midrule
+    DVS128-Gesture & 100           & 100 & 20 \\
+    N-Cars         & 100           & 100 & 20 \\
+    Gen1           & 50, 25, 10, 5 & 200 & 10 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Calculating the loss of the predictions and targets at every individual event would demand prohibitive [REDACTED] memory. To mitigate this, we divide the event sequence into chunks, and calculate the loss only at the end of each chunk. For DVS128-Gesture dataset, we use chunk length \(T_{\text{chunk}} = 512\). For N-Cars and Gen1, we use chunk length \(T_{\text{chunk}}=16\) .
+
+The objectives in the experiments are given in Table \ref{tab:appendix-objectives}.
+On Gen1, we use multiple ECs and larger TS \(\tau\) because we find it could help converge at the initial period of pretraining to decrease the time required to pretrain on the large dataset.
+
+\begin{table}[h]
+  \centering
+  \caption{Effect of SSL objectives on DVS128-Gesture}
+  \label{tab:appendix-ablation-objectives}
+  \begin{tabular}{cccccccc}
+    \toprule
+    \multicolumn{2}{c}{MRP} & NRP & \multicolumn{2}{c}{MRP Loss} & NRP Loss & \multicolumn{2}{c}{Acc.}\\
+    \cmidrule(lr){1-2} \cmidrule(lr){4-5} \cmidrule(lr){7-8}
+    EC (ms) & TS (ms) & EC (ms) & EC & TS & EC & FVA & SA \\
+    \midrule
+    100 & 100 & 20 & 0.366 & 3.16\(\times10^{-3}\) & 0.767 & 98.1\% & 94.7\% \\
+    100 \(\rightarrow\) 50  & 100 & 20 & 0.200 & 2.33\(\times10^{-3}\) & 0.764 & 95.5\% & 94.3\% \\
+    100 \(\rightarrow\) 200 & 100 & 20 & 0.807 & 3.60\(\times10^{-3}\) & 0.767 & 95.5\% & 94.3\% \\
+    100 & 100 \(\rightarrow\) 50  & 20 & 0.398 & 2.39\(\times10^{-3}\) & 0.766 & 98.1\% & 94.1\% \\
+    100 & 100 \(\rightarrow\) 200 & 20 & 0.374 & 3.78\(\times10^{-3}\) & 0.780 & 96.2\% & 94.4\% \\
+    100 & 100 & 20 \(\rightarrow\) 10  & 0.389 & 3.29\(\times10^{-3}\) & 0.364 & 97.4\% & 94.2\% \\
+    100 & 100 & 20 \(\rightarrow\) 40  & 0.353 & 2.86\(\times10^{-3}\) & 1.698 & 98.7\% & 94.3\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+For a better understanding of the effects of the SSL objectives, here we give a study on DVS128-Gesture. The results are given in Table \ref{tab:appendix-ablation-objectives}. We change the SSL objectives and find that the validation set accuracy (SA) is not heavily affected. The optimal configuration of the hyperparameter has not been investigated yet, and we hope to leave it for future study.
+
+\section{Visualization}
+
+We visualize the handcrafted representations for SSL pretraining, the predicted results of the pretraining target, and the learned feature in Figure \ref{fig:visualization}. The representations and results are generated on DVS128-Gesture.
+
+Figure \ref{fig:visualization} (a) provides the visualization of handcrafted representations (targets in SSL), and Figure \ref{fig:visualization} (b) shows the visualization of the reconstructed representations (predictions in SSL).
+The comparison between Figure \ref{fig:visualization} (a) and (b) demonstrates that during SSL, our neural network heads could consistently predict the corresponding handcrafted representations (EC, TS) with high similarity from the learned feature map. This shows that the learned features contain adequate information to reconstruct the handcrafted representations, and further shows that the EVA encoder is able to capture the majority of the spatial information from raw individual events.
+Additionally, the predicted EC (NRP) shows favorable consistency with its ground truth targets, demonstrating the success of predicting future values from the learned feature map. This indicates that our model is capable of learning short-term motion patterns rather than merely memorizing the inputs.
+
+Figure \ref{fig:visualization} (c) provides the visualization of the learned feature map. Each figure is one channel of the MVHS layer output, and is a concatenation of multiple patches.
+Qualitatively, several channels of the learned feature map show patterns similar to the handcrafted representations, but with different windows of temporal accumulation (several channels preserve more past events, while others only maintain recent events). Besides, some channels show different patterns compared with the handcrafted representations.
+We leave a comprehensive quantitative analysis of the dynamics of the learned feature maps for further study.
+
+\begin{figure}
+\caption{
+    Visualization of 4 different gestures on DVS128-Gesture. (a) Ground truth of the handcrafted representations. From left to right: EC, TS, and EC in the future. (b) Neural network head predicted handcrafted representations in the pretraining stage. (c) The learned features. Each figure is one channel of the MVHS layer output.
+    }
+\end{figure}
+
+\section{Details of the MVHS and patch-wise encoding to reduce model size} \label{appendix:reduction}
+
+Assume that we keep the size of the learned feature unchanged. For original vector-value output, the output size is \(D\), and the model parameter size is around \(\mathcal{O}(D^2)\) (since the majority of the parameters come from the matrix). For MVHS output, the output size is \(N\times (D'/N) \times (D'/N)\) with model size \(\mathcal{O}(D'^2)\). Let \(D=N\times (D'/N) \times (D'/N)\), we have \(\mathcal{O}(D^2)/\mathcal{O}(D'^2)=D/N=D_{\text{head}}\). In our EVA, this factor is 8 or 16.
+
+For patch-wise encoding, assume that we learn a feature that is proportional to the size of the objective representations. Consider an event camera with resolution \((H, W)\) (assume \(H=W\) for simplicity) and patch size \(P\), the number of patches \(\#\;patches\) is \(H^2/P^2\).
+Given the shape of the learned feature as \((N\times D\times D)\), if we use it to predict the objective representations of full size, which is \((*\times H\times H)\), then we have \(D=H\) and the model size is around \(\mathcal{O}(H^2)\). However, if we use the learned feature to predict the representations of a patch, which has the shape of \((*\times P\times P)\), we have \(D=P\), and the model size is around \(\mathcal{O}(P^2)\). Therefore, the model size decreases \(\mathcal{O}(H^2)/\mathcal{O}(P^2)=\#\;patches\) times. In the experiment on DVS128-Gesture, we have \(H=W=128\) and \(P=16\). This factor is 64. On Gen1 with \(H=240,W=304\) and \(P=16\), we have \(\#\;patches=285\).
+
+\section{Limitations} \label{appendix:limitation}
+
+Our work is limited in two aspects.
+First, while our EVA framework is evaluated on publicly available datasets recorded in real-world settings, especially in automotive driving scenarios, a full exploration of its utility in practical applications requires implementing the models on device-side, such as on FPGAs, and testing the whole framework in actual deployment scenarios. These aspects are not involved in the current study.
+Secondly, the models trained are relatively small in parameter size compared to pretrained large language models (LLMs) with billions of parameters. Consequently, the potential of self-supervised pretraining could not be fully exploited in our study. The parameter size of the asynchronous encoder is constrained by the requirement for real-time processing of high-temporal-resolution events. We aim to address this limitation in the future by decreasing the per-event computational complexity, thereby enabling the design of larger pretrained models capable of asynchronously processing events in real time.
+
+\section{Complexity analysis}
+
+Each update of the EVA features requires $\mathcal{O}(M)$ computations, where $M$ is the parameter size of the EVA encoder. Therefore, after a sequential length of T, the total MACs is proportional to the input length $T$ and the model size $M$ as $\mathcal{O}(TM)$.
+Here we summarize the complexity of other event-representing methods in Table \ref{tab:appendix-complexity}. For EST, each time a new event arrives, the representations should be recomputed. The complexity is proportional to the number of events involved in the model size $M$, time window $L$, and number of channels of the EST representation $C$. For MatrixLSTM with temporal bins, the complexity is $\mathcal{O}(LM)$, which serves as a synchronous representation. For the Voxel grid, the complexity is $\mathcal{O}(L + HWC)$, and for ERGO, the complexity is $\mathcal{O}(LC+HWC)$.
+
+\begin{table}[h]
+  \centering
+  \caption{Complexity and estimated FLOPs of different representations. We consider a $L=1\times10^5, H=720, W=1280$ event sequence on the 1Mpx dataset.}
+  \label{tab:appendix-complexity}
+  \begin{tabular}{lclc}
+    \toprule
+    Method & Asynchronous & Complexity per Event & Estimated FLOPs per Event \\
+    \midrule
+    EVA-L          & \ding{51} & $\mathcal{O}(M)$           & 1.4 M \\
+    ALERT-Tr. (RM) & \ding{51} & $\mathcal{O}(M)$           & 1.2 M \\
+    EST            &           & $\mathcal{O}(LMC + HWC)$   & 1152 M \\
+    MatrixLSTM     &           & $\mathcal{O}(LMC)$        & $>$ 100 M  \\
+    Voxel grid     &           & $\mathcal{O}(L+HWC)$       & 11 M   \\
+    ERGO-12        &           & $\mathcal{O}(LC+HWC)$      & 11 M \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{LLM usage}
+Large language models (LLMs) are used to improve the writing of the manuscript, including translating languages, correcting grammatical and spelling errors, and improving sentence clarity.

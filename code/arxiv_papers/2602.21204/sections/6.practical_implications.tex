@@ -1,0 +1,94 @@
+\section{Practical Implications}\label{sec:practical_implications}
+
+\begin{table*}[t!]
+\centering
+\caption{
+\textbf{Ablation Trajectory Reducing TTT to Standard Linear Attention.}
+By progressively simplifying complex TTT formulations into standard linear attention (Variant 6), we quantify the contribution of each design component in TTT. Variant 1 achieves the best performance across all three tasks. Variants 2–6 admit parallel implementations. We additionally report the inference throughput of each variant’s TTT layer on the LLM task. † denotes ablations that do not apply, in which case performance matches the preceding variant. * indicates that ViTTT does not use gradient orthogonalization, so we ablate gradient normalization instead.
+}\label{tab:ablation}
+\vspace{-0.6em}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+Alias & Description of TTT Inner-loop Designs & \makecell{Perplexity $\downarrow$\\(LaCT-LLM)} & \makecell{PSNR $\uparrow$\\(LaCT-NVS)} & \makecell{Top-1 Acc$\uparrow$\\(ViTTT)}  & \makecell{Tokens Per Sec$\uparrow$\\(Recurrent Impl.)} & \makecell{Tokens Per Sec$\uparrow$\\(Parallel Impl.)} \\
+\midrule
+Baseline    & LaCT~\cite{zhang2025test} / ViTTT~\cite{han2025vit}             & 16.43          & 25.94          & 79.34\%          & 4.30M  & N/A \\
+Variant 1   & Baseline w/ only update the last layer parameters               & \textbf{15.93} & \textbf{25.97} & \textbf{79.63\%} & 10.60M  & N/A \\
+Variant 2   & Variant 1 w/ remove weight normalization                        & 16.31          & 25.93          & \textbf{79.63\%}\rlap{$^\dagger$}  & 11.02M  & 30.18M  \\
+Variant 3   & Variant 2 w/ multi-layer MLP $\rightarrow$ singel linear layer  & 16.23          & 25.71          & 79.39\%          & 12.95M  & 49.69M  \\
+Variant 4   & Variant 3 w/ remove per-token learnable lr                   & 16.12             & 25.70          & 79.39\%\rlap{$^\dagger$} & 13.31M  & 53.99M \\
+Variant 5   & Variant 4 w/ remove momentum in SGD                          & 15.97             & 25.70\rlap{$^\dagger$} & 79.39\%\rlap{$^\dagger$}  & 14.40M  & 57.28M \\
+Variant 6   & Variant 5 w/ remove gradient orthogonalization               & 16.80             & 25.73          & 79.54\%\rlap{*}         & \textbf{89.67M} & \textbf{124.6M}  \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-0.3em}
+\end{table*}
+
+\begin{figure}[t!]
+\centering
+\includegraphics[width=1.0\columnwidth]{figures/ppl_comparison.pdf}
+\caption{\textbf{Perplexity Metric for Ablation on LaCT-LLM.} Evaluated on 2.5B tokens from the Book-3 dataset.
+\label{fig:ppl_comparison}
+}\label{fig:per_position_ppl}
+\end{figure}
+
+
+Interpreting TTT through the lens of linear attention is not merely a theoretical exercise but yields concrete practical benefits. This perspective reveals a systematic trajectory for reducing complex TTT formulations into linear attention, along which we observe that several commonly adopted design choices, such as per-token learnable learning rates, weight normalization, are not essential to final performance. By clarifying which components are truly valuable and which are unnecessary, this view enables substantial simplification of TTT formulations. Moreover, recognizing TTT as linear attention makes explicit that the seemingly recurrent inner-loop updates admit a parallel formulation, leading to significant efficiency gains in both training and inference. All experiments in this section use the official implementations of LaCT~\cite{zhang2025test} for the LLM and NVS tasks, and ViTTT~\cite{han2025vit} for the image recognition task. Detailed experimental settings are provided in Appendix~\ref{app:setup}.
+
+
+\subsection{Reduce TTT to Linear Attention}\label{sec:ttt_ablation}
+
+Viewing TTT through the lens of linear attention reveals that several design choices that were justified under a storage-and-retrieval interpretation are in fact redundant or optional. This perspective enables a principled ablation path that progressively simplifies complex TTT variants such as LaCT and ViTTT into standard linear attention. Below, we outline this reduction trajectory and analyze the role of each component. The ablation steps are applied \emph{sequentially}: Variant~1 is the Baseline with Step~1 applied, Variant~2 adds Step~2 on top of Variant~1, and so on, so that Variant~6 corresponds to the full reduction from the original TTT formulation to standard linear attention.
+
+\PAR{Step 1. Update only the last-layer parameters.}
+As shown in Theorem~\ref{thm:linearization}, the effective query and key vectors are $\phi_{t+1}(q)$ and $\phi_t(k)$, where $\phi_t(\cdot)\triangleq\phi(\cdot;\Theta_t)$. Updating $\Theta_t$ within the inner loop makes $\phi_t$ a dynamic kernel that is difficult to unroll analytically. If the inner loop instead updates only the final-layer parameter, $\Theta$ remains fixed during TTT, and $\phi(\cdot)\triangleq\phi(\cdot;\Theta)$ becomes a static function with learnable parameters. From the linear-attention perspective, $\phi(\cdot)$ then acts as a learnable kernel function with effective queries and keys given by $\phi(q)$ and $\phi(k)$.
+
+\PAR{Step 2. Remove weight normalization.}
+LaCT applies weight normalization to all learnable parameters ${\Theta_t, W_t}$ after each inner-loop update. After Step~1, normalization on $\Theta_t$ is a no-op since $\Theta_t$ is fixed. Normalizing the final-layer parameter $W_t$, which corresponds to the state in the linear attention view, is therefore equivalent to normalizing the state $S_t$ (see Appendix~\ref{app:weight_normalization}). As such normalization is uncommon in linear attention literature, we remove it for ablation. Notably, after this step the TTT formulation becomes fully parallelizable, as discussed in Section~\ref{sec:parallel_form}.
+
+\PAR{Step 3. Multi-layer MLP $\rightarrow$ single linear layer.}
+Several TTT variants~\cite{han2025vit,behrouz2026titans} employ deeper inner-loop MLPs, but report inconsistent empirical gains. From a linear attention perspective, increasing MLP depth simply induces a more complex kernel function $\phi(\cdot)$ over queries and keys. When $q$ and $k$ already have sufficient representational capacity, this added complexity is unlikely to help. We therefore reduce the multi-layer MLP to a single linear layer, effectively removing $\phi(\cdot)$ altogether. This exposes the true queries and keys as $\hat q = q$ and $\hat k = k$, bringing the formulation closer to basic linear attention.
+
+\PAR{Step 4. Remove per-token learning rates.}
+Many TTT methods~\cite{behrouz2026titans,zhang2025test} introduce a per-token learnable learning rate $\eta_t$. As shown in Section~\ref{sec:example_LaCT}, with Frobenius dot product as inner loss this can be absorbed into the learnable $v_t$, indicating it's functionally redundant. Consistent with our finding, ViTTT empirically finds that a constant learning rate of $1.0$ suffices.
+
+\PAR{Step 5. Remove momentum in SGD.}
+As shown in Theorem~\ref{thm:momentum}, adding momentum to the inner-loop SGD update, as done in LaCT and related methods~\cite{behrouz2026titans}, only alters the effective value $\hat v$, from the instantaneous gradient $g_t(k)$ to a momentum-weighted sum of past gradients. From the linear attention perspective, this corresponds to remixing historical key–value contributions into a single value vector. Since both keys and values are already learnable, this additional mixing is unlikely to provide meaningful benefit, thus we remove momentum for ablation. Notably, for both LaCT and ViTTT, $g_t(k) = -v$ and removing momentum recovers $\hat v = v$, exposing the true value vector.
+
+\PAR{Step 6. Remove gradient orthogonalization.}
+As discussed in Section~\ref{sec:example_LaCT}, LaCT optionally applies gradient orthogonalization $\mathcal{M}(\Delta W)$. Under the linear attention reformulation, this corresponds to applying an operator to the state update $\mathcal{M}(\hat k^\top v)$. We remove this operation for ablation. After this final step, Both LaCT and ViTTT reduce exactly to standard linear attention:
+$
+o = q\!\left(W + \sum_i k_i^\top v_i\right).
+$
+
+\PAR{Results.}
+We progressively apply the above ablations to LaCT on the LLM and NVS tasks, and to ViTTT on the image recognition task, with results summarized in Table~\ref{tab:ablation}. Surprisingly, restricting the inner loop to update only the final MLP layer consistently yields the best overall performance across tasks, suggesting that many of the more complex design choices are unnecessary, or even detrimental. Most other components contribute only marginally to performance, with two notable exceptions: deeper MLPs are beneficial for the NVS task, while gradient orthogonalization improves performance on the LLM task. Overall, reducing the full TTT formulation to a basic linear attention operator (Variant 6) results in only minor performance degradation ($+0.4$ perplexity on LLM and $-0.2$ dB on NVS). For the LLM task, Table~\ref{tab:ablation} reports perplexity at 32k sequence length, with results across other lengths shown in Figure~\ref{fig:ppl_comparison}.
+
+
+
+
+
+
+
+\begin{figure}[t]
+    % \vspace{-0.4em}
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/loss_vs_time.pdf}
+    \caption{
+    \textbf{Training loss vs. wall-clock time on LaCT-LLM.}
+    We compare the original LaCT-TTT with both parallel and recurrent form of Variant 2. 
+    The parallel form achieves a $1.19\times$ end-to-end speedup while maintaining comparable convergence. 
+    }\label{fig:loss_vs_time}
+\end{figure}
+
+\vspace{-0.6em}
+\subsection{Parallel Form of TTT}\label{sec:parallel_form}
+
+Existing TTT variants are typically implemented in a recurrent manner, reflecting their original storage-and-retrieval interpretation. However, as we have shown that TTT can alternatively be viewed as a form of linear attention, a natural question arises: can TTT admit a parallel formulation that enables more efficient implementation? We show that under certain conditions, corresponding to Variants~2–6 in our ablation, such a parallel form indeed exists.
+
+The key insight is that when weight normalization is removed and only the final-layer parameters are updated, the state update becomes associative. In this setting, the kernel function $\phi_t(\cdot)\triangleq\phi(\cdot;\Theta_t)$ is static and independent of sequence history, allowing the recurrence in Theorem~\ref{thm:momentum} to be computed via a parallel prefix scan rather than sequential token-by-token updates.
+
+We implement this parallel formulation for LaCT on the LLM task. As shown in Table~\ref{tab:ablation}, switching from the recurrent to the parallel implementation improves the inference throughput of the TTT layer by up to $4.0\times$ (measured in tokens per second, single batch). Combined with the simplifications from Step~1 and Step~2, this yields a $1.19\times$ end-to-end training speedup without degrading model quality, as shown in Figure~\ref{fig:loss_vs_time}.
+
+We provide the full parallel formulation and a proof of equivalence to the sequential recurrence in Appendix~\ref{app:parallel_form_proof}. In Appendix~\ref{app:non_reducible}, we further show that introducing weight normalization or dynamic kernel functions breaks associativity, thereby preventing parallelization.

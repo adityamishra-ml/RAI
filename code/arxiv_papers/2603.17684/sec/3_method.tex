@@ -1,0 +1,172 @@
+\section{Method}
+\label{sec:intro}
+
+\begin{figure*}[t]
+	\centering
+	\includegraphics[width=1\linewidth]{figs/method.jpg}
+	\caption{
+		Overview of the proposed Anti-Forgetting Sampling Strategy (AFSS) at the $t$-th epoch of training.
+	}
+	\label{fig2}
+\end{figure*}
+The workflow of the Anti-Forgetting Sampling Strategy (AFSS) at epoch $t$ is illustrated in Fig.~\ref{fig2}. Given the learning states inherited from the $(t-1)$-th epoch, AFSS first evaluates the learning sufficiency of each training image using precision and recall, and assigns it to one of three difficulty levels: \textit{easy}, \textit{moderate}, or \textit{hard}.
+Easy images that have already been well learned are involved with minimal frequency and periodically revisited to avoid catastrophic forgetting. Moderate images are involved with a medium frequency while maintaining short-term full coverage, ensuring each image reappears at least once within three epochs. Hard images are kept fully involved throughout training to guarantee sufficient optimization on challenging cases.
+The resulting subset of images is then used to train the YOLO detector at the $t$-th epoch. After training, AFSS updates the learning states of all images, enabling the scheduler to dynamically adjust their involvement in the next epoch.
+\subsection{Learning Sufficiency Metric}
+To assess whether a training image has been sufficiently learned, AFSS introduces a \textbf{learning sufficiency metric} that jointly considers detection precision and recall. In object detection, an image is reliably learned only when the detector can both correctly classify all objects and localize them completely. We therefore define the learning sufficiency of training image $\mathbf{I}_i$ as:
+\begin{equation}
+	\text{Learning sufficiency for } \mathbf{I}_i = \min(P_i, R_i).
+\end{equation}
+where $P_i$ and $R_i$ denote detection precision and recall for $\mathbf{I}_i$. This formulation emphasizes the weaker dimension: an image is regarded as insufficiently learned whenever either classification or localization remains unreliable.
+
+This metric offers several advantages. It reflects task-level learning quality rather than noisy per-iteration losses, aligns directly with the detection objective, and adds almost no computational overhead since modern YOLO detectors already compute these statistics. Overall, it provides a stable, interpretable, and efficient measure of image-level learning progress.
+Based on this criterion, AFSS stratifies images into three difficulty levels according to their sufficiency scores:
+\begin{equation}
+	\label{eq:image-levels}
+	\begin{cases}
+		\text{Easy}, & \text{if } \min(P_i, R_i) > 0.85, \\
+		\text{Moderate}, & \text{if } 0.55 \le \min(P_i, R_i) \le 0.85, \\
+		\text{Hard}, & \text{if } \min(P_i, R_i) < 0.55.
+	\end{cases}
+\end{equation}
+
+Easy images correspond to those the detector already handles confidently.  
+Moderate images exhibit partial stability and still require refinement.  
+Hard images remain challenging, often due to occlusion, or small object size.
+
+For the $t$-th training epoch, AFSS determines the difficulty level of each training image primarily based on its state from the $(t\!-\!1)$-th epoch. 
+AFSS uses the state dictionary $\mathcal{D}_{t-1}$, which records for each image its precision, recall, and last-used epoch from the previous training. 
+According to the learning sufficiency metric, AFSS partitions all training images into three subsets:
+the \textit{easy subset} $\mathcal{D}_{t-1}^1$,
+the \textit{moderate subset} $\mathcal{D}_{t-1}^2$,
+and the \textit{hard subset} $\mathcal{D}_{t-1}^3$.
+
+This categorization forms the basis of the subsequent training schedule. AFSS sparsely revisits easy images to prevent forgetting, maintains balanced involvement for moderate images, and allocates more learning effort to hard images that the detector has not yet mastered.
+
+
+\subsection{Continuous Review}
+To mitigate forgetting without repeatedly updating well-learned data, AFSS introduces a \emph{continuous review mechanism} that revisits only a small portion of easy training images at each epoch. Although these training images exhibit high learning sufficiency, omitting them entirely may cause gradual degradation of previously acquired representations.
+
+At the beginning of the $t$-th epoch , AFSS retrieves the easy-training-image set from the previous state dictionary, denoted as $\mathcal{D}_{t-1}^{1}$. 
+Each record $(\mathbf{I}_i, P_i, R_i, ep_i)$ stores the training image, its precision, recall, and the last epoch in which it appeared.
+Easy training images that have been unused for at least ten epochs are identified as:
+\begin{equation}
+	\mathcal{A}_{\mathrm{f}} = 
+	\left\{\, (\mathbf{I}_i, P_i, R_i, ep_i) \in \mathcal{D}_{t-1}^{1} \mid t - 1 - ep_i \ge 10 \,\right\}.
+\end{equation}
+
+AFSS constructs the easy-training-image subset for the current epoch through a two-stage process controlled by $E_1$ and $E_2$.
+First, $E_1$ long-unseen training images are sampled from $\mathcal{A}_{\mathrm{f}}$ to form the \emph{forced-review set}:
+\begin{equation}
+	\mathcal{A}_{\mathrm{f}}' = \texttt{randsample}(\mathcal{A}_{\mathrm{f}},\, E_1),
+\end{equation}
+These training images are deliberately reintroduced to prevent the detector from forgetting previously mastered but long-unused cases. 
+Thus, $E_1$ controls the \emph{strength of the anti-forgetting effect}.
+
+Next, after excluding the forced-review images from the easy pool, AFSS selects $E_2$ training images from the remaining easy set to maintain diversity:
+\begin{equation}
+	\mathcal{A}_{\mathrm{r}} = 
+	\texttt{randsample}\left(\mathcal{D}_{t-1}^{1} \setminus \mathcal{A}_{\mathrm{f}}',\, E_2\right),
+\end{equation}
+where the set difference $\mathcal{D}_{t-1}^{1} \setminus \mathcal{A}_{\mathrm{f}}'$ denotes the remaining easy training images after removing those already selected for forced review. 
+Hence, $E_2$ determines the \emph{diversity level} of easy-image exposure.
+
+The final easy-training-image subset for the $t$-th epoch  is 
+$\mathcal{A}_{\mathrm{f}}' \cup \mathcal{A}_{\mathrm{r}}$. AFSS further enforces the scheduling constraints:
+\begin{equation}
+	E_1 + E_2 = 0.02 \times |\mathcal{D}_{t-1}^{1}|,\quad 
+	E_1 \le 0.5 \times 0.02 \times |\mathcal{D}_{t-1}^{1}|.
+\end{equation}
+
+These constraints ensure that only $2\%$ of easy training images participate in each epoch, and no more than half of them originate from forced-review instances. The forced-review subset preserves long-term knowledge by periodically revisiting long-unseen training images, while the random subset provides lightweight variability that enhances robustness. Together, they form an efficient and stable rehearsal mechanism that mitigates forgetting, stabilizes optimization, and avoids redundant computation.
+\subsection{Short-Term Coverage}
+Given the moderate training image set $\mathcal{D}_{t-1}^{2}$ stored in the previous state dictionary, AFSS tracks the most recent training epoch of each image using its recorded value $ep_i$. During epoch $t$, the moderate training images that have not been used for two consecutive epochs form the \textit{forced coverage subset}:
+\begin{equation}
+	\mathcal{B}_{\mathrm{f}}
+	= \left\{
+	(\mathbf{I}_i, P_i, R_i, ep_i) \in \mathcal{D}_{t-1}^{2}
+	\,\middle|\,
+	t - 1 - ep_i \ge 3
+	\right\}.
+	\label{eq:bf}
+\end{equation}
+These images are given priority in order to prevent forgetting where prediction confidence remains unstable and to maintain proper alignment between feature representations and category boundaries.
+
+To preserve distributional diversity, AFSS expands this forced coverage subset by selecting additional moderate training images uniformly at random from the remaining pool. The complementary random subset is defined as:
+\begin{equation}
+	\mathcal{B}_{\mathrm{r}}
+	= \texttt{randsample}\!\left(
+	\mathcal{D}_{t-1}^{2} \setminus \mathcal{B}_{\mathrm{f}},\,
+	M_1
+	\right),
+	\label{eq:br}
+\end{equation}
+where the required number of additional images is:
+\begin{equation}
+	M_1 = 
+	0.4\left| \mathcal{D}_{t-1}^{2} \right|
+	-
+	\left| \mathcal{B}_{\mathrm{f}} \right|.
+	\label{eq:m1}
+\end{equation}
+
+The final moderate training image set used in epoch $t$ is given by:
+\begin{equation}
+	\mathcal{B}_{\mathrm{f}} \cup \mathcal{B}_{\mathrm{r}}.
+	\label{eq:mt}
+\end{equation}
+This construction ensures that every moderate training image is revisited within a short temporal window. The forced coverage subset prevents forgetting, while the random subset guarantees sufficient variation in each epoch. Together, they form an efficient and robust self-regularization mechanism that stabilizes the optimization of moderate cases without incurring excessive training cost.
+\subsection{State Update}
+After the $t$-th epoch, AFSS updates the state dictionary to reflect the detector's current learning status and image usage. The dictionary from the previous epoch is:
+\begin{equation}
+	\mathcal{D}_{t-1}
+	= \{\, (\mathbf{I}_i, P_i, R_i, ep_i) \,\}_{i=1}^{K},
+\end{equation}
+where $\mathbf{I}_i$ is the $i$-th training image, $P_i$ and $R_i$ denote its precision and recall, and $ep_i$ is the last epoch in which the image was used. After the $t$-th epoch, AFSS generates the updated dictionary:
+\begin{equation}
+	\mathcal{D}_{t}
+	= \{\, (\mathbf{I}_i, P_i', R_i', ep_i') 
+	\mid 
+	(\mathbf{I}_i, P_i, R_i, ep_i) \in \mathcal{D}_{t-1} \,\}.
+\end{equation}
+
+To reduce redundant evaluation, AFSS refreshes precision and recall every five epochs after warm-up. When $(t - \tau) \bmod 5 = 0$,
+the performance of each image is updated as:
+\begin{equation}
+	(P_i', R_i')
+	= \bigl(
+	\text{Prec}(f_{\phi_t}(\mathbf{I}_i)),\,
+	\text{Rec}(f_{\phi_t}(\mathbf{I}_i))
+	\bigr),
+\end{equation}
+otherwise the previous values are retained:
+\begin{equation}
+	(P_i', R_i') = (P_i, R_i).
+\end{equation}
+
+AFSS also updates image usage. Let $\Omega$ denote all training images selected during the $t$-th epoch. For any image in $\Omega$, its usage epoch becomes:
+\begin{equation}
+	ep_i' =
+	\begin{cases}
+		t, & (\mathbf{I}_i, P_i, R_i, ep_i) \in \Omega, \\
+		ep_i, & \text{otherwise}.
+	\end{cases}
+\end{equation}
+
+The set $\Omega$ is formed by the three AFSS components:
+\begin{equation}
+	\Omega 
+	= (\mathcal{A}_{t}' \cup \mathcal{A}_{\mathrm{r}})
+	\cup 
+	(\mathcal{B}_{\mathrm{f}} \cup \mathcal{B}_{\mathrm{r}})
+	\cup 
+	\mathcal{D}_{t-1}^{3},
+	\qquad
+	|\Omega| < K.
+\end{equation}
+
+Finally, the updated dictionary is propagated to the next epoch.
+This continuous update provides AFSS with stable learning-state estimates and accurate usage history, enabling adaptive image scheduling across training.
+
+
+

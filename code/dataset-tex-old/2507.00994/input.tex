@@ -1,0 +1,844 @@
+% paper_id: 2507.00994
+% compute information is masked as [REDACTED]
+\title{Should We Still Pretrain Encoders with Masked Language Modeling?}
+
+\begin{abstract} While encoder pretraining has traditionally relied on Masked Language Modeling (MLM), recent evidence suggests that decoder models pretrained with Causal Language Modeling (CLM) can be effectively repurposed as encoders, often surpassing traditional encoders on text representation benchmarks. However, it remains unclear whether these gains reflect an inherent advantage of the CLM approach or arise from confounding factors such as model and data scale. In this paper, we address this question through a series of large-scale, carefully controlled pretraining ablations, training a total of 38 models ranging from 210 million to 1 billion parameters, and conducting over 15,000 fine-tuning and evaluation runs. We find that while training with MLM generally yields better performance across text representation tasks, CLM-trained models are more data-efficient and demonstrate improved fine-tuning stability.  Moreover, we demonstrate that this strategy becomes more appealing  when initializing from readily available pretrained CLM models, reducing the computational burden needed to train best-in-class encoder models.
+\end{abstract}
+
+\section{Introduction}
+
+ Traditionally, these representations are learned with encoders pretrained solely with Masked Language Modeling (MLM) \citep{bert}. More recently, however, decoder models pretrained with Causal Language Modeling (CLM) and later adapted with MLM have challenged the MLM-only paradigm~\citep{llm2vec}, achieving state-of-the-art results on the Massive Text Embedding Benchmark (MTEB) \citep{mteb, mmteb}.
+Yet, these results have so far only been observed on models that are significantly larger than typical encoders and trained on substantially more data~\citep{nvembed,sfrmistral,linqembedmistral,gritlm}. As a result, it remains unclear whether the success of this training paradigm stems from CLM, or merely from increased scale.
+
+\footnotetext[1]{\url{https://hf.co/MLMvsCLM}}
+\footnotetext[2]{\url{https://github.com/Nicolas-BZRD/EuroBERT/tree/MLM_vs_CLM}}
+\footnotetext[3]{\url{https://github.com/artefactory/EncodEval/tree/MLM_vs_CLM}}
+\setcounter{footnote}{3}
+
+ We compare models with equal architecture and size, trained on an equal amount of data, and evaluate them on an extensive range of text representation tasks. We start by comparing pretraining exclusively with either approach, and then investigate a two-stage pretraining alternative, where CLM and MLM are applied sequentially. Additionally, leveraging existing pretrained models, we investigate a continued pretraining setup, where training starts from models initially trained with either MLM or CLM and is then extended with MLM for a portion of the pretraining steps. In total, we train 38 models ranging from 210 million to 1 billion parameters and conduct over 15,000 fine-tuning and evaluation runs to ensure fair design comparisons, amounting to [REDACTED]. These large-scale experiments show that:
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item Although CLM training delivers strong performance on certain tasks and demonstrates good data efficiency and fine-tuning stability, MLM remains essential for achieving robust performance across all tasks, underscoring that bidirectional training remains essential (\autoref{sec:preliminary}).
+    \item When pretraining a model from scratch, a two-stage protocol that first applies CLM followed by MLM offers a data-efficient way to build strong text representations, effectively combining the strengths of both paradigms (\autoref{sec:pfs}).
+    \item In a continued pretraining setting, adapting a CLM-pretrained model with MLM proves more effective than continuing MLM training from an MLM-pretrained model. This result suggests that leveraging widely pretrained decoder models is currently the best approach to obtain a strong encoder model (\autoref{sec:cpt}).
+\end{itemize}
+
+To facilitate reproducibility and support future research, we release all pretrained model checkpoints,\footnotemark[1] together with the corresponding training\footnotemark[2] and evaluation codebases.\footnotemark[3]
+
+\section{Experimental Setup}
+\label{sec:xp_setup}
+
+\begin{figure}
+\caption{Experimental setup overview and key results on sequence classification (610M model size, 40\% MLM ratio). The upper plot shows SC downstream performance as a function of the CLM-to-MLM step ratio during pretraining. The lower plot illustrates the effect of applying MLM CPT to models initially trained with either MLM or CLM (Base).}
+\end{figure}
+
+In this section, we describe our controlled experimental setup, covering model architectures, pretraining and fine-tuning protocols, as summarized in \autoref{fig:xp_setup}.
+
+\paragraph{Models.}
+The model architectures closely follow those of the EuroBERT models \citep{eurobert}, with sizes of 210M, 610M, and 1B parameters. All models use a maximum context length of 2,048 tokens and a RoPE $\theta$ value of 10,000.\footnote{Additional details on the model architectures can be found in \autoref{apd:training_details}.}
+
+\paragraph{Pretraining data.}
+Models are trained on unique English tokens from the FineWeb-Edu dataset \citep{finewebedu}, which is known for supporting efficient model training. To ensure fair comparison across model configurations and training setups, all models are exposed to the same sequence of samples during training.
+
+\paragraph{Pretraining paradigms.}
+Models are trained using one of 3 approaches:
+
+\begin{enumerate}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{CLM} employs next-token prediction, where each token is generated autoregressively using a causal attention mask. Given an input sequence $\mathbf{x} = (x_1, x_2, \ldots, x_T)$, the training objective is to minimize the negative log-likelihood:
+
+    \begin{equation}
+    \mathcal{L}_{\text{CLM}}(\mathbf{x}) = -\sum_{t=1}^{T} \log p_{\theta_{\rightarrow}}(x_t \mid x_1, \ldots, x_{t-1}),
+    \end{equation}
+
+    where $p_{\theta_{\rightarrow}}(\cdot \mid \cdot)$ denotes the model’s predicted distribution over the vocabulary conditioned on the preceding tokens under the causal attention mask.
+
+    \item \textbf{MLM} randomly masks a subset of tokens and trains the model to reconstruct them using a bidirectional attention mask. The sequence-level training objective is given by:
+
+    \begin{equation}
+    \mathcal{L}_{\text{MLM}}(\mathbf{x}) = -\sum_{i \in \mathcal{M}} \log p_{\theta_{\leftrightarrow}}\!\left(x_i \mid \mathbf{x}_{\mathcal{M}}\right),
+    \end{equation}
+
+    where $p_{\theta_{\leftrightarrow}}(\cdot \mid \cdot)$ denotes the model’s predicted distribution under a bidirectional attention mask, $\mathcal{M} \subset \{1, \ldots, T\}$ specifies the indices of the masked tokens, and $\mathbf{x}_{\mathcal{M}}$ is the input sequence with the corresponding tokens replaced by special placeholders.\footnote{For example, if $T = 5$ and $\mathcal{M} = \{1, 3\}$, then $\mathbf{x}_{\mathcal{M}} = (\text{[mask]}, x_2, \text{[mask]}, x_4, x_5)$.} In practice, tokens are masked uniformly and independently, each with probability $p_{\text{mask}}$. In our experiments, we consider $p_{\text{mask}} \in \{20\%, 30\%, 40\%, 50\%\}$.
+
+    \item Finally, \textbf{CLM+MLM} sequentially combines the former approaches in a two-stage setup, where CLM pretraining is performed first, followed by MLM.
+
+\end{enumerate}
+
+\paragraph{Pretraining hyperparameters.}
+Pretraining is performed with a per-device batch size of 12 samples across [REDACTED], yielding an effective batch size of 2,373,120 tokens.\footnote{Inputs consist of variable-length sequences ranging from 12 tokens up to the maximum of 2,048.} We employ a Warmup-Stable-Decay (WSD) learning rate schedule: a 2,000-step warmup phase, followed by 38,000 steps with a constant learning rate  of $5×10^{-4}$,\footnote{The optimal learning rate was selected from the range $1 × 10^{-4}$ to $2×10^{-3}$ based on experiments using 10\% of the training data.} ending with a 2,000-step linear decay phase, for a total of 42,000 training steps.
+
+\paragraph{Pretraining setups.}
+We consider two pretraining setups reflecting common real-world scenarios: training a model from scratch and continuing training from an existing model.
+
+\begin{enumerate}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{Pretraining From Scratch (PFS)}. Models are trained from random initialization for a fixed number of steps using one of 3 approaches: CLM, MLM, or sequential CLM+MLM. For CLM and MLM, a standard WSD learning rate scheduler is applied. For CLM+MLM models, training is first performed with CLM, and then resumed with MLM from CLM checkpoints that have not undergone learning rate decay.
+    \item \textbf{Continued PreTraining (CPT)}. Training is initialized from models pretrained using either CLM or MLM and is then continued with MLM. In contrast to the PFS setup, the pretrained models used for CPT have already undergone learning rate decay during their initial training phase, reflecting real-world constraints and continued training practices. Another key difference is that CPT starts from checkpoints where the loss has already converged, whereas in PFS, the paradigm switch typically occurs while gradient norms are still large and learning is active.
+\end{enumerate}
+
+\paragraph{Fine-tuning tasks and datasets.}
+We evaluate all models across a broad range of text representation tasks, focusing on 4 key categories commonly used in real-world applications. For Sequence Classification (SC), we use SST-2 \citep{sst2}, MNLI \citep{mnli}, and QQP \citep{qqp}. For Token Classification (TC), we evaluate on the English subsets of CoNLL \citep{conll}, OntoNotes \citep{ontonotes}, and UNER \citep{uner}. Question Answering (QA) is assessed using SQuAD \citep{squad}, SQuAD-v2 \citep{squadv2}, and ReCoRD \citep{superglue}. For Information Retrieval (IR), we use MS MARCO \citep{msmarco}, NQ \citep{nq}, and the English subset of MLDR \citep{mldr} for long-context evaluation.\footnote{Further details are provided in \autoref{apd:eval_details}.}
+
+\paragraph{Fine-tuning protocol.}
+To ensure a fair comparison, all models are fine-tuned using a consistent protocol. Each model is trained for up to 1,000 steps or one full epoch, whichever comes first, using a batch size of 32. To account for differences in model architecture and task requirements, we perform a grid search over 6 learning rates ($1\times 10^{-5}$, $2\times 10^{-5}$, $5\times 10^{-5}$, $1\times 10^{-4}$, $2\times 10^{-4}$, and $5\times 10^{-4}$) for each model-dataset pair, with 10\% warmup followed by linear decay. The learning rate yielding the best validation performance is selected. Fine-tuning employs bidirectional attention mask with task-specific loss functions: for SC, we use cross-entropy on mean-pooled token embeddings; TC and QA are trained using token-level cross-entropy; and for IR, we rely on the InfoNCE loss \citep{infonce} with in-batch negatives, using mean pooling. To account for the fine-tuning instability commonly observed in BERT-style models for representation learning \citep{bert, ftinst1, ftinst2, ftinst3}, the entire procedure is repeated across 5 random seeds. Fine-tuning is conducted on the in-domain training set, except for NQ and MLDR, for which training is performed on MS MARCO.
+
+\paragraph{Evaluation metrics.}
+SC is assessed with accuracy, TC and QA with F1 score, and IR with NDCG@10. We report results averaged across seeds, along with 95\% confidence intervals.
+
+\paragraph{Infrastructure.}
+All pretraining and fine-tuning experiments are carried out on [REDACTED] provided by the Adastra [REDACTED], using the AMD-optimized EuroBERT codebase \citep{eurobert}. Pretraining runs are executed on 24 nodes with [REDACTED] each ([REDACTED] total), while fine-tuning is carried out on [REDACTED].
+
+\paragraph{Experimental scale.}
+Drawing reliable conclusions about model design choices typically requires scaling up and repeating experiments, as statistically sound results often require a large number of runs and sufficient training to reach minimal convergence \citep{chinchilla}. We therefore carefully design our experiments to ensure robust and well-supported findings. The default pretraining setup uses 100B tokens, which corresponds to 5 times the optimal data budget proposed by \citet{chinchilla} for decoder models in the 1B-parameter range. The total compute budget amounts to [REDACTED], broken down as follows:
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{Base pretraining} includes all 3 model sizes (210M, 610M, and 1B), trained with both CLM and MLM. For MLM, 4 masking ratios (20\%, 30\%, 40\%, and 50\%) are explored, resulting in a total of 15 models, each trained for 42,000 steps (100B tokens), and accounting for [REDACTED].
+    \item \textbf{PFS experiments} explore various CLM-to-MLM step ratios (0\%-100\%, 25\%-75\%, 50\%-50\%, 75\%-25\%, and 100\%-0\%) across 3 training lengths (12,000, 22,000, and 42,000 steps), focusing on the 610M model size with a 40\% masking ratio for MLM. This setup is also used to evaluate the effect of masking ratio on models pretrained with CLM followed by MLM. To minimize redundant computation, we reuse checkpoints from the base pretraining runs whenever possible, applying learning rate decay only during the final 2,000 steps. In total, these runs result in 17 new models and account for 120,000 additional training steps and [REDACTED].
+    \item \textbf{CPT experiments} are performed on 610M models with a 40\% masking ratio and varying training lengths (2,000, 12,000, and 22,000 steps) applied to both CLM- and MLM-pretrained models. To avoid redundant computation, training is resumed from shared checkpoints whenever possible. These runs yield 6 new models, totaling 26,000 training steps and [REDACTED].
+    \item \textbf{Model evaluation} involves fine-tuning 50 model checkpoints in total, including 38 final pretrained checkpoints and 12 intermediate ones. Each model is fine-tuned on 12 datasets, across 6 learning rates and 5 random seeds, resulting in 15,120 fine-tuning runs which total [REDACTED]. Allocating substantial compute to the evaluation phase is particularly important in representation learning, where fine-tuning can exhibit high variance and instability \citep{bert, ftinst1, ftinst2, ftinst3}.
+\end{itemize}
+
+\section{Pretraining with CLM or MLM}
+\label{sec:preliminary}
+
+\begin{figure}
+\caption{Downstream performance of MLM and CLM pretraining, averaged across tasks and reported for all model sizes. For MLM, results are given for a 40\% masking ratio.}
+\end{figure}
+
+\begin{figure}
+\caption{MLM downstream performance across different masking ratios for all model sizes.}
+\end{figure}
+
+\begin{figure}
+\caption{Downstream performance with respect to pretraining steps for CLM and MLM. Results are reported for 610M models,  with a 40\% masking ratio for MLM.}
+\end{figure}
+
+\begin{figure}
+\caption{Impact of the fine-tuning learning rate on MLM- vs. CLM-pretrained models. Error bars indicate the standard deviation of metric scores across all seeds and learning rates between $10^{-5}$ and $10^{-4}$. Results are shown for 610M-parameter models, with a 40\% masking ratio for MLM.}
+\end{figure}
+
+This section presents preliminary results comparing MLM and CLM pretraining in terms of downstream performance, data efficiency, and training and fine-tuning stability.
+
+\paragraph{MLM generally outperforms CLM on text representation tasks.}
+Bidirectional attention during pretraining tends to enhance representation quality on downstream tasks (\autoref{fig:clm_vs_mlm}). The performance gap between models trained with MLM and those trained with CLM is especially noticeable on SC and QA tasks, and remains consistent across model sizes. The largest discrepancy is observed on QA, which appears particularly sensitive to the absence of bidirectional attention during pretraining. Interestingly, some task-specific trends emerge: for instance, the MLM-to-CLM gap widens with increasing model size on SC, but narrows on IR.
+
+\paragraph{There is no universally optimal masking ratio.}
+The masking ratio is a key design choice when pretraining models with MLM. As shown in \autoref{fig:mlm_mask_ratios}, there is no single best ratio, as it depends on both model size and downstream task, making MLM pretraining a delicate balance. Larger models tend to benefit from higher masking ratios, consistent with prior findings from \cite{shouldyoumask}. Across tasks, IR datasets consistently prefer higher masking ratios regardless of model size. In contrast, for token-level tasks such as TC and QA, smaller models perform better with lower masking ratios. For larger models (610M and 1B), the performance curves exhibit a U-shape, indicating improved performance at both low and high masking ratios.\footnote{Additional results in \autoref{apd:detailed_results} further highlight the influence of masking ratio, showing substantial variation even among datasets within the same task category.}\footnote{In some configurations, we observe smaller models outperforming larger ones on average (e.g., the 210M model surpassing the 610M model on TC). Such behavior can arise from inherent pretraining variance \citep{llama3,qwen3} and, in this case, results in no statistically significant differences.} To reduce computational overhead, subsequent experiments report results on 610M models trained with a 40\% masking ratio for MLM, which provides a strong overall compromise across tasks.
+
+\paragraph{CLM models can perform competitively.}
+Interestingly, although CLM-pretrained models typically underperform on SC and QA tasks, they achieve solid results on IR, with the gap to MLM models narrowing as model size increases. On TC, they consistently match MLM models and even outperform them by a substantial margin at the 610M scale (\autoref{fig:clm_vs_mlm}).\footnote{Intuitively, this behavior may stem from the nature of token-level tasks, which rely less on bidirectionally informed context to identify named entities or word types than SC, IR, or QA, which depend more heavily on broader contextual understanding. This hypothesis could be validated through further research.} This suggests that causal pretraining can produce strong token-level representations, highlighting its potential despite the absence of bidirectional context.
+
+\paragraph{CLM is more data-efficient than MLM in the early stages of training.}
+As shown in \autoref{fig:data_efficiency_clm_vs_mlm}, CLM consistently outperforms MLM in downstream performance during the early stages of training (up to step 10,000 for SC and QA, 20,000 for IR, and even until the end for TC). However, as training progresses, MLM models tend to catch up and often surpass CLM, while CLM shows more limited gains in later steps. This suggests that although CLM saturates earlier, it enables more efficient representation learning in fewer steps. Notably, this makes CLM an appealing option for data-scarce scenarios, such as pretraining on low-resource languages, or simply as a warmup stage before MLM-based encoder training.
+
+\paragraph{CLM-based pretraining improves fine-tuning stability.}
+A key challenge in fine-tuning models for text representation tasks is selecting optimal hyperparameters, particularly the learning rate, which can be sensitive to factors like model size, task type, or dataset scale, making exhaustive grid searches computationally expensive. As shown in \autoref{fig:lr_impact_mlm_vs_clm}, models pretrained with CLM demonstrate lower sensitivity to learning rate choices than those pretrained with MLM. This indicates that CLM pretraining provides a more stable initialization for fine-tuning, facilitating more reliable performance and reducing the need for extensive hyperparameter tuning.
+
+\section{Two-Stage CLM+MLM Pretraining}
+\label{sec:pfs}
+
+\begin{figure}
+\caption{Impact of two-stage CLM+MLM pretraining on downstream performance under different training budgets (12,000, 22,000, and 42,000 steps). The x-axis shows the percentage of CLM steps allocated in the first phase. Experiments are conducted on 610M models, with a 40\% masking ratio during MLM training.}
+\end{figure}
+
+\begin{figure}
+\caption{Comparison of downstream performance variability across different masking ratios (20\%, 30\%, 40\%, 50\%) for CLM and CLM+MLM pretraining configurations. Error bars indicate the standard deviation across fine-tuning seeds and masking ratios. Results are reported for 610M models, using 42,000 training steps for MLM and a schedule of 40,000 CLM steps followed by 2,000 MLM steps for CLM+MLM.}
+\end{figure}
+
+Building on \autoref{sec:preliminary}, which highlights clear advantages of CLM over MLM in terms of token-level representation quality, data efficiency, and training stability, we investigate the benefits of applying CLM and MLM sequentially during pretraining. We focus on the PFS setting, where a single learning rate scheduler is used, and evaluate this approach under fixed compute budgets of 12,000, 22,000, and 42,000 training steps, using different splits: 100\% CLM, 25\%-75\%, 50\%-50\%, 75\%-25\%, and 100\% MLM. To keep computation costs manageable, we focus on the 610M model scale and use a fixed masking ratio of 40\%.
+
+\paragraph{Under fixed compute constraints, starting pretraining with CLM and continuing with MLM yields better results than pure MLM.}  These findings confirm the benefits of CLM pretraining for learning strong text representations and showcase the synergies it provides when combined sequentially with MLM training.
+
+\paragraph{CLM-based models exhibit lower sensitivity to masking ratio.}
+As shown in \autoref{fig:masking_impact_mlm_vs_clm}, adapted CLM models show less variation in performance across different masking ratios compared to fully MLM-trained models. Initial CLM pretraining appears to stabilize model performance, making adaptation more robust to masking ratio choices.
+
+\section{Continued Pretraining from CLM and MLM Models}
+\label{sec:cpt}
+
+\begin{figure}
+\caption{Impact of performing CPT on either CLM- or MLM-pretrained models (denoted as Base). CPT is conducted with MLM for 22,000 steps on 610M models with a 40\% masking ratio, following 42,000 steps of initial pretraining.}
+\end{figure}
+
+\begin{figure}
+\caption{Downstream performance as a function of CPT length for CLM- and MLM-pretrained models, reported for settings of 2,000, 12,000, and 22,000 training steps. Experiments use 610M models with a 40\% MLM ratio.}
+\end{figure}
+
+In this section, we focus on the CPT setting, starting from equally sized CLM and MLM models pretrained on the same data (100B tokens in total). The key question is whether it is more beneficial to allocate additional compute to applying MLM CPT to a CLM model or to further train an MLM model. We consider 3 CPT budgets: 2,000, 12,000, and 22,000 steps, and focus on the 610M model scale with a 40\% masking ratio to keep computational costs manageable.
+
+\paragraph{MLM CPT on a CLM-pretrained model outperforms MLM-only training.}
+As shown in \autoref{fig:mlm_vs_clm+mlm}, the MLM-adapted CLM model consistently achieves superior downstream performance. On TC, where CLM-only models were already strong, performance is maintained and the gap to MLM remains. For QA and IR, the gap is effectively closed, while for SC, the MLM-adapted CLM model significantly outperforms the MLM-only model.
+
+\paragraph{Fewer CPT steps already show strong performance.}
+Interestingly, we observe that it is not necessary to run as many as 22,000 CPT steps to achieve comparable performance between MLM and adapted CLM. As early as 12,000 steps, the results are already strong and broadly match those of MLM-only CPT (\autoref{fig:mlm_vs_clm+mlm_cpt_length+mlm}), with better results on TC and IR, comparable performance on SC, and nearly on par on QA. In terms of trends, applying MLM CPT on a CLM model also appears more promising, showing a steeper improvement curve toward the end, while MLM-only training seems to plateau (particularly noticeable on SC).
+
+\section{Limitations and Future Work}
+
+Our study deliberately focuses on a targeted set of parameters, namely learning objective, model size, training setup, data budget, and masking ratio. As in large-scale studies such as \citep{kaplan2020scaling, chinchilla}, this required fixing several other parameters, including the model architecture, tokenizer, language, and training mixture. While these factors are certainly of interest, varying them would introduce significant computational overhead, making them difficult to incorporate into our current scope. We therefore view them as a promising direction for future work, including extensions to multilingual settings or to additional modalities such as vision-language.
+
+Additionally, although we provide insights into scaling behaviors with respect to both model size and data budget, we constrained these dimensions to 1B parameters and 100B training tokens. This allowed us to keep compute costs manageable while still exploring a broad range of design parameters. While 100B tokens correspond to roughly five times the compute-optimal budget suggested by \citet{chinchilla} for 1B-parameter decoder models, and most pre-trained encoders in the literature remain below the 1B scale \citep{bert, roberta, deberta, modernbert}, we still view pushing beyond these limits as an important direction for future work, as many top entries in the MTEB benchmark \citep{mteb, mmteb} frequently exceed the 1B-parameter range \citep{qwen3embedding, nemotronembed}. Exploring more sophisticated training curricula also appears promising for improving downstream performance, for instance, alternating CLM and MLM objectives multiple times throughout pretraining.
+
+In a similar spirit, our study focuses on the extensive evaluation of pre-trained models and deliberately does not include contrastive post-training for zero-shot retrieval. Applying such post-training across a large number of training configurations would have incurred substantial computational costs and could have introduced additional confounding factors that require careful control \citep{xiong2020approximate, qu2021rocketqa, wang2022text, mohr2024multi, mldr, sturua2409jina}. While this lies outside the scope of the present work, exploring contrastive post-training would be a valuable way to complement and extend our findings.
+
+Finally, several observations emerged throughout the paper that appear intriguing but fall outside the current scope of our study. Future work could, for example, further investigate the relationship between masking ratio and downstream performance across tasks. This includes providing deeper insights into patterns such as the U-shaped curve observed in \autoref{fig:mlm_mask_ratios} for TC on the 610M and 1B models, in contrast with the monotonic trend observed for IR. More broadly, gaining a deeper understanding of how pretraining learning objectives transfer to different downstream tasks remains an interesting yet largely unexplored direction with substantial promise.
+
+\section*{Reproducibility Statement}
+
+We have made every effort to ensure that our experiments are reproducible. All pretraining and evaluation experiments are described in detail in the paper, including model architectures, training objectives, data sources, and hyperparameter settings. To facilitate replication, we release all project artifacts, including pretrained models, training scripts, and evaluation code.
+
+\appendix
+
+\section{Training Setup Details}
+\label{apd:training_details}
+
+This appendix provides additional information on the training parameters used in this study. \autoref{tab:training_params} outlines both the architectural configurations and training settings.
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model Size} & \textbf{210M} & \textbf{610M} & \textbf{1B} \\
+\midrule
+\multicolumn{4}{c}{\textbf{Architecture}} \\
+\noalign{\vskip 0.5ex} \cdashline{1-4}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+Layers & 12 & 26 & 28 \\
+Embedding Dimension & 768 & 1,152 & 1,728 \\
+FFN Dimension & 3,072 & 4,096 & 5,120 \\
+Attention Heads & 12 & 18 & 18 \\
+Key/Value Heads & 12 & 6 & 6 \\
+Layer Normalization & \multicolumn{3}{c}{RMSNorm} \\
+RMSNorm $\epsilon$ & \multicolumn{3}{c}{$1 \times 10^{-5}$} \\
+Activation Function & \multicolumn{3}{c}{SwiGLU} \\
+Maximum Context Length & \multicolumn{3}{c}{2,048} \\
+Positional Embeddings & \multicolumn{3}{c}{RoPE} \\
+RoPE $\theta$ & \multicolumn{3}{c}{10,000} \\
+Tokenizer & \multicolumn{3}{c}{LLaMA 3} \\
+Vocabulary Size & \multicolumn{3}{c}{128,256} \\
+\midrule
+\multicolumn{4}{c}{\textbf{Training}} \\
+\noalign{\vskip 0.5ex} \cdashline{1-4}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+Weight Initialisation & \multicolumn{3}{c}{$\mathcal{N}(\mu=0, \sigma^2=0.2)$} \\
+Learning Rate & \multicolumn{3}{c}{$5 \times 10^{-4}$} \\
+Scheduler & \multicolumn{3}{c}{WSD (linear decay)} \\
+Warmup Steps & \multicolumn{3}{c}{2,000} \\
+Decay Steps & \multicolumn{3}{c}{5\%} \\
+Optimizer & \multicolumn{3}{c}{AdamW} \\
+Adam $\beta_1$ & \multicolumn{3}{c}{0.9} \\
+Adam $\beta_2$ & \multicolumn{3}{c}{0.95} \\
+Adam $\epsilon$ & \multicolumn{3}{c}{$1 \times 10^{-5}$} \\
+Weight Decay & \multicolumn{3}{c}{0.1} \\
+Gradient Clipping Norm & \multicolumn{3}{c}{1.0} \\
+Per-[REDACTED] Batch Size & \multicolumn{3}{c}{12} \\
+Gradient Accumulation Steps & \multicolumn{3}{c}{1} \\
+GPUs & [REDACTED] \\
+Tokens/Step & \multicolumn{3}{c}{2,359,296} \\
+\bottomrule
+\end{tabular}
+
+\caption{Architecture and training settings for the 3 model sizes under consideration.}
+\label{tab:training_params}
+\end{table}
+
+\section{Details on Evaluation Datasets}
+\label{apd:eval_details}
+
+This appendix offers additional details on the datasets used for evaluation.
+
+\textbf{SC datasets:}
+
+All SC datasets are sourced from the GLUE \citep{glue} benchmark.
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{MNLI} \citep{mnli} --- MNLI is a large-scale benchmark for natural language inference, where each example pairs a premise with a hypothesis, and the task is to determine whether the hypothesis is entailed by, contradicts, or is neutral with respect to the premise. Since the test set is not publicly available, we report results on the validation set and reserve 5\% of the training data for validation. We evaluate using the matched subset, which reflects in-domain performance.
+    \item \textbf{QQP} \citep{qqp} --- Binary classification dataset from Quora that asks whether a pair of questions are semantically equivalent. Similarly to MNLI, we report results on the validation set and reserve 5\% of the training data for validation.
+    \item \textbf{SST-2} \citep{sst2} --- Sentiment classification dataset consisting of movie review sentences. Each sentence is labeled as expressing either a positive or negative sentiment. We report results on the validation set and reserve 5\% of the training data for validation.
+\end{itemize}
+
+\textbf{TC datasets:}
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{CoNLL} \citep{conll} --- NER dataset comprising English and German newswire text, annotated with 4 entity types: person, organization, location, and miscellaneous. In this work, we use only the English portion.
+    \item \textbf{OntoNotes} \citep{ontonotes} --- A large-scale dataset for NER and other NLP tasks, spanning diverse genres including newswire, broadcast news, and conversational speech in both English and Chinese. For this study, we focus on the English portion and evaluate on named entity spans.
+    \item \textbf{UNER} \citep{uner} --- Multilingual NER dataset based on Wikipedia and Wikidata annotations. For this work, we use only the English subset.
+\end{itemize}
+
+\textbf{QA datasets:}
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{ReCoRD} \citep{superglue} --- Challenging extractive QA dataset that tests commonsense reasoning by requiring models to select entities from a passage to answer cloze-style questions. Since the test set is not publicly available, we report results on the validation set and reserve 5\% of the training data for validation.
+    \item \textbf{SQuAD} \citep{squad} --- Benchmark for extractive question answering. It consists of questions posed on Wikipedia articles, with answers given as text spans within the corresponding passages. We report results on the validation set and reserve 5\% of the training data for validation.
+    \item \textbf{SQuAD-v2} \citep{squadv2} --- Extension of SQuAD that includes both answerable and unanswerable questions. We report results on the validation set and reserve 5\% of the training data for validation.
+\end{itemize}
+
+\textbf{IR datasets:}
+
+\begin{itemize}[leftmargin=15pt, itemsep=1pt, topsep=0pt]
+    \item \textbf{MLDR} \citep{mldr} --- Multilingual retrieval benchmark focused on long documents. In this work, we use only the English subset. Since MLDR does not provide training data, models are evaluated directly on the validation and test splits without task-specific fine-tuning.
+    \item \textbf{MS MARCO} \citep{msmarco} --- Large-scale English passage retrieval dataset derived from real Bing search queries and web documents. MS MARCO is used in this work for both training and evaluation.
+    \item \textbf{NQ} \citep{nq} --- Open-domain English retrieval dataset based on real Google search queries, where answers are typically found in Wikipedia articles. As for MLDR, models are evaluated directly on the validation and test splits without task-specific fine-tuning.
+\end{itemize}
+
+To reduce computational overhead during evaluation on retrieval datasets, we restrict the corpus to labeled documents only, that is, those marked as positive or negative. Unlabeled documents are excluded from the evaluation.
+
+\section{Detailed Results}
+\label{apd:detailed_results}
+
+\subsection{MLM vs. CLM}
+
+This appendix provides detailed results comparing CLM and MLM pretraining, including variations in masking ratios and model sizes. \autoref{tab:mlm_vs_clm_sc}, \autoref{tab:mlm_vs_clm_tc}, \autoref{tab:mlm_vs_clm_qa}, and \autoref{tab:mlm_vs_clm_ir} present dataset-level results for SC, TC, QA, and IR, respectively.
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{ccccccc}
+\toprule
+\textbf{Model Size} & \textbf{Objective} & \textbf{Masking} & \textbf{SST-2} & \textbf{QQP} & \textbf{MNLI} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{210M} & \multirow{4}{*}{MLM} & 20\% & 89.93 {\tiny ($\pm$0.26)} & \textbf{86.00} {\tiny ($\pm$0.18)} & 79.29 {\tiny ($\pm$0.32)} & 85.07 {\tiny ($\pm$0.12)} \\
+& & 30\% & 89.84 {\tiny ($\pm$1.24)} & 85.82 {\tiny ($\pm$0.36)} & \textbf{79.69} {\tiny ($\pm$0.22)} & \textbf{85.12} {\tiny ($\pm$0.40)} \\
+& & 40\% & 90.44 {\tiny ($\pm$0.71)} & 85.52 {\tiny ($\pm$0.21)} & 78.72 {\tiny ($\pm$0.20)} & 84.89 {\tiny ($\pm$0.30)} \\
+& & 50\% & \textbf{91.61} {\tiny ($\pm$0.35)} & 85.52 {\tiny ($\pm$0.49)} & 78.00 {\tiny ($\pm$0.51)} & 85.04 {\tiny ($\pm$0.25)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 90.00 {\tiny ($\pm$0.30)} & 83.84 {\tiny ($\pm$0.27)} & 74.56 {\tiny ($\pm$0.16)} & 82.80 {\tiny ($\pm$0.02)} \\
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{610M} & \multirow{4}{*}{MLM} & 20\% & \textbf{92.61} {\tiny ($\pm$0.57)} & \textbf{86.98} {\tiny ($\pm$0.06)} & \textbf{83.08} {\tiny ($\pm$0.33)} & \textbf{87.56} {\tiny ($\pm$0.16)} \\
+& & 30\% & 91.49 {\tiny ($\pm$0.69)} & 86.48 {\tiny ($\pm$0.25)} & 81.31 {\tiny ($\pm$1.27)} & 86.43 {\tiny ($\pm$0.51)} \\
+& & 40\% & 91.42 {\tiny ($\pm$0.62)} & \textbf{86.98} {\tiny ($\pm$0.15)} & 82.59 {\tiny ($\pm$0.16)} & 87.00 {\tiny ($\pm$0.18)} \\
+& & 50\% & 91.93 {\tiny ($\pm$0.26)} & 86.38 {\tiny ($\pm$0.34)} & 81.74 {\tiny ($\pm$0.36)} & 86.68 {\tiny ($\pm$0.13)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 91.10 {\tiny ($\pm$0.39)} & 84.14 {\tiny ($\pm$0.12)} & 75.49 {\tiny ($\pm$0.22)} & 83.58 {\tiny ($\pm$0.17)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{1B} & \multirow{4}{*}{MLM} & 20\% & 92.39 {\tiny ($\pm$0.47)} & 87.20 {\tiny ($\pm$0.18)} & 84.33 {\tiny ($\pm$0.13)} & 87.97 {\tiny ($\pm$0.18)} \\
+& & 30\% & 92.13 {\tiny ($\pm$0.56)} & 86.46 {\tiny ($\pm$0.20)} & 82.40 {\tiny ($\pm$0.24)} & 87.00 {\tiny ($\pm$0.13)} \\
+& & 40\% & 92.89 {\tiny ($\pm$0.22)} & \textbf{87.41} {\tiny ($\pm$0.17)} & \textbf{84.40} {\tiny ($\pm$0.25)} & \textbf{88.23} {\tiny ($\pm$0.06)} \\
+& & 50\% & \textbf{93.28} {\tiny ($\pm$0.25)} & 87.27 {\tiny ($\pm$0.17)} & 84.09 {\tiny ($\pm$0.16)} & 88.21 {\tiny ($\pm$0.12)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 92.48 {\tiny ($\pm$0.46)} & 83.66 {\tiny ($\pm$0.11)} & 71.89 {\tiny ($\pm$0.44)} & 82.68 {\tiny ($\pm$0.30)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance results on SC datasets.}
+\label{tab:mlm_vs_clm_sc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{ccccccc}
+\toprule
+\textbf{Model Size} & \textbf{Objective} & \textbf{Masking} & \textbf{OntoNotes} & \textbf{CoNLL} & \textbf{UNER} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{210M} & \multirow{4}{*}{MLM} & 20\% & 92.68 {\tiny ($\pm$0.06)} & 91.38 {\tiny ($\pm$0.15)} & 92.46 {\tiny ($\pm$0.10)} & 92.17 {\tiny ($\pm$0.09)} \\
+& & 30\% & \textbf{92.71} {\tiny ($\pm$0.14)} & 91.37 {\tiny ($\pm$0.19)} & 92.45 {\tiny ($\pm$0.13)} & \textbf{92.18} {\tiny ($\pm$0.07)} \\
+& & 40\% & 92.61 {\tiny ($\pm$0.09)} & \textbf{91.70} {\tiny ($\pm$0.19)} & 92.08 {\tiny ($\pm$0.28)} & 92.13 {\tiny ($\pm$0.11)} \\
+& & 50\% & 92.46 {\tiny ($\pm$0.12)} & 91.56 {\tiny ($\pm$0.10)} & 92.25 {\tiny ($\pm$0.16)} & 92.09 {\tiny ($\pm$0.07)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 92.18 {\tiny ($\pm$0.07)} & 91.67 {\tiny ($\pm$0.32)} & \textbf{92.70} {\tiny ($\pm$0.10)} & \textbf{92.18} {\tiny ($\pm$0.09)} \\
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{610M} & \multirow{4}{*}{MLM} & 20\% & 92.93 {\tiny ($\pm$0.13)} & \textbf{92.34} {\tiny ($\pm$0.17)} & 93.10 {\tiny ($\pm$0.29)} & \textbf{92.79} {\tiny ($\pm$0.09)} \\
+& & 30\% & 92.69 {\tiny ($\pm$0.15)} & 91.37 {\tiny ($\pm$0.40)} & 91.94 {\tiny ($\pm$0.64)} & 92.00 {\tiny ($\pm$0.27)} \\
+& & 40\% & \textbf{92.97} {\tiny ($\pm$0.15)} & 91.58 {\tiny ($\pm$0.44)} & 92.07 {\tiny ($\pm$0.77)} & 92.21 {\tiny ($\pm$0.26)} \\
+& & 50\% & 92.95 {\tiny ($\pm$0.20)} & 91.79 {\tiny ($\pm$0.16)} & 92.84 {\tiny ($\pm$0.33)} & 92.53 {\tiny ($\pm$0.15)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 92.79 {\tiny ($\pm$0.05)} & 92.16 {\tiny ($\pm$0.21)} & \textbf{93.12} {\tiny ($\pm$0.29)} & 92.69 {\tiny ($\pm$0.14)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{1B} & \multirow{4}{*}{MLM} & 20\% & 93.03 {\tiny ($\pm$0.15)} & 92.28 {\tiny ($\pm$0.30)} & 92.84 {\tiny ($\pm$0.31)} & 92.72 {\tiny ($\pm$0.19)} \\
+& & 30\% & 92.93 {\tiny ($\pm$0.17)} & 92.06 {\tiny ($\pm$0.10)} & 92.55 {\tiny ($\pm$0.16)} & 92.51 {\tiny ($\pm$0.09)} \\
+& & 40\% & 92.98 {\tiny ($\pm$0.22)} & 92.05 {\tiny ($\pm$0.14)} & 92.51 {\tiny ($\pm$0.47)} & 92.51 {\tiny ($\pm$0.16)} \\
+& & 50\% & \textbf{93.12} {\tiny ($\pm$0.25)} & \textbf{92.46} {\tiny ($\pm$0.30)} & \textbf{93.06} {\tiny ($\pm$0.55)} & \textbf{92.88} {\tiny ($\pm$0.19)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 92.60 {\tiny ($\pm$0.09)} & 91.93 {\tiny ($\pm$0.19)} & 92.84 {\tiny ($\pm$0.12)} & 92.46 {\tiny ($\pm$0.10)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance results on TC datasets.}
+\label{tab:mlm_vs_clm_tc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{ccccccc}
+\toprule
+\textbf{Model Size} & \textbf{Objective} & \textbf{Masking} & \textbf{SQuAD} & \textbf{SQuAD-v2} & \textbf{ReCoRD} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{210M} & \multirow{4}{*}{MLM} & 20\% & \textbf{74.66} {\tiny ($\pm$0.26)} & \textbf{64.39} {\tiny ($\pm$0.44)} & 16.15 {\tiny ($\pm$6.01)} & \textbf{51.73} {\tiny ($\pm$2.03)} \\
+& & 30\% & 74.59 {\tiny ($\pm$0.11)} & 61.87 {\tiny ($\pm$1.02)} & \textbf{16.57} {\tiny ($\pm$7.13)} & 51.01 {\tiny ($\pm$2.58)} \\
+& & 40\% & 73.73 {\tiny ($\pm$0.11)} & 61.10 {\tiny ($\pm$1.34)} & 13.45 {\tiny ($\pm$2.93)} & 49.43 {\tiny ($\pm$1.36)} \\
+& & 50\% & 72.75 {\tiny ($\pm$0.50)} & 58.47 {\tiny ($\pm$1.96)} & 14.74 {\tiny ($\pm$6.65)} & 48.65 {\tiny ($\pm$2.99)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 64.00 {\tiny ($\pm$0.54)} & 52.60 {\tiny ($\pm$0.69)} & 1.17 {\tiny ($\pm$0.78)} & 39.26 {\tiny ($\pm$0.32)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{610M} & \multirow{4}{*}{MLM} & 20\% & 76.97 {\tiny ($\pm$0.19)} & \textbf{71.31} {\tiny ($\pm$0.30)} & \textbf{46.74} {\tiny ($\pm$1.11)} & \textbf{65.00} {\tiny ($\pm$0.31)} \\
+& & 30\% & 77.51 {\tiny ($\pm$0.20)} & 65.98 {\tiny ($\pm$2.56)} & 40.92 {\tiny ($\pm$1.75)} & 61.47 {\tiny ($\pm$0.61)} \\
+& & 40\% & \textbf{77.76} {\tiny ($\pm$0.29)} & 70.63 {\tiny ($\pm$0.58)} & 39.93 {\tiny ($\pm$5.26)} & 62.77 {\tiny ($\pm$1.86)} \\
+& & 50\% & 77.41 {\tiny ($\pm$0.47)} & 68.61 {\tiny ($\pm$0.53)} & 45.82 {\tiny ($\pm$0.63)} & 63.95 {\tiny ($\pm$0.47)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 69.42 {\tiny ($\pm$0.30)} & 56.44 {\tiny ($\pm$0.10)} & 0.42 {\tiny ($\pm$0.39)} & 42.09 {\tiny ($\pm$0.20)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{1B} & \multirow{4}{*}{MLM} & 20\% & 77.81 {\tiny ($\pm$0.57)} & 73.03 {\tiny ($\pm$0.35)} & 54.38 {\tiny ($\pm$0.92)} & 68.41 {\tiny ($\pm$0.33)} \\
+& & 30\% & 76.82 {\tiny ($\pm$0.61)} & 66.09 {\tiny ($\pm$2.13)} & 43.13 {\tiny ($\pm$4.94)} & 62.02 {\tiny ($\pm$1.84)} \\
+& & 40\% & \textbf{79.93} {\tiny ($\pm$0.27)} & \textbf{74.96} {\tiny ($\pm$0.41)} & \textbf{55.95} {\tiny ($\pm$0.99)} & \textbf{70.28} {\tiny ($\pm$0.32)} \\
+& & 50\% & 79.62 {\tiny ($\pm$0.27)} & 73.53 {\tiny ($\pm$0.46)} & 55.67 {\tiny ($\pm$1.19)} & 69.61 {\tiny ($\pm$0.56)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 70.54 {\tiny ($\pm$0.69)} & 57.99 {\tiny ($\pm$0.96)} & 4.90 {\tiny ($\pm$4.31)} & 44.48 {\tiny ($\pm$1.65)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance results on QA datasets.}
+\label{tab:mlm_vs_clm_qa}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{ccccccc}
+\toprule
+\textbf{Model Size} & \textbf{Objective} & \textbf{Masking} & \textbf{NQ} & \textbf{MS MARCO} & \textbf{MLDR} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{210M} & \multirow{4}{*}{MLM} & 20\% & 80.23 {\tiny ($\pm$0.54)} & 90.24 {\tiny ($\pm$0.76)} & 53.76 {\tiny ($\pm$0.90)} & 74.74 {\tiny ($\pm$0.35)} \\
+& & 30\% & 81.20 {\tiny ($\pm$0.92)} & \textbf{90.44} {\tiny ($\pm$0.75)} & 55.14 {\tiny ($\pm$1.02)} & 75.59 {\tiny ($\pm$0.57)} \\
+& & 40\% & 81.43 {\tiny ($\pm$1.35)} & 89.35 {\tiny ($\pm$0.98)} & 56.56 {\tiny ($\pm$0.62)} & 75.78 {\tiny ($\pm$0.43)} \\
+& & 50\% & \textbf{82.97} {\tiny ($\pm$0.42)} & 89.31 {\tiny ($\pm$0.35)} & \textbf{58.85} {\tiny ($\pm$0.46)} & \textbf{77.04} {\tiny ($\pm$0.27)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 82.08 {\tiny ($\pm$0.93)} & 86.45 {\tiny ($\pm$0.38)} & 49.95 {\tiny ($\pm$1.86)} & 72.83 {\tiny ($\pm$0.86)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{610M} & \multirow{4}{*}{MLM} & 20\% & 85.14 {\tiny ($\pm$0.49)} & 88.82 {\tiny ($\pm$0.78)} & 57.07 {\tiny ($\pm$0.93)} & 77.01 {\tiny ($\pm$0.52)} \\
+& & 30\% & 83.47 {\tiny ($\pm$0.93)} & 90.36 {\tiny ($\pm$0.81)} & 58.65 {\tiny ($\pm$0.42)} & 77.50 {\tiny ($\pm$0.42)} \\
+& & 40\% & 86.76 {\tiny ($\pm$0.63)} & \textbf{91.65} {\tiny ($\pm$0.45)} & 60.25 {\tiny ($\pm$0.76)} & 79.55 {\tiny ($\pm$0.35)} \\
+& & 50\% & \textbf{87.64} {\tiny ($\pm$0.74)} & 90.73 {\tiny ($\pm$1.26)} & \textbf{60.49} {\tiny ($\pm$0.73)} & \textbf{79.62} {\tiny ($\pm$0.54)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 85.57 {\tiny ($\pm$0.34)} & 89.88 {\tiny ($\pm$1.17)} & 53.16 {\tiny ($\pm$0.42)} & 76.20 {\tiny ($\pm$0.54)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-7} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{1B} & \multirow{4}{*}{MLM} & 20\% & 86.02 {\tiny ($\pm$0.55)} & 91.78 {\tiny ($\pm$0.56)} & 59.85 {\tiny ($\pm$0.40)} & 79.22 {\tiny ($\pm$0.19)} \\
+& & 30\% & 86.36 {\tiny ($\pm$0.54)} & 90.90 {\tiny ($\pm$0.61)} & 61.11 {\tiny ($\pm$0.25)} & 79.46 {\tiny ($\pm$0.04)} \\
+& & 40\% & 87.89 {\tiny ($\pm$0.66)} & 91.45 {\tiny ($\pm$0.40)} & 60.51 {\tiny ($\pm$0.80)} & 79.95 {\tiny ($\pm$0.41)} \\
+& & 50\% & \textbf{89.28} {\tiny ($\pm$0.40)} & \textbf{92.98} {\tiny ($\pm$0.65)} & \textbf{63.64} {\tiny ($\pm$0.34)} & \textbf{81.97} {\tiny ($\pm$0.27)} \\
+
+\noalign{\vskip 0.5ex} \cdashline{2-7}[1.5pt/2pt] \noalign{\vskip 0.5ex}
+
+& CLM & - & 88.73 {\tiny ($\pm$0.54)} & 90.85 {\tiny ($\pm$1.22)} & 56.45 {\tiny ($\pm$0.39)} & 78.68 {\tiny ($\pm$0.55)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance results on IR datasets.}
+\label{tab:mlm_vs_clm_ir}
+\end{table}
+
+\subsection{Data Efficiency}
+
+This appendix provides detailed results on data efficiency for MLM vs CLM models at different pretraining steps.  \autoref{tab:data_eff_mlm_vs_clm_sc}, \autoref{tab:data_eff_mlm_vs_clm_tc}, \autoref{tab:data_eff_mlm_vs_clm_qa}, and \autoref{tab:data_eff_mlm_vs_clm_ir} present dataset-level results for SC, TC, QA, and IR, respectively.
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Objective} & \textbf{Training Step} & \textbf{SST-2} & \textbf{QQP} & \textbf{MNLI} & \textbf{Average} \\
+\midrule
+\multirow{6}{*}{MLM} & 1K & 81.06 {\tiny ($\pm$0.63)} & 73.78 {\tiny ($\pm$0.18)} & 45.90 {\tiny ($\pm$0.22)} & 66.91 {\tiny ($\pm$0.26)} \\
+ & 2K & 81.40 {\tiny ($\pm$0.81)} & 73.88 {\tiny ($\pm$0.12)} & 49.40 {\tiny ($\pm$0.33)} & 68.23 {\tiny ($\pm$0.34)} \\
+ & 5K & 82.11 {\tiny ($\pm$0.62)} & 78.44 {\tiny ($\pm$1.06)} & 56.90 {\tiny ($\pm$2.44)} & 72.49 {\tiny ($\pm$1.17)} \\
+ & 10K & 86.90 {\tiny ($\pm$1.93)} & 83.83 {\tiny ($\pm$0.27)} & 73.37 {\tiny ($\pm$1.62)} & 81.37 {\tiny ($\pm$0.90)} \\
+ & 20K & 91.38 {\tiny ($\pm$0.54)} & 85.97 {\tiny ($\pm$0.28)} & 79.36 {\tiny ($\pm$0.17)} & 85.57 {\tiny ($\pm$0.20)} \\
+ & 40K & 90.94 {\tiny ($\pm$0.67)} & 86.42 {\tiny ($\pm$0.25)} & 81.84 {\tiny ($\pm$0.30)} & 86.40 {\tiny ($\pm$0.27)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{6}{*}{CLM} & 1K & 79.52 {\tiny ($\pm$1.00)} & 73.56 {\tiny ($\pm$0.24)} & 51.89 {\tiny ($\pm$0.49)} & 68.32 {\tiny ($\pm$0.28)} \\
+ & 2K & 84.24 {\tiny ($\pm$0.47)} & 76.03 {\tiny ($\pm$0.70)} & 60.54 {\tiny ($\pm$0.89)} & 73.61 {\tiny ($\pm$0.26)} \\
+ & 5K & 87.11 {\tiny ($\pm$0.93)} & 81.80 {\tiny ($\pm$0.31)} & 66.76 {\tiny ($\pm$0.34)} & 78.56 {\tiny ($\pm$0.46)} \\
+ & 10K & 89.33 {\tiny ($\pm$0.29)} & 82.66 {\tiny ($\pm$0.24)} & 69.75 {\tiny ($\pm$0.22)} & 80.58 {\tiny ($\pm$0.14)} \\
+ & 20K & 90.50 {\tiny ($\pm$0.35)} & 83.74 {\tiny ($\pm$0.08)} & 73.87 {\tiny ($\pm$0.45)} & 82.70 {\tiny ($\pm$0.07)} \\
+ & 40K & 90.94 {\tiny ($\pm$0.43)} & 84.20 {\tiny ($\pm$0.21)} & 75.31 {\tiny ($\pm$0.43)} & 83.48 {\tiny ($\pm$0.21)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance on SC datasets at various pretraining checkpoints. Results correspond to 610M models with MLM using 40\% masking.}
+\label{tab:data_eff_mlm_vs_clm_sc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Objective} & \textbf{Training Step} & \textbf{OntoNotes} & \textbf{CoNLL} & \textbf{UNER} & \textbf{Average} \\
+\midrule
+\multirow{6}{*}{MLM} & 1K & 84.39 {\tiny ($\pm$0.45)} & 82.47 {\tiny ($\pm$0.28)} & 82.58 {\tiny ($\pm$0.78)} & 83.15 {\tiny ($\pm$0.26)} \\
+ & 2K & 88.64 {\tiny ($\pm$0.16)} & 86.02 {\tiny ($\pm$0.19)} & 85.74 {\tiny ($\pm$0.64)} & 86.80 {\tiny ($\pm$0.23)} \\
+ & 5K & 90.93 {\tiny ($\pm$0.07)} & 88.10 {\tiny ($\pm$0.94)} & 89.05 {\tiny ($\pm$0.89)} & 89.36 {\tiny ($\pm$0.61)} \\
+ & 10K & 92.03 {\tiny ($\pm$0.14)} & 90.60 {\tiny ($\pm$0.22)} & 91.31 {\tiny ($\pm$0.13)} & 91.31 {\tiny ($\pm$0.08)} \\
+ & 20K & 92.62 {\tiny ($\pm$0.07)} & 91.36 {\tiny ($\pm$0.21)} & 92.06 {\tiny ($\pm$0.12)} & 92.02 {\tiny ($\pm$0.03)} \\
+ & 40K & 92.86 {\tiny ($\pm$0.17)} & 91.45 {\tiny ($\pm$0.28)} & 91.75 {\tiny ($\pm$0.59)} & 92.02 {\tiny ($\pm$0.19)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{6}{*}{CLM} & 1K & 88.09 {\tiny ($\pm$0.13)} & 85.51 {\tiny ($\pm$0.19)} & 87.44 {\tiny ($\pm$0.35)} & 87.01 {\tiny ($\pm$0.15)} \\
+ & 2K & 90.16 {\tiny ($\pm$0.11)} & 88.82 {\tiny ($\pm$0.21)} & 89.57 {\tiny ($\pm$0.31)} & 89.52 {\tiny ($\pm$0.15)} \\
+ & 5K & 91.54 {\tiny ($\pm$0.10)} & 90.82 {\tiny ($\pm$0.29)} & 91.15 {\tiny ($\pm$0.28)} & 91.17 {\tiny ($\pm$0.08)} \\
+ & 10K & 92.27 {\tiny ($\pm$0.11)} & 91.47 {\tiny ($\pm$0.18)} & 92.49 {\tiny ($\pm$0.22)} & 92.08 {\tiny ($\pm$0.10)} \\
+ & 20K & 92.69 {\tiny ($\pm$0.08)} & 92.21 {\tiny ($\pm$0.16)} & 92.99 {\tiny ($\pm$0.30)} & 92.63 {\tiny ($\pm$0.12)} \\
+ & 40K & 92.75 {\tiny ($\pm$0.11)} & 92.25 {\tiny ($\pm$0.14)} & 92.97 {\tiny ($\pm$0.06)} & 92.65 {\tiny ($\pm$0.03)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance on TC datasets at various pretraining checkpoints. Results correspond to 610M models with MLM using 40\% masking.}
+\label{tab:data_eff_mlm_vs_clm_tc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Objective} & \textbf{Training Step} & \textbf{SQuAD} & \textbf{SQuAD-v2} & \textbf{ReCoRD} & \textbf{Average} \\
+\midrule
+\multirow{6}{*}{MLM} & 1K & 0.00 {\tiny ($\pm$0.00)} & 50.07 {\tiny ($\pm$0.00)} & 0.00 {\tiny ($\pm$0.00)} & 16.69 {\tiny ($\pm$0.00)} \\
+ & 2K & 0.94 {\tiny ($\pm$0.50)} & 50.07 {\tiny ($\pm$0.00)} & 0.00 {\tiny ($\pm$0.00)} & 17.00 {\tiny ($\pm$0.17)} \\
+ & 5K & 33.80 {\tiny ($\pm$15.60)} & 49.87 {\tiny ($\pm$0.27)} & 0.01 {\tiny ($\pm$0.01)} & 27.89 {\tiny ($\pm$5.17)} \\
+ & 10K & 59.19 {\tiny ($\pm$12.12)} & 51.43 {\tiny ($\pm$1.79)} & 4.38 {\tiny ($\pm$2.42)} & 38.33 {\tiny ($\pm$4.13)} \\
+ & 20K & 73.09 {\tiny ($\pm$0.29)} & 58.38 {\tiny ($\pm$0.63)} & 13.79 {\tiny ($\pm$3.53)} & 48.42 {\tiny ($\pm$1.27)} \\
+ & 40K & 77.00 {\tiny ($\pm$0.27)} & 68.72 {\tiny ($\pm$0.87)} & 27.98 {\tiny ($\pm$10.00)} & 57.90 {\tiny ($\pm$3.27)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{6}{*}{CLM} & 1K & 4.52 {\tiny ($\pm$0.75)} & 50.00 {\tiny ($\pm$0.09)} & 0.00 {\tiny ($\pm$0.00)} & 18.17 {\tiny ($\pm$0.24)} \\
+ & 2K & 30.93 {\tiny ($\pm$11.46)} & 49.65 {\tiny ($\pm$0.27)} & 0.10 {\tiny ($\pm$0.05)} & 26.89 {\tiny ($\pm$3.86)} \\
+ & 5K & 52.27 {\tiny ($\pm$0.76)} & 50.52 {\tiny ($\pm$0.49)} & 0.11 {\tiny ($\pm$0.11)} & 34.30 {\tiny ($\pm$0.11)} \\
+ & 10K & 62.31 {\tiny ($\pm$0.51)} & 53.17 {\tiny ($\pm$0.52)} & 0.32 {\tiny ($\pm$0.07)} & 38.60 {\tiny ($\pm$0.32)} \\
+ & 20K & 66.68 {\tiny ($\pm$0.57)} & 54.99 {\tiny ($\pm$0.62)} & 0.57 {\tiny ($\pm$0.29)} & 40.75 {\tiny ($\pm$0.19)} \\
+ & 40K & 69.40 {\tiny ($\pm$0.38)} & 56.17 {\tiny ($\pm$0.47)} & 0.41 {\tiny ($\pm$0.08)} & 41.99 {\tiny ($\pm$0.13)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance on QA datasets at various pretraining checkpoints. Results correspond to 610M models with MLM using 40\% masking.}
+\label{tab:data_eff_mlm_vs_clm_qa}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Objective} & \textbf{Training Step} & \textbf{NQ} & \textbf{MS MARCO} & \textbf{MLDR} & \textbf{Average} \\
+\midrule
+\multirow{6}{*}{MLM} & 1K & 8.41 {\tiny ($\pm$0.61)} & 43.97 {\tiny ($\pm$2.88)} & 8.20 {\tiny ($\pm$0.87)} & 20.19 {\tiny ($\pm$1.38)} \\
+ & 2K & 21.64 {\tiny ($\pm$0.82)} & 54.88 {\tiny ($\pm$1.33)} & 15.15 {\tiny ($\pm$0.97)} & 30.55 {\tiny ($\pm$0.84)} \\
+ & 5K & 50.47 {\tiny ($\pm$0.74)} & 78.14 {\tiny ($\pm$0.59)} & 34.89 {\tiny ($\pm$0.69)} & 54.50 {\tiny ($\pm$0.44)} \\
+ & 10K & 69.32 {\tiny ($\pm$0.90)} & 85.35 {\tiny ($\pm$1.73)} & 44.30 {\tiny ($\pm$0.57)} & 66.33 {\tiny ($\pm$0.61)} \\
+ & 20K & 82.50 {\tiny ($\pm$0.54)} & 89.60 {\tiny ($\pm$0.65)} & 56.36 {\tiny ($\pm$1.19)} & 76.16 {\tiny ($\pm$0.62)} \\
+ & 40K & 85.46 {\tiny ($\pm$0.24)} & 91.50 {\tiny ($\pm$0.54)} & 60.83 {\tiny ($\pm$0.29)} & 79.26 {\tiny ($\pm$0.23)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{6}{*}{CLM} & 1K & 22.24 {\tiny ($\pm$0.92)} & 54.20 {\tiny ($\pm$1.70)} & 13.39 {\tiny ($\pm$0.79)} & 29.94 {\tiny ($\pm$0.49)} \\
+ & 2K & 45.12 {\tiny ($\pm$0.68)} & 72.93 {\tiny ($\pm$3.32)} & 25.26 {\tiny ($\pm$0.87)} & 47.77 {\tiny ($\pm$1.09)} \\
+ & 5K & 70.67 {\tiny ($\pm$0.89)} & 85.19 {\tiny ($\pm$0.81)} & 39.79 {\tiny ($\pm$1.47)} & 65.22 {\tiny ($\pm$0.60)} \\
+ & 10K & 78.47 {\tiny ($\pm$1.94)} & 88.23 {\tiny ($\pm$0.68)} & 46.14 {\tiny ($\pm$1.36)} & 70.95 {\tiny ($\pm$1.05)} \\
+ & 20K & 83.80 {\tiny ($\pm$0.88)} & 89.49 {\tiny ($\pm$0.75)} & 53.38 {\tiny ($\pm$0.68)} & 75.56 {\tiny ($\pm$0.45)} \\
+ & 40K & 84.88 {\tiny ($\pm$0.71)} & 90.52 {\tiny ($\pm$0.83)} & 52.76 {\tiny ($\pm$1.65)} & 76.05 {\tiny ($\pm$0.59)} \\
+\bottomrule
+\end{tabular}
+
+\caption{MLM vs. CLM downstream performance on IR datasets at various pretraining checkpoints. Results correspond to 610M models with MLM using 40\% masking.}
+\label{tab:data_eff_mlm_vs_clm_ir}
+\end{table}
+
+\subsection{CLM-to-MLM Ratio}
+
+This appendix provides detailed results in the PFS setting, analyzing the impact of varying the CLM-MLM step ratio during pretraining.  \autoref{tab:mix_clm_mlm_ir}, \autoref{tab:mix_clm_mlm_tc}, \autoref{tab:mix_clm_mlm_qa}, and \autoref{tab:mix_clm_mlm_ir} present dataset-level results for SC, TC, QA, and IR, respectively.
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Total Steps} & \textbf{CLM+MLM Mix} & \textbf{SST-2} & \textbf{QQP} & \textbf{MNLI} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{12K} & 0K+12K & 89.33 {\tiny ($\pm$0.68)} & 84.62 {\tiny ($\pm$0.18)} & 75.17 {\tiny ($\pm$0.33)} & 83.04 {\tiny ($\pm$0.28)} \\
+& 3K+9K & \textbf{90.09} {\tiny ($\pm$0.45)} & \textbf{84.59} {\tiny ($\pm$0.10)} & \textbf{76.32} {\tiny ($\pm$0.36)} & \textbf{83.67} {\tiny ($\pm$0.19)} \\
+& 6K+6K & 90.02 {\tiny ($\pm$0.34)} & 84.70 {\tiny ($\pm$0.16)} & 76.15 {\tiny ($\pm$0.32)} & 83.63 {\tiny ($\pm$0.17)} \\
+& 9K+3K & 89.77 {\tiny ($\pm$0.77)} & 83.93 {\tiny ($\pm$0.07)} & 73.25 {\tiny ($\pm$0.15)} & 82.32 {\tiny ($\pm$0.25)} \\
+& 12K+0K & 89.66 {\tiny ($\pm$0.51)} & 82.54 {\tiny ($\pm$0.13)} & 70.40 {\tiny ($\pm$0.38)} & 80.86 {\tiny ($\pm$0.13)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{22K} & 0K+22K & 91.63 {\tiny ($\pm$0.30)} & 86.30 {\tiny ($\pm$0.08)} & 80.27 {\tiny ($\pm$0.21)} & 86.07 {\tiny ($\pm$0.07)} \\
+& 5K+17K & 91.28 {\tiny ($\pm$0.80)} & 86.42 {\tiny ($\pm$0.32)} & \textbf{81.24} {\tiny ($\pm$0.31)} & \textbf{86.31} {\tiny ($\pm$0.29)} \\
+& 11K+11K & \textbf{91.90} {\tiny ($\pm$0.71)} & \textbf{86.69} {\tiny ($\pm$0.12)} & 80.39 {\tiny ($\pm$0.22)} & 86.33 {\tiny ($\pm$0.25)} \\
+& 17K+5K & 90.94 {\tiny ($\pm$0.40)} & 85.86 {\tiny ($\pm$0.16)} & 79.07 {\tiny ($\pm$0.07)} & 85.29 {\tiny ($\pm$0.18)} \\
+& 22K+0K & 90.80 {\tiny ($\pm$0.22)} & 83.86 {\tiny ($\pm$0.17)} & 74.26 {\tiny ($\pm$0.27)} & 82.97 {\tiny ($\pm$0.15)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{42K} & 0K+42K & 91.42 {\tiny ($\pm$0.62)} & 86.98 {\tiny ($\pm$0.15)} & 82.59 {\tiny ($\pm$0.16)} & 87.00 {\tiny ($\pm$0.18)} \\
+& 10K+32K & \textbf{92.41} {\tiny ($\pm$0.18)} & \textbf{87.32} {\tiny ($\pm$0.23)} & \textbf{83.83} {\tiny ($\pm$0.25)} & \textbf{87.85} {\tiny ($\pm$0.13)} \\
+& 21K+21K & 92.36 {\tiny ($\pm$0.39)} & 87.11 {\tiny ($\pm$0.18)} & 83.28 {\tiny ($\pm$0.14)} & 87.58 {\tiny ($\pm$0.11)} \\
+& 32K+10K & 92.16 {\tiny ($\pm$0.43)} & 87.14 {\tiny ($\pm$0.10)} & 81.90 {\tiny ($\pm$0.24)} & 87.06 {\tiny ($\pm$0.15)} \\
+& 42K+0K & 91.10 {\tiny ($\pm$0.39)} & 84.14 {\tiny ($\pm$0.12)} & 75.49 {\tiny ($\pm$0.22)} & 83.58 {\tiny ($\pm$0.17)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of the CLM-to-MLM pretraining steps ratio on downstream performance in the PFS setup for SC datasets. Results are reported for 610M models with MLM using 40\% masking.}
+\label{tab:mix_clm_mlm_sc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Total Steps} & \textbf{CLM+MLM Mix} & \textbf{OntoNotes} & \textbf{CoNLL} & \textbf{UNER} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{12K} & 0K+12K & 92.32 {\tiny ($\pm$0.15)} & 90.81 {\tiny ($\pm$0.22)} & 91.59 {\tiny ($\pm$0.20)} & 91.58 {\tiny ($\pm$0.10)} \\
+& 3K+9K & 92.64 {\tiny ($\pm$0.10)} & 91.63 {\tiny ($\pm$0.09)} & 92.20 {\tiny ($\pm$0.24)} & 92.16 {\tiny ($\pm$0.11)} \\
+& 6K+6K & 92.69 {\tiny ($\pm$0.12)} & 91.62 {\tiny ($\pm$0.20)} & 92.15 {\tiny ($\pm$0.23)} & 92.15 {\tiny ($\pm$0.09)} \\
+& 9K+3K & \textbf{92.79} {\tiny ($\pm$0.06)} & \textbf{91.83} {\tiny ($\pm$0.26)} & \textbf{92.96} {\tiny ($\pm$0.15)} & \textbf{92.53} {\tiny ($\pm$0.10)} \\
+& 12K+0K & 92.29 {\tiny ($\pm$0.09)} & 91.67 {\tiny ($\pm$0.25)} & 92.47 {\tiny ($\pm$0.22)} & 92.14 {\tiny ($\pm$0.06)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{22K} & 0K+22K & 92.83 {\tiny ($\pm$0.15)} & 91.62 {\tiny ($\pm$0.14)} & 92.39 {\tiny ($\pm$0.24)} & 92.28 {\tiny ($\pm$0.15)} \\
+& 5K+17K & 93.09 {\tiny ($\pm$0.08)} & 92.15 {\tiny ($\pm$0.16)} & \textbf{93.08} {\tiny ($\pm$0.53)} & 92.77 {\tiny ($\pm$0.13)} \\
+& 11K+11K & \textbf{93.15} {\tiny ($\pm$0.04)} & \textbf{92.42} {\tiny ($\pm$0.25)} & 92.93 {\tiny ($\pm$0.30)} & \textbf{92.83} {\tiny ($\pm$0.08)} \\
+& 17K+5K & 93.13 {\tiny ($\pm$0.12)} & 92.46 {\tiny ($\pm$0.18)} & 92.86 {\tiny ($\pm$0.24)} & 92.82 {\tiny ($\pm$0.12)} \\
+& 22K+0K & 92.73 {\tiny ($\pm$0.06)} & 92.22 {\tiny ($\pm$0.37)} & 92.94 {\tiny ($\pm$0.52)} & 92.63 {\tiny ($\pm$0.15)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{42K} & 0K+42K & 92.97 {\tiny ($\pm$0.15)} & 91.58 {\tiny ($\pm$0.44)} & 92.07 {\tiny ($\pm$0.77)} & 92.21 {\tiny ($\pm$0.26)} \\
+& 10K+32K & \textbf{93.35} {\tiny ($\pm$0.07)} & \textbf{92.39} {\tiny ($\pm$0.20)} & \textbf{93.45} {\tiny ($\pm$0.36)} & \textbf{93.07} {\tiny ($\pm$0.15)} \\
+& 21K+21K & 93.21 {\tiny ($\pm$0.15)} & 92.43 {\tiny ($\pm$0.13)} & 93.02 {\tiny ($\pm$0.43)} & 92.89 {\tiny ($\pm$0.15)} \\
+& 32K+10K & 93.32 {\tiny ($\pm$0.04)} & 92.41 {\tiny ($\pm$0.17)} & 93.02 {\tiny ($\pm$0.24)} & 92.92 {\tiny ($\pm$0.11)} \\
+& 42K+0K & 92.79 {\tiny ($\pm$0.05)} & 92.16 {\tiny ($\pm$0.21)} & 93.12 {\tiny ($\pm$0.29)} & 92.69 {\tiny ($\pm$0.14)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of the CLM-to-MLM pretraining steps ratio on downstream performance in the PFS setup for TC datasets. Results are reported for 610M models with MLM using 40\% masking.}
+\label{tab:mix_clm_mlm_tc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Total Steps} & \textbf{CLM+MLM Mix} & \textbf{SQuAD} & \textbf{SQuAD-v2} & \textbf{ReCoRD} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{12K} & 0K+12K & 67.95 {\tiny ($\pm$0.65)} & 53.73 {\tiny ($\pm$2.04)} & 2.85 {\tiny ($\pm$1.06)} & 41.51 {\tiny ($\pm$0.55)} \\
+& 3K+9K & \textbf{71.36} {\tiny ($\pm$0.63)} & \textbf{56.28} {\tiny ($\pm$0.44)} & \textbf{3.68} {\tiny ($\pm$1.81)} & \textbf{43.77} {\tiny ($\pm$0.63)} \\
+& 6K+6K & 71.29 {\tiny ($\pm$0.27)} & 55.85 {\tiny ($\pm$0.89)} & 1.19 {\tiny ($\pm$0.40)} & 42.78 {\tiny ($\pm$0.37)} \\
+& 9K+3K & 68.20 {\tiny ($\pm$0.83)} & 53.85 {\tiny ($\pm$1.09)} & 2.55 {\tiny ($\pm$4.07)} & 41.53 {\tiny ($\pm$1.81)} \\
+& 12K+0K & 63.40 {\tiny ($\pm$0.72)} & 53.49 {\tiny ($\pm$0.40)} & 0.32 {\tiny ($\pm$0.11)} & 39.07 {\tiny ($\pm$0.34)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{22K} & 0K+22K & 74.02 {\tiny ($\pm$0.38)} & 61.02 {\tiny ($\pm$0.92)} & 19.29 {\tiny ($\pm$5.45)} & 51.44 {\tiny ($\pm$1.81)} \\
+& 5K+17K & \textbf{75.71} {\tiny ($\pm$0.93)} & 61.50 {\tiny ($\pm$2.71)} & 26.08 {\tiny ($\pm$6.25)} & 54.43 {\tiny ($\pm$1.51)} \\
+& 11K+11K & 75.43 {\tiny ($\pm$0.21)} & \textbf{61.33} {\tiny ($\pm$0.73)} & \textbf{31.14} {\tiny ($\pm$6.92)} & \textbf{55.97} {\tiny ($\pm$2.43)} \\
+& 17K+5K & 74.15 {\tiny ($\pm$0.46)} & 59.03 {\tiny ($\pm$1.53)} & 26.99 {\tiny ($\pm$3.43)} & 53.39 {\tiny ($\pm$1.31)} \\
+& 22K+0K & 67.52 {\tiny ($\pm$0.40)} & 55.44 {\tiny ($\pm$0.66)} & 0.47 {\tiny ($\pm$0.14)} & 41.14 {\tiny ($\pm$0.25)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{42K} & 0K+42K & 77.76 {\tiny ($\pm$0.29)} & 70.63 {\tiny ($\pm$0.58)} & 39.93 {\tiny ($\pm$5.26)} & 62.77 {\tiny ($\pm$1.86)} \\
+& 10K+32K & \textbf{79.20} {\tiny ($\pm$0.22)} & \textbf{72.33} {\tiny ($\pm$0.81)} & \textbf{51.79} {\tiny ($\pm$1.50)} & \textbf{67.77} {\tiny ($\pm$0.53)} \\
+& 21K+21K & 77.12 {\tiny ($\pm$0.28)} & 67.81 {\tiny ($\pm$0.66)} & 33.60 {\tiny ($\pm$11.35)} & 59.51 {\tiny ($\pm$3.84)} \\
+& 32K+10K & 76.54 {\tiny ($\pm$0.31)} & 64.49 {\tiny ($\pm$0.82)} & 43.20 {\tiny ($\pm$1.29)} & 61.41 {\tiny ($\pm$0.66)} \\
+& 42K+0K & 69.42 {\tiny ($\pm$0.30)} & 56.44 {\tiny ($\pm$0.10)} & 0.42 {\tiny ($\pm$0.39)} & 42.09 {\tiny ($\pm$0.20)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of the CLM-to-MLM pretraining steps ratio on downstream performance in the PFS setup for QA datasets. Results are reported for 610M models with MLM using 40\% masking.}
+\label{tab:mix_clm_mlm_qa}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Total Steps} & \textbf{CLM+MLM Mix} & \textbf{NQ} & \textbf{MS MARCO} & \textbf{MLDR} & \textbf{Average} \\
+\midrule
+\multirow{5}{*}{12K} & 0K+12K & 74.15 {\tiny ($\pm$1.46)} & 85.95 {\tiny ($\pm$1.83)} & 49.59 {\tiny ($\pm$0.56)} & 69.90 {\tiny ($\pm$1.21)} \\
+& 3K+9K & 80.08 {\tiny ($\pm$0.44)} & \textbf{89.63} {\tiny ($\pm$0.87)} & 55.09 {\tiny ($\pm$0.56)} & 74.94 {\tiny ($\pm$0.22)} \\
+& 6K+6K & \textbf{80.67} {\tiny ($\pm$0.61)} & 88.30 {\tiny ($\pm$0.79)} & \textbf{56.70} {\tiny ($\pm$0.58)} & \textbf{75.22} {\tiny ($\pm$0.41)} \\
+& 9K+3K & 80.10 {\tiny ($\pm$0.44)} & 89.23 {\tiny ($\pm$1.28)} & 55.63 {\tiny ($\pm$0.87)} & 74.99 {\tiny ($\pm$0.31)} \\
+& 12K+0K & 80.16 {\tiny ($\pm$1.16)} & 88.88 {\tiny ($\pm$1.27)} & 49.26 {\tiny ($\pm$0.54)} & 72.77 {\tiny ($\pm$0.82)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{22K} & 0K+22K & 83.72 {\tiny ($\pm$0.85)} & 90.42 {\tiny ($\pm$0.38)} & 58.47 {\tiny ($\pm$0.45)} & 77.54 {\tiny ($\pm$0.28)} \\
+& 5K+17K & 84.07 {\tiny ($\pm$0.52)} & 89.38 {\tiny ($\pm$0.77)} & 58.42 {\tiny ($\pm$1.00)} & 77.29 {\tiny ($\pm$0.46)} \\
+& 11K+11K & \textbf{84.48} {\tiny ($\pm$0.50)} & 89.72 {\tiny ($\pm$0.56)} & 58.22 {\tiny ($\pm$0.47)} & 77.47 {\tiny ($\pm$0.40)} \\
+& 17K+5K & 83.36 {\tiny ($\pm$0.57)} & \textbf{90.97} {\tiny ($\pm$0.56)} & \textbf{59.12} {\tiny ($\pm$0.26)} & \textbf{77.81} {\tiny ($\pm$0.18)} \\
+& 22K+0K & 84.01 {\tiny ($\pm$0.75)} & 90.36 {\tiny ($\pm$0.98)} & 52.75 {\tiny ($\pm$2.03)} & 75.71 {\tiny ($\pm$0.34)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{5}{*}{42K} & 0K+42K & 86.76 {\tiny ($\pm$0.63)} & 91.65 {\tiny ($\pm$0.45)} & 60.25 {\tiny ($\pm$0.76)} & 79.55 {\tiny ($\pm$0.35)} \\
+& 10K+32K & 86.79 {\tiny ($\pm$0.28)} & \textbf{91.98} {\tiny ($\pm$1.35)} & 60.86 {\tiny ($\pm$1.77)} & \textbf{79.88} {\tiny ($\pm$0.87)} \\
+& 21K+21K & 86.80 {\tiny ($\pm$0.86)} & 90.98 {\tiny ($\pm$0.92)} & \textbf{61.22} {\tiny ($\pm$1.27)} & 79.67 {\tiny ($\pm$0.81)} \\
+& 32K+10K & \textbf{86.82} {\tiny ($\pm$0.49)} & 91.40 {\tiny ($\pm$0.92)} & 61.14 {\tiny ($\pm$0.84)} & 79.79 {\tiny ($\pm$0.36)} \\
+& 42K+0K & 85.57 {\tiny ($\pm$0.34)} & 89.88 {\tiny ($\pm$1.17)} & 53.16 {\tiny ($\pm$0.42)} & 76.20 {\tiny ($\pm$0.54)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of the CLM-to-MLM pretraining steps ratio on downstream performance in the PFS setup for IR datasets. Results are reported for 610M models with MLM using 40\% masking.}
+\label{tab:mix_clm_mlm_ir}
+\end{table}
+
+\subsection{Continued Pretraining}
+
+This appendix presents detailed findings for the CPT setting, evaluating different CPT lengths. All experiments use 610M-parameter models, with MLM reported for a 40\% masking ratio. \autoref{tab:cpt_sc}, \autoref{tab:cpt_tc}, \autoref{tab:cpt_qa}, and \autoref{tab:cpt_ir} summarize dataset-level performance for SC, TC, QA, and IR, respectively.
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{PT Objective} & \textbf{CPT Steps} & \textbf{SST-2} & \textbf{QQP} & \textbf{MNLI} & \textbf{Average} \\
+\midrule
+\multirow{4}{*}{MLM} & - & 91.42 {\tiny ($\pm$0.62)} & 86.98 {\tiny ($\pm$0.15)} & 82.59 {\tiny ($\pm$0.16)} & 87.00 {\tiny ($\pm$0.18)} \\
+& 2K & 91.54 {\tiny ($\pm$0.54)} & 86.84 {\tiny ($\pm$0.16)} & 82.85 {\tiny ($\pm$0.27)} & 87.08 {\tiny ($\pm$0.20)} \\
+& 12K & 92.71 {\tiny ($\pm$0.37)} & 86.89 {\tiny ($\pm$0.31)} & 83.23 {\tiny ($\pm$0.29)} & 87.61 {\tiny ($\pm$0.21)} \\
+& 22K & 92.16 {\tiny ($\pm$0.59)} & 86.94 {\tiny ($\pm$0.10)} & 83.31 {\tiny ($\pm$0.35)} & 87.47 {\tiny ($\pm$0.24)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{4}{*}{CLM} & - & 91.10 {\tiny ($\pm$0.39)} & 84.14 {\tiny ($\pm$0.12)} & 75.49 {\tiny ($\pm$0.22)} & 83.58 {\tiny ($\pm$0.17)} \\
+& 2K & 92.06 {\tiny ($\pm$0.48)} & 85.93 {\tiny ($\pm$0.15)} & 78.18 {\tiny ($\pm$0.23)} & 85.39 {\tiny ($\pm$0.17)} \\
+& 12K & 92.98 {\tiny ($\pm$0.34)} & 87.48 {\tiny ($\pm$0.13)} & 83.05 {\tiny ($\pm$0.18)} & 87.84 {\tiny ($\pm$0.15)} \\
+& 22K & \textbf{93.62} {\tiny ($\pm$0.33)} & \textbf{87.56} {\tiny ($\pm$0.08)} & \textbf{84.02} {\tiny ($\pm$0.10)} & \textbf{88.40} {\tiny ($\pm$0.11)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of continued MLM pretraining on both MLM- and CLM-pretrained models across different sequence lengths on SC datasets. Results are reported for 610M models with 40\% masking for MLM.}
+\label{tab:cpt_sc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{PT Objective} & \textbf{CPT Steps} & \textbf{OntoNotes} & \textbf{CoNLL} & \textbf{UNER} & \textbf{Average} \\
+\midrule
+\multirow{4}{*}{MLM} & - & \textbf{92.97} {\tiny ($\pm$0.15)} & 91.58 {\tiny ($\pm$0.44)} & 92.07 {\tiny ($\pm$0.77)} & 92.21 {\tiny ($\pm$0.26)} \\
+& 2K & 92.85 {\tiny ($\pm$0.26)} & 90.89 {\tiny ($\pm$1.10)} & 92.74 {\tiny ($\pm$0.39)} & 92.16 {\tiny ($\pm$0.41)} \\
+& 12K & 93.02 {\tiny ($\pm$0.17)} & 91.19 {\tiny ($\pm$0.82)} & 92.59 {\tiny ($\pm$0.51)} & 92.27 {\tiny ($\pm$0.41)} \\
+& 22K & 92.82 {\tiny ($\pm$0.45)} & 91.41 {\tiny ($\pm$0.16)} & 92.10 {\tiny ($\pm$0.57)} & 92.11 {\tiny ($\pm$0.32)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{4}{*}{CLM} & - & 92.79 {\tiny ($\pm$0.05)} & 92.16 {\tiny ($\pm$0.21)} & \textbf{93.12} {\tiny ($\pm$0.29)} & 92.69 {\tiny ($\pm$0.14)} \\
+& 2K & 92.91 {\tiny ($\pm$0.07)} & \textbf{92.71} {\tiny ($\pm$0.26)} & 93.02 {\tiny ($\pm$0.26)} & \textbf{92.88} {\tiny ($\pm$0.13)} \\
+& 12K & 92.78 {\tiny ($\pm$0.56)} & 92.53 {\tiny ($\pm$0.13)} & 93.01 {\tiny ($\pm$0.29)} & 92.77 {\tiny ($\pm$0.12)} \\
+& 22K & 92.85 {\tiny ($\pm$0.13)} & 92.30 {\tiny ($\pm$0.19)} & 92.94 {\tiny ($\pm$0.11)} & 92.70 {\tiny ($\pm$0.05)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of continued MLM pretraining on both MLM- and CLM-pretrained models across different sequence lengths on TC datasets. Results are reported for 610M models with 40\% masking for MLM.}
+\label{tab:cpt_tc}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{PT Objective} & \textbf{CPT Steps} & \textbf{SQuAD} & \textbf{SQuAD-v2} & \textbf{ReCoRD} & \textbf{Average} \\
+\midrule
+\multirow{4}{*}{MLM} & - & 77.76 {\tiny ($\pm$0.29)} & 70.63 {\tiny ($\pm$0.58)} & 39.93 {\tiny ($\pm$5.26)} & 62.77 {\tiny ($\pm$1.86)} \\
+& 2K & 77.92 {\tiny ($\pm$0.21)} & 71.07 {\tiny ($\pm$0.85)} & 41.69 {\tiny ($\pm$4.59)} & 63.56 {\tiny ($\pm$1.77)} \\
+& 12K & 78.71 {\tiny ($\pm$0.23)} & 72.35 {\tiny ($\pm$0.67)} & 48.66 {\tiny ($\pm$2.17)} & 66.57 {\tiny ($\pm$0.85)} \\
+& 22K & \textbf{79.01} {\tiny ($\pm$0.18)} & \textbf{72.77} {\tiny ($\pm$0.47)} & 51.21 {\tiny ($\pm$1.32)} & \textbf{67.66} {\tiny ($\pm$0.53)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{4}{*}{CLM} & - & 69.42 {\tiny ($\pm$0.30)} & 56.44 {\tiny ($\pm$0.10)} & 0.42 {\tiny ($\pm$0.39)} & 42.09 {\tiny ($\pm$0.20)} \\
+& 2K & 73.48 {\tiny ($\pm$0.28)} & 59.13 {\tiny ($\pm$0.21)} & 10.94 {\tiny ($\pm$5.90)} & 47.85 {\tiny ($\pm$2.04)} \\
+& 12K & 77.25 {\tiny ($\pm$0.29)} & 65.62 {\tiny ($\pm$1.15)} & 46.75 {\tiny ($\pm$1.38)} & 63.21 {\tiny ($\pm$0.17)} \\
+& 22K & 78.13 {\tiny ($\pm$0.27)} & 69.69 {\tiny ($\pm$0.56)} & \textbf{52.06} {\tiny ($\pm$0.72)} & 66.62 {\tiny ($\pm$0.34)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of continued MLM pretraining on both MLM- and CLM-pretrained models across different sequence lengths on QA datasets. Results are reported for 610M models with 40\% masking for MLM.}
+\label{tab:cpt_qa}
+\end{table}
+
+\begin{table}[ht]
+\centering
+
+\begin{tabular}{cccccc}
+\toprule
+\textbf{PT Objective} & \textbf{CPT Steps} & \textbf{NQ} & \textbf{MS MARCO} & \textbf{MLDR} & \textbf{Average} \\
+\midrule
+\multirow{4}{*}{MLM} & - & 86.76 {\tiny ($\pm$0.63)} & 91.65 {\tiny ($\pm$0.45)} & 60.25 {\tiny ($\pm$0.76)} & 79.55 {\tiny ($\pm$0.35)} \\
+& 2K & 86.77 {\tiny ($\pm$0.84)} & 92.18 {\tiny ($\pm$0.63)} & 62.31 {\tiny ($\pm$0.42)} & 80.42 {\tiny ($\pm$0.27)} \\
+& 12K & 87.01 {\tiny ($\pm$0.52)} & 92.32 {\tiny ($\pm$0.92)} & 60.44 {\tiny ($\pm$1.02)} & 79.92 {\tiny ($\pm$0.47)} \\
+& 22K & 87.58 {\tiny ($\pm$0.62)} & \textbf{92.52} {\tiny ($\pm$0.79)} & 61.26 {\tiny ($\pm$0.53)} & 80.45 {\tiny ($\pm$0.27)} \\
+
+\noalign{\vskip 0.5ex} \cline{1-6} \noalign{\vskip 0.5ex}
+
+\multirow{4}{*}{CLM} & - & 85.57 {\tiny ($\pm$0.34)} & 89.88 {\tiny ($\pm$1.17)} & 53.16 {\tiny ($\pm$0.42)} & 76.20 {\tiny ($\pm$0.54)} \\
+& 2K & 86.46 {\tiny ($\pm$0.38)} & 88.80 {\tiny ($\pm$0.76)} & 60.45 {\tiny ($\pm$0.43)} & 78.57 {\tiny ($\pm$0.22)} \\
+& 12K & \textbf{88.29} {\tiny ($\pm$0.26)} & 89.56 {\tiny ($\pm$0.92)} & 62.97 {\tiny ($\pm$0.52)} & 80.27 {\tiny ($\pm$0.29)} \\
+& 22K & 87.67 {\tiny ($\pm$0.93)} & 90.71 {\tiny ($\pm$0.23)} & \textbf{63.72} {\tiny ($\pm$0.41)} & \textbf{80.70} {\tiny ($\pm$0.26)} \\
+\bottomrule
+\end{tabular}
+
+\caption{Impact of continued MLM pretraining on both MLM- and CLM-pretrained models across different sequence lengths on IR datasets. Results are reported for 610M models with 40\% masking for MLM.}
+\label{tab:cpt_ir}
+\end{table}
+
+\section{Additional Results}
+\label{apd:additional_results}
+
+ \autoref{fig:data_efficiency_clm_vs_mlm_flops} complements \autoref{fig:data_efficiency_clm_vs_mlm} by showing that CLM is not only more data-efficient than MLM but also more efficient in terms of training FLOPs. \autoref{fig:clm_mlm_mix_analysis_1b} confirms, at the 1B scale, the same trends observed for the 610M model in \autoref{fig:clm_mlm_mix_analysis}. \autoref{fig:mlm_vs_clm+mlm_loss} presents loss curves across different CPT training budgets, starting from either an MLM- or CLM-pre-trained model and then continuing with MLM.
+
+\begin{figure}
+\caption{Downstream performance with respect to pretraining FLOPs for CLM and MLM. Results are reported for 610M models,  with a 40\% masking ratio for MLM. Training FLOPs are computed following the formula provided by \citet{chinchilla}.}
+\end{figure}
+
+\begin{figure}
+\caption{Impact of two-stage CLM+MLM pretraining on downstream performance after 42,000 training steps. Results are reported for the 1B model, with MLM applied using a 40\% masking ratio. To keep computation costs manageable, CLM+MLM results are shown only for the 25\%-75\% regime.}
+\end{figure}
+
+\begin{figure}
+\caption{Loss trends in the CPT setting. The blue curve shows the loss trajectory of a model using MLM for both pretraining and continued pretraining, while the red curve depicts a CLM model adapted using the MLM objective during CPT. Results are reported for the 610M model with a 40\% masking ratio for MLM.}
+\end{figure}

@@ -1,0 +1,226 @@
+
+
+
+
+
+
+\section{Preliminaries}
+\label{sec:preliminaries}
+
+\paragraph{Video Diffusion Models}
+Diffusion models~\cite{ho2020denoising,song2020denoising,song2020score,ho2022video,blattmann2023stable,blattmann2023align,yu2023video} represent a family of generative techniques that restore data via iterative denoising steps. The goal is to generate samples from a video distribution $p(\mathbf{x})$. To this end, we can define a convoluted distribution of $p(\mathbf{x})$ and a Gaussian distribution with standard deviation $\sigma$, namely $p(\mathbf{x}, \sigma)$. In this paper, we follow~\citep{karras2022elucidating} to construct a compact formulation of diffusion models. The denoiser $D_\theta$ is optimized with the following L2 objective:
+\begin{align}
+\mathcal{L} = \mathbb{E}_{\mathbf{y} \sim p, \sigma \sim \Sigma_\text{train}, \mathbf{n} \sim \mathcal{N}(\mathbf{0}, \sigma^2\mathbf{I})}\|D_\theta(\mathbf{y}+\mathbf{n}; \sigma) - \mathbf{y}\|^2_2,
+\end{align}
+where $\Sigma_\text{train}$ denotes a noise distribution from which we sample noise during training, which is typically a uniform distribution.
+To sample with the denoiser $D_\theta$, the ODE representing the change in the sample $\mathbf{x}$ with the change in $\sigma$ can be defined as:
+\begin{align}
+\frac{d\mathbf{x}}{d\sigma} = -\frac{D_\theta(\mathbf{x}; \sigma) - \mathbf{x}}{\sigma}.
+\label{eq:denoiser}
+\end{align}
+
+\vspace{-10pt}
+\paragraph{Text-Conditional Generation}
+In a similar way, we can construct a conditional denoiser $D_\theta(\mathbf{x}|\mathbf{c}; \sigma)$ by training with a condition $\mathbf{c}$ paired with each $\mathbf{y}$ and replace the sampling process with a conditional denoiser.
+To boost generated content quality and alignment with prompts, classifier-free guidance (CFG)~\cite{ho2022classifier} has become widely used. Applying CFG, the modified ODE then becomes the linear combination form:
+\begin{align}
+\frac{d\mathbf{x}}{d\sigma} = -\gamma_\text{cfg}\left[\frac{D_\theta(\mathbf{x}|\mathbf{c}; \sigma) - \mathbf{x}}{\sigma}\right] + (\gamma_\text{cfg} - 1)\left[\frac{D_\theta(\mathbf{x}; \sigma) - \mathbf{x}}{\sigma}\right].
+\end{align}
+In this formulation, $D_\theta(\mathbf{x}; \sigma)$ shares the same parameters as $D_\theta(\mathbf{x}|\mathbf{c}; \sigma)$ but is trained by randomly omitting conditional information during training, and parameter $\gamma_\text{cfg}$ denotes the guidance scale.
+
+
+
+
+
+
+
+\section{MusicInfuser}
+\label{sec:methods}
+
+
+\paragraph{Text-to-video models already know how to dance.}
+
+In contrast to previous multimodal dance generation methods, video diffusion models trained on massive and diverse video datasets have already internalized sophisticated representations of human motion, including intricate and expressive movements. They have implicitly learned choreographic patterns, style variations, and the general physics of a human body during their extensive training, providing a valuable foundation that can be leveraged for music-driven video generation.
+
+Considering this, our goal is to align the models to musical input $\mathbf{a}$ with adaptation parameters $\phi$ to construct a final denoiser, $D_{\theta,\phi}(\mathbf{x}|\mathbf{c}, \mathbf{a}; \sigma)$, while preserving the pre-trained model's knowledge about dance. For the rest of this paper, we call the probability distribution characterized by the pre-trained text-to-video denoiser $D_\theta(\mathbf{x}|\mathbf{c}; \sigma)$ the prior, since it denotes a learned prior video distribution not conditioned on audio. Accordingly, our new continual optimization objective is as follows:
+$$\mathcal{L} = \mathbb{E}_{\mathbf{(y, c, a)} \sim p_\textrm{mm}, \sigma \sim \Sigma_\text{train}, \mathbf{n} \sim \mathcal{N}(\mathbf{0}, \sigma^2\mathbf{I})}\|D_{\theta,\phi}(\mathbf{y} + \mathbf{n}|\mathbf{c}, \mathbf{a}; \sigma) - \mathbf{y}\|^2_2,$$
+where $p_\textrm{mm}$ is a joint data distribution of video, caption, and audio.
+
+Unfortunately, we recognize that specialized dancing datasets are notably scarcer than general video datasets used for pre-training and thus inevitably contain biases that compromise the prior model's generalization and denoising capabilities. Moreover, significant resources are required for fine-tuning text-to-video diffusion models. We address this challenge through a carefully balanced adaptation mechanism that preserves the rich prior while establishing robust correlations between musical features and dance movements with a significantly lower cost.
+
+
+\begin{figure*}[t]
+\center
+% \includegraphics[width=1.0\linewidth]{fig/long.png}
+\includegraphics[width=0.95\linewidth]{fig/long_long.png}
+\vspace{-10pt}
+\caption{Generalization capabilities in terms of music length and type. MusicInfuser can generate multiple times longer dance videos that are multiple times longer than the videos used for training. For each row, we use synthetic in-the-wild music tracks with a keyword ``K-pop," a type of music not existing in AIST~\cite{tsuchida2019aist}, and use a prompt \textit{``a professional female dancer dancing K-pop ...."} This shows our method is highly generalizable, even extending to longer videos with an unseen category of the music. The beat and style alignment can be more clearly observed in the supplementary video.}
+\label{fig:longer}
+\vspace{-10pt}
+\end{figure*}
+
+
+
+\subsection{Measuring Layer Adaptability}
+\label{sec:adaptability}
+
+Cross-attention is effective for conditioning on auxiliary modalities~\cite{chen2024training,saharia2022photorealistic,hertz2022prompt}. However, applying cross-attention mechanisms to all layers of a model poses challenges: 1) it incurs substantial computational costs, and 2) it can degrade the denoising capabilities of pre-trained diffusion models (see ``All Layers" in Table~\ref{tab:qwen-omni}), especially in low-data regimes such as professional dancing. Consequently, identifying an optimal subset of layers for cross-attention adaptation is important to preserve both the denoising effectiveness and the generalization capability of the pre-trained model.
+
+Unfortunately, finding this optimal combination through exhaustive search by fine-tuning every possible configuration is infeasible. For example, for a pre-trained model with 48 layers, the number of possible combinations for adapting only one-third of the layers with cross-attention is $\binom{48}{16} > 2 \times 10^{12}$. Two intuitive layer selection approaches, shown in (b) and (c) of Fig.~\ref{fig:zica-sch}, reduce computational costs. However, both methods fail to account for the behavior of the layers and compromise the model’s capabilities, specifically degrading video outputs (Table~\ref{tab:qwen-omni}).
+
+
+To address this, we propose a principled, constructive metric for layer selection based on adaptability. Instead of measuring importance by performance degradation when a layer is removed, we measure each layer's \emph{positive influence} by using it as guidance during inference. This way, we can use existing evaluation metrics for videos~\cite{huang2024vbench} to measure and precompute the influence of each layer without the risk of out-of-distribution issues. Specifically, this criterion quantifies each layer's influence by performing guided sampling while leveraging the pre-trained model without the layer to provide guidance~\cite{hyung2024spatiotemporal,hong2025smoothed,ahn2024self}. The layer skip guidance can be formulated as the derivative of the implicit energy function~\cite{hyung2024spatiotemporal,hong2023improving}:
+\begin{align}
+\nabla_\mathbf{x}\mathcal{G}_l=\left({D_\theta^L(\mathbf{x}|\mathbf{c}; \sigma) - D_\theta^{L\backslash \{l\}}(\mathbf{x}|\mathbf{c}; \sigma)}\right)/{\sigma},
+\end{align}
+where $L$ represents the complete layer set, while $D_\theta^L$ and $D_\theta^{L\backslash \{l\}}$ denote the full-layer diffusion transformer denoiser and the variant skipping layer $l \in L$, respectively. Then, we define the improvement observed in the resulting videos as layer adaptability (see the supplementary material for details). Intuitively, layers that are more intrinsically connected to the structural and perceptual quality of video content exhibit greater performance when excluded and used for guidance than those primarily involved in local denoising. Our method thus identifies layers where modulation can effectively influence motion and structure, eliminating the need to train separate video models for each layer combination and avoiding significant deviations from the learned denoising manifold during adaptation.
+
+
+
+\begin{figure*}[t]
+\center
+\includegraphics[width=0.95\linewidth]{fig/speed_2.pdf}
+\vspace{-10pt}
+\caption{Speed control. The audio input is slowed down (top row) or sped up (bottom row) by factors of 0.75 and 1.25, respectively. This shows that speeding up audio generally results in sped-up movement. Note also the change in dynamics, as speeding up the audio increases the musical tone. More examples of audio speeding up and slowing down are included in the supplementary video.}
+\label{fig:speed}
+\vspace{-10pt}
+\end{figure*}
+
+
+
+\begin{table*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|cccccc|cccc|c}
+\toprule
+\multirow{2}{*}{\textbf{Model}} & \textbf{Style} & \textbf{Beat} & \textbf{Body} & \textbf{Movement} & \textbf{Choreography} & \textbf{Dance Quality} & \textbf{Imaging} & \textbf{Aesthetic} & \textbf{Overall} & \textbf{Video Quality} & \multirow{2}{*}{\textbf{Overall}} \\
+& \textbf{Alignment} & \textbf{Alignment} & \textbf{Representation} & \textbf{Realism} & \textbf{Complexity} & \textbf{Average} & \textbf{Quality} & \textbf{Quality} & \textbf{Consistency} & \textbf{Average} & \\
+\midrule
+Ours & 8.95 & 9.54 & 10.00 & 7.36 & 5.25 & 8.22 & 7.08 & 7.01 & 9.96 & 8.02 & 8.14 \\
+\midrule
+All Layers & 8.37 & 9.02 & 9.55 & 7.02 & 5.35 & 7.86 & 6.00 & 7.17 & 9.95 & 7.71 & 7.80 \\
+Evenly Distributed Layers & 8.15 & 9.01 & 9.95 & 6.59 & 5.08 & 7.76 & 5.93 & 6.61 & 9.66 & 7.40 & 7.62 \\
+First Layers & 8.67 & 9.44 & 9.90 & 7.20 & 5.57 & 8.16 & 6.36 & 6.88 & 9.89 & 7.71 & 7.99 \\
+Middle Layers & 9.05 & 9.39 & 9.05 & 6.67 & 5.56 & 7.94 & 5.84 & 6.80 & 9.78 & 7.47 & 7.77 \\
+Last Layers & 8.60 & 9.34 & 9.80 & 6.91 & 5.45 & 8.02 & 6.03 & 6.70 & 9.81 & 7.51 & 7.83 \\
+\midrule
+Feature Addition & 8.60 & 9.37 & 9.90 & 6.92 & 5.41 & 8.04 & 6.29 & 6.90 & 9.94 & 7.71 & 7.92 \\
+No Beta-Uniform Schedule & 8.93 & 9.42 & 9.40 & 6.67 & 5.61 & 8.01 & 6.20 & 6.99 & 9.93 & 7.71 & 7.89 \\
+No In-the-Wild Data & 8.80 & 9.52 & 9.75 & 7.17 & 5.39 & 8.13 & 6.46 & 6.56 & 9.96 & 7.66 & 7.95 \\
+No Cross Attention Zero Init. & 8.64 & 9.25 & 9.95 & 7.05 & 5.28 & 8.03 & 6.56 & 6.91 & 9.98 & 7.82 & 7.95 \\
+% No CA Zero Init. & 8.64 & 9.25 & 9.95 & 7.05 & 5.28 & 8.03 & 6.56 & 6.91 & 9.98 & 7.82 & 7.95 \\
+% No LoRA & 8.57 & 9.20 & 9.55 & 7.03 & 4.88 & 7.85 & 6.51 & 7.21 & 9.81 & 7.84 & 7.85 \\
+% Feature Addition & 8.60 & 9.37 & 9.90 & 6.92 & 5.41 & 8.04 & 6.29 & 6.90 & 9.94 & 7.71 & 7.92 \\
+\bottomrule
+\end{tabular}
+}
+\vspace{-10pt}
+\caption{Evaluation with Qwen3-Omni~\cite{xu2025qwen3} shows various baseline cross-attention adaptation strategies. Feature Addition refers to directly adding audio features, inspired by image conditioning in ControlNet~\cite{zhang2023adding}. Results using VideoLLaMA 2~\cite{cheng2024videollama} are provided in the supplementary material, which show a similar trend in layer selection.}
+\vspace{-10pt}
+\label{tab:qwen-omni}
+\end{table*}
+
+
+
+
+\subsection{Beta-Uniform Scheduling}
+\label{sec:beta-uniform}
+
+Diffusion models, including those using LoRA fine-tuning, typically employ a uniform distribution for noise sampling throughout training. For adapter training, we aim to preserve the denoising capability of the pre-trained model by initially focusing on low-noise levels and gradually learning the more substantial components over the course of training. To achieve this, we propose a Beta-Uniform scheduling strategy that evolves the training noise distribution $\Sigma_\text{train}$ from a Beta distribution concentrated on low noise levels to a uniform distribution.
+
+The Beta distribution with parameters $\alpha=1$ and $\beta$ is formally defined by the probability density function:
+\begin{align}
+f(x; \alpha=1, \beta) = \frac{(1-x)^{\beta-1}}{B(1, \beta)}, \quad 0 \leq x \leq 1
+\end{align}
+where $B(\alpha, \beta)$ is the Beta function serving as a normalization constant. When $\beta > 1$, the distribution $\text{Beta}(1, \beta)$ concentrates probability mass near zero, which in our diffusion framework corresponds to sampling predominantly smaller noise scales. As $\beta$ decays toward 1, the distribution gradually flattens, approaching $\text{Uniform}(0, 1)$, i.e., $\lim_{\beta \to 1} f(x; 1, \beta) = 1$, for all $0 \leq x \leq 1$.
+
+This causes a smooth transition from focusing on high-frequency components at lower noise levels to equally considering all frequencies. By first influencing the task-specific fine components of the dance and then the fundamental structure of dance movements, our approach preserves the pre-trained knowledge of general physics of human motion and produces more coherent dance sequences.
+
+
+
+\subsection{Zero-Initialized Adaptation Modules}
+\label{sec:zero-init}
+
+To extend pre-trained diffusion transformers to new modalities while maintaining stable training, we introduce zero-initialized adaptation modules that start with zero parameters and gradually learn to influence the model. Specifically, we employ Zero-Initialized Cross-Attention (ZICA) for multimodal conditioning and Low-Rank Adaptors (LoRA) for domain and motion adaptation with the new modality.
+
+Random initialization of cross-attention modules can bias predictions and destabilize continual training. ZICA addresses this by initializing the output projection to zero, so that cross-attention initially behaves as an identity mapping and gradually incorporates information from the conditioning modality. Let $\mathbf{A} \in \mathbb{R}^{N^A \times d}$ and $\mathbf{V} \in \mathbb{R}^{N^V \times d}$ denote projected audio and video tokens. The cross-attention with output projection is
+\begin{align}
+\mathbf{Z} = \mathbf{V} + \mathbf{W}_O \, \text{softmax}\left(\frac{\mathbf{V}\mathbf{W}_Q (\mathbf{A}\mathbf{W}_K)^\top}{\sqrt{d}}\right)\mathbf{A}\mathbf{W}_V,
+\end{align}
+where $\mathbf{W}_O$ is initialized to zero. The module initially acts as an identity mapping, and as $\mathbf{W}_O$ moves away from zero during training, it gradually integrates audio features.
+
+Similarly, attention weights are adapted using LoRA~\cite{hu2022lora}, which decomposes updates into low-rank matrices initialized to zero. Conventional LoRA ranks (8--16) for image models are often insufficient for video transformers, which must capture temporal dependencies. We employ higher-rank configurations, since adapting temporal transformations generally requires higher rank. For example, full homography transformations requires increasing the rank by at least 8, and modeling complex human motion benefits from even higher ranks. LoRA, which is zero-initialized, parallels ZICA by gradually learning task-specific modifications from an initially neutral state, progressively adapting the diffusion network to the new domain and modality information.
+
+
+
+
+
+
+
+
+
+
+
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\begin{tabular}{lccccccc}
+\toprule
+\multirow{2}{*}{\textbf{Model}} & \multirow{2}{*}{\textbf{Modality}} & \textbf{Style} & \textbf{Beat} & \textbf{Body} & \textbf{Movement} & \textbf{Choreography} & \textbf{Dance Quality} \\
+& & \textbf{Alignment} & \textbf{Alignment} & \textbf{Representation} & \textbf{Realism} & \textbf{Complexity} & \textbf{Average} \\
+\midrule
+{\color{gray}{AIST Dataset} (GT)~\cite{tsuchida2019aist}} & {\color{gray}A+V} & {\color{gray}7.46} & {\color{gray}8.95} & {\color{gray}7.53} & {\color{gray}8.67} & {\color{gray}7.45} & {\color{gray}8.01} \\
+MM-Diffusion~\cite{ruan2023mm} & A+V & 7.16 & 8.56 & 5.52 & 7.05 & 7.53 & 7.16 \\
+Mochi~\cite{genmo2024mochi} & T+V & 7.20 & 8.34 & \textbf{7.47} & 7.68 & 7.82 & 7.70 \\
+MusicInfuser (Ours) & T+A+V & \textbf{7.56} & \textbf{8.89} & 7.16 & \textbf{8.24} & \textbf{7.90} & \textbf{7.95} \\
+\bottomrule
+\end{tabular}
+\vspace{-10pt}
+\caption{Dance quality metrics comparing different models. A, V, and T denote audio, video, and text input modalities, respectively. For the models that have text input modality, we report an average of scores using a predefined benchmark of prompts.}
+\vspace{-10pt}
+\label{tab:dance-quality}
+\end{table*}
+
+
+
+\begin{table}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+\multirow{2}{*}{\textbf{Model}} & \multirow{2}{*}{\textbf{Modality}} & \textbf{Imaging} & \textbf{Aesthetic} & \textbf{Overall} & \textbf{Video Quality} \\
+ & & \textbf{Quality} & \textbf{Quality} & \textbf{Consistency} & \textbf{Average} \\
+\midrule
+{\color{gray}{AIST Dataset (GT)}~\cite{tsuchida2019aist}} & {\color{gray}A+V} & {\color{gray}9.76} & {\color{gray}8.17} & {\color{gray}9.77} & {\color{gray}9.23} \\
+MM-Diffusion~\cite{ruan2023mm} & A+V & 8.94 & 6.52 & 8.38 & 7.94 \\
+Mochi~\cite{genmo2024mochi} & T+V & 9.46 & \textbf{7.90} & 8.98 & 8.78 \\
+MusicInfuser (Ours) & T+A+V & \textbf{9.60} & 7.87 & \textbf{9.39} & \textbf{8.95} \\
+\bottomrule
+\end{tabular}
+}
+\vspace{-10pt}
+\caption{Video quality metrics comparing different models. For the models that have text input modality, we report an average of scores using a predefined benchmark of prompts.}
+\vspace{-10pt}
+\label{tab:video-quality}
+\end{table}
+
+
+
+
+
+
+\subsection{Utilizing In-the-Wild Data}
+\label{sec:in-the-wild}
+Training exclusively on datasets in highly constrained settings~\cite{tsuchida2019aist,li2021ai} can lead to reduced generalizability and model degradation when confronted with diverse real-world scenarios. Therefore, we use a mixture of in-the-wild data and the constrained datasets. These videos introduce diversity in terms of camera trajectories, lighting conditions, performance environments, and dance styles. The inclusion of in-the-wild data serves as regularization, preventing overfitting to specific dance patterns or environmental settings. Details are provided in the supplementary material.
+
+
+
+
+\subsection{Prompt Diversification}
+\label{sec:diversify-captions}
+
+We use caption templates for constrained setting datasets that provide consistent and structured textual descriptions. These templates contain placeholders for key attributes such as dance style, setting, and movement quality, which are populated based on the specific characteristics of each video. For in-the-wild videos, which lack standardized descriptions, we use VideoChat2~\cite{li2023videochat} for generating captions. VideoChat2 analyzes the visual content and generates detailed captions that capture the contextual information present in these diverse video samples.
+
+In addition, we randomly replace a small portion of detailed captions with basic, simple captions. This allows the adapter network to learn how to respond to music without relying on the text, effectively reducing the model's dependence on textual cues and encouraging it to develop stronger associations between musical features while still maintaining prompt adherence. This trade-off between style capture and music interpretation of the prompt is reflected in Table~\ref{tab:prompt-alignment}. The exact prompt templates used for diversification and replacement are provided in the supplementary material.
+

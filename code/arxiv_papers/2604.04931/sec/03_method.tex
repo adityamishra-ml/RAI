@@ -1,0 +1,218 @@
+\section{Training the LoMa Descriptor and Matcher}
+\label{sec:method}
+In this section, we detail the training of the LoMa descriptor and matcher (\cf \cref{fig:method-figure}), based on DeDoDe~\cite{edstedt2024dedode} and LightGlue~\cite{lindenberger2023lightglue}, respectively. 
+
+\begin{figure}[t]
+\centering
+    \includegraphics[width=\linewidth]{figures/ECCV26_LoMa_260303.pdf}
+
+\caption{\textbf{The \ours~pipeline.} By replacing ALIKED~\cite{Zhao2023ALIKED} with DaD~\cite{edstedt2025dad}+DeDoDe~\cite{edstedt2024dedode} and training the descriptor and matcher on a large collection of datasets we achieve SotA results, even surpassing dense matchers on some tasks (\eg HardMatch).}
+\label{fig:method-figure}
+\end{figure}
+
+
+\subsection{Problem Formulation}\label{subsec:problem}
+
+The aim in two-view matching is to obtain correct keypoint correspondences between two images $I^{\mathcal{A}}$ and $I^\mathcal{B}$.
+We follow a common three-stage approach, where first keypoints $x_i^{\mathcal{A}}$ and $x_j^{\mathcal{B}}$ are detected in the images, second the keypoints are assigned descriptions $f_i^\mathcal{A}$ and $f_j^\mathcal{B}$, and third the descriptions are matched between the two images. The keypoints are assigned descriptions using a neural network called the \emph{descriptor} $g_\theta$, after which the descriptions are matched using a second neural network called the \emph{matcher} $h_\phi$.
+
+\subsection{Learning Objective}\label{subsec:learning}
+In this work, we do not train a detector. Instead, we use DaD to supervise both the descriptor ($g_\theta$) and matcher ($h_\phi$). We compare DaD to other detectors and an ensemble in \cref{tab:changing-detector} in the supplementary. We first train $g_\theta$, followed by $h_\phi$ with $g_\theta$ frozen. The number of keypoints in each image during training is $N=2048$.
+
+Ground truth (GT) correspondences are obtained via known relative poses and depth maps in the training datasets.
+We denote the GT matches by 
+$
+\mathcal{M}^{\mathcal{A,B}}=\{(i, j)~|~x_i^\mathcal{A}~\text{and}~x_j^\mathcal{B}~\text{match}\}.
+$
+
+\subsubsection{Description.} For training the descriptor $g_\theta$, we follow DeDoDe~\cite{edstedt2024dedode} and use a dual-softmax based loss.
+Descriptions of each keypoint are obtained as $f_i^\mathcal{A}=g_\theta(x_i^\mathcal{A},I^\mathcal{A}),f_j^\mathcal{B}=g_\theta(x_j^\mathcal{B},I^\mathcal{B})\in\mathbb{R}^{d_\text{desc}}$, and
+a description similarity matrix is defined per image pair as
+\begin{equation}
+    S_{ij}={f_i^\mathcal{A}}^\top f_j^\mathcal{B}.
+\end{equation}
+The loss per image pair is given by
+\begin{equation}\label{eq:desc_loss}
+    \mathcal{L}_\text{desc} = -\left(\sum_{(i, j)\in\mathcal{M}^{\mathcal{A,B}}}\mathrm{log}\,\operatorname{softmax}_i(\tau^{-1} S_{ij}) + \mathrm{log}\,\mathrm{softmax}_j(\tau^{-1}S_{ij})\right),
+\end{equation}
+where $\tau^{-1}$ is the inverse temperature, a hyperparameter.
+The loss encourages the dual-softmax matrix (also called soft assignment matrix) 
+\begin{equation}\label{eq:assignment}
+    \mathcal{P}_{ij}=\mathrm{softmax}_i(\tau^{-1} S_{ij})\odot \mathrm{softmax}_j(\tau^{-1} S_{ij})
+\end{equation}
+to have the GT matches as maxima along both $i$ and $j$.
+As noted in \cite{leroy2024grounding}, \eqref{eq:desc_loss} can be viewed as a form of infoNCE-loss applied over the GT correspondences.
+
+\subsubsection{Matching.}
+For training the matcher, we follow LightGlue~\cite{lindenberger2023lightglue}.
+The matcher $h_\phi$ takes keypoints and descriptions for two images as input and outputs refined descriptions $\tilde f$ for each keypoint, which now depend on both images:%
+\begin{equation}
+    \left(
+        \left(\tilde f_i^\mathcal{A}\right)_{i=1}^N, \left(\tilde f_j^\mathcal{B}\right)_{j=1}^N 
+    \right)
+    =
+    h_\phi \left(
+        \left(x_i^\mathcal{A}, f_i^\mathcal{A}\right)_{i=1}^N, \left(x_j^\mathcal{B}, f_j^\mathcal{B}\right)_{j=1}^N
+    \right).
+\end{equation}
+In each layer of $h_\phi$, we use the dual-softmax loss \eqref{eq:desc_loss} on the refined features, passed through a linear head, along with a separate matchability loss. A separate linear head with softmax activation predicts a matchability score for each keypoint. We supervise this prediction using a binary cross-entropy loss with the ground-truth matchability. A keypoint is defined as matchable if it has a match in the ground truth set $\mathcal{M^{A,B}}$. Layer-wise supervision allows trading performance for speed at inference time. We study this trade-off in \cref{subsec:inference}.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\subsection{Architecture}\label{subsec:models} %
+
+
+
+Our descriptor follows the DeDoDe~\cite{edstedt2024dedode} architecture, while the matcher is based on LightGlue~\cite{lindenberger2023lightglue}. Input keypoints and descriptors are processed through $L$ identical blocks of self- and cross-attention, progressively refining the descriptors. When the descriptor dimension ($d_{\text{desc}}$) differs from the matcher embedding dimension ($d_{\text{emb}}$), we apply a learned linear projection.
+
+Self-attention is applied by each point attending to all points of the same image, while in cross-attention each point attends to all points of the other image. Rotary position embeddings (RoPE)~\cite{rope} are used in the self-attention computation, making the attention scores dependent on the relative positions $x_{i} - x_{i'}$. Positional embeddings are not used in the cross-attention computation.
+
+At inference, we use the descriptions output from the last layer to define a dual-softmax matrix $\mathcal{P}_{ij}$ as in \eqref{eq:assignment}. 
+A correspondence $(i,j)$ is registered when $\mathcal{P}_{ij}$ represents a maximum along both the rows and columns, \ie the match is mutual. We discard matches for which $\mathcal{P}_{ij}<\mu$ with $\mu=0.1$.
+
+We release three main variants of the \ours~matcher, B, L, and G, with progressively increasing size. All variants share the same architecture, consisting of $L=9$ transformer blocks that alternate between self-attention and cross-attention layers, and use attention heads of dimension 64 throughout. They differ only in their embedding dimensionality, which is 256, 512, and 1024, respectively. We also release B$^{128}$, using the lighter descriptor DeDoDe-B, instead of G, with $d_{\text{desc}}=128$, providing a lightweight set of features for \eg visual localization.
+
+\subsection{Training Data}\label{subsec:training_data}
+Our data mixture, presented in \cref{tab:dataset_mix}, is inspired by RoMa v2~\cite{edstedt2026romav2} and UFM~\cite{zhang2025ufm} by incorporating both wide baseline and optical flow datasets. Compared to prior matchers such as LightGlue, which was pretrained on synthetic homographies and fine-tuned on MegaDepth, our training data is significantly more diverse. In addition to the datasets used in RoMa v2, we add Aria Synthetic Environments~\cite{AriaSynthEnv:2025}, CO3Dv2~\cite{co3d:2021}, MPSD~\cite{mpsd:2020}, MegaDepth (Re-MVS), MegaScenes~\cite{tung2024megascenes}, MegaSynth~\cite{Jiang_2025_CVPR}, and SpatialVID~\cite{wang2025spatialvid}. The large data collection leads to a near 10-point improvement on HardMatch (\cf \cref{tab:pipeline-ablation}). For three of these datasets we compute 3D ground truth beyond the original data. We will make the data and code for these datasets, which we provide further details on below, public.
+
+\subsubsection{MegaDepth (Re-MVS):} We run COLMAP~\cite{schoenberger2016sfm} MVS (photometric+geometric, default settings) on all scenes, additionally including reconstructions skipped in MegaDepth (all sparse models beyond the first reconstruction).
+
+\subsubsection{MegaScenes:} MegaScenes contains a large number of scenes. However, we find that many of these are not of sufficient quality or size to constitute good training data. 
+We select a subset of reconstructions and from these filter out a total of $303$ scenes with a sufficiently large number of cameras and 3D points. For these scenes we run standard COLMAP MVS, similarly as for MegaDepth (Re-MVS).
+
+\subsubsection{SpatialVID:} While SpatialVID provides 3D annotations, we find them to be insufficiently accurate for feature matching. We therefore select a subset comprising 59 scenes, and run COLMAP SfM (using SIFT+DaD keypoints with RoMa v2 correspondences) with shared intrinsics. 
+As most scenes contain dominant forward motion, we do not filter initial pairs on forward motion, as this commonly led to reconstructions failing.
+We implement a custom MVS pipeline using RoMa v2 correspondences with a simple native PyTorch~\cite{paszke2019pytorch} PatchMatch implementation to compute depth maps.
+
+\begin{table}[ht] \centering
+\scriptsize
+\caption{\textbf{Training data}. Unlike previous local feature matching methods~\cite{tyszkiewicz2020disk,edstedt2024dedode} typically trained on MegaDepth~\cite{li2018megadepth}, we scale our training to 17 3D datasets, approaching the data volume used in feed-forward reconstruction.}
+\label{tab:dataset_mix}
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{lcc}
+\hline
+\toprule
+Datasets                          & Type / GT Source            & Weight \\ 
+\midrule
+ScanNet++ v2~\cite{yeshwanth2023scannet++} & Indoor / Mesh & 1 \\%\hdashline
+BlendedMVS~\cite{yao2020blendedmvs}  & Aerial / Mesh      &1 \\
+Map-Free~\cite{arnold2022map}& Object-centric / MVS &1 \\
+Hypersim~\cite{roberts2021hypersim}& Indoor / Graphics          &1 \\
+MegaScenes~\cite{tung2024megascenes} & Outdoor / MVS & 1 \\
+MegaDepth~\cite{li2018megadepth}    & Outdoor / MVS        &1 \\
+MegaDepth (Re-MVS) & Outdoor / MVS        &1 \\
+AerialMD~\cite{vuong2025aerialmegadepth}    & Aerial / MVS        &1 \\
+TartanAir v2~\cite{wang2020tartanair}& Outdoor / Graphics          &1 \\
+
+Mapillary Planet-scale Depth~\cite{mpsd:2020} & Driving / MVS  & 0.1 \\
+Aria Synthetic Environments~\cite{AriaSynthEnv:2025} & Indoor / Graphics & 0.1\\
+CO3Dv2~\cite{co3d:2021} & Object-centric / MVS & 0.1 \\
+MegaSynth~\cite{Jiang_2025_CVPR} & Indoor / Graphics & 0.1\\
+SpatialVID~\cite{wang2025spatialvid} & Forward-motion / MVS & 0.01\\
+\midrule
+FlyingThings3D~\cite{mayer2016large} & Outdoor / Graphics & 0.5\phantom{0}\\
+UnrealStereo4k~\cite{tosi2021unrealstereo4k} & Outdoor / Graphics & 0.01\\
+Virtual KITTI 2~\cite{gaidon2016virtual,cabon2020vkitti2} & Outdoor / Graphics & 0.01\\
+
+\bottomrule
+\end{tabular}
+\vspace{-0.5em}
+\normalsize
+\end{table}
+
+
+\subsection{Training}\label{subsec:training}
+
+For all training, we use the AdamW~\cite{loshchilov2018decoupled} optimizer, the data mix outlined in~\cref{tab:dataset_mix}, and a fixed resolution of $560\times 560$. We use a cosine annealing learning rate with a peak learning rate of $2\times10^{-4}$ and a global batch size of 64. We use a slight weight decay of $5\times10^{-5}$ and use Exponential Moving
+Average (EMA) with a decay factor of $\alpha=0.999$. We train the descriptor for 50K steps, which takes approximately one day on $8\times \text{A100:40GB}$. We show in the supplementary (\cf \cref{fig:descriptor-scaling}) that training the descriptor for longer does not help. We train the matcher for 250K steps. Sizes B and L are trained on $8\times \text{A100:40GB}$ while G is trained on $16\times \text{A100:40GB}$, each taking around two days. %
+
+\section{HardMatch} \label{sec:hardmatch}
+
+In this section, we introduce HardMatch, an extremely challenging image matching benchmark divided into 9 groups (\cf \cref{fig:hardmatch}). We detail data collection (\cref{subsec:data-collection}), evaluation (\cref{subsec:method-hardmatch-evaluation}), and qualitative characteristics (\cref{subsec:method-hardmatch-qual}). We will release the benchmark publicly under a permissive license.
+
+\subsection{Data Collection}\label{subsec:data-collection}
+The main steps in the data collection process are: (i) identifying candidate images online, (ii) selecting difficult pairs using a matching model with manual annotation, and (iii) manual keypoint annotation. We detail the steps below.
+
+\subsubsection{Finding Images.} We begin by identifying a large corpus of candidate images by scraping 100 categories of Wikimedia Commons under permissive licenses. The categories were chosen to provide high diversity. We illustrate categories in the test set in \cref{fig:categories-distribution}. The methodology is inspired by MegaScenes~\cite{tung2024megascenes}.
+
+\subsubsection{Identifying Difficult Pairs.} To filter the large image collection into difficult matching pairs, we randomly sample 100 pairs per scene and use the confidence map of RoMa~v2~\cite{edstedt2026romav2} to identify difficult pairs. We select pairs where RoMa~v2 is uncertain by thresholding the maximum confidence between 0.3 and 0.9, which provides a good balance of difficult pairs while still having some overlap. We manually inspect each identified pair and classify it as matchable or unmatchable, proceeding until we identify 10 pairs per category. The categories are randomly split into a validation set (10 categories) and a test set (90 categories).
+
+\subsubsection{Annotating Keypoints.} We manually annotate corresponding keypoints in each pair, identifying as many salient matches as possible. Each pair contains between 8 and 28 annotated correspondences. The resulting dataset, which we call HardMatch, consists of 1000 image pairs from all over the world. We illustrate the geographic and temporal distribution in~\cref{fig:hardmatch-statistics} in the supplementary. To provide more granular insights, we group pairs into the labels shown qualitatively in \cref{fig:qual}. The smallest group is roughly equal to WxBS in size.
+
+To verify our keypoint annotations, we provide a human baseline and estimate the ground truth error using independent annotators. Eight independent annotators are each assigned 20 pairs to verify. Annotators are asked to match a random keypoint in the first image with an arbitrary pixel location in the second image. We record the pixel error distribution and include a curve in \cref{fig:hardmatch-curve}.
+
+\subsection{Evaluation}\label{subsec:method-hardmatch-evaluation}
+
+Following WxBS, we evaluate by estimating a Fundamental matrix $F$ using correspondences from the matcher and computing the epipolar error of the GT correspondences. We compute the percentage correct keypoints (PCK) under different pixel error thresholds. Each pair contributes equally to the PCK, regardless of number of keypoints. More details on the evaluation can be found in the supplementary (\cref{appendix:hardmatch-evaluation}) as well as an alternative evaluation methodology directly using the GT keypoints (\cref{appendix:correspondence-evaluation}).
+
+\subsection{Qualitative Characteristics}\label{subsec:method-hardmatch-qual}
+HardMatch is an image matching dataset specifically designed to capture extreme appearance variations. Many pairs consist of images taken under substantially different conditions. The dataset includes examples such as aerial versus ground views, images captured over a century apart, hand-drawn sketches paired with natural photographs, night–day transitions, seasonal changes, and viewpoint differences of up to 180 degrees. Selected examples illustrating this diversity are shown in~\cref{fig:qual}. More pairs are found in the supplementary.
+
+
+\begin{figure}[t]
+    \centering
+
+    \begin{subfigure}[t]{0.6\linewidth}
+        \vspace{0pt}
+        \centering
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_00.pdf}
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_01.pdf}
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_02.pdf}
+
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_03.pdf}
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_04.pdf}
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_05.pdf}
+
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_06.pdf}
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_07.pdf}
+        \includegraphics[width=0.32\linewidth]{figures/qualitative-new/pair_08.pdf}
+        \caption{Example pairs per group (\#pairs in parentheses).}
+        \label{fig:qual}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[t]{0.39\linewidth}
+        \vspace{0pt}
+        \centering
+        \includegraphics[width=\linewidth]{figures/radar.pdf}
+        \caption{HardMatch mAA@10px per group.}
+        \label{fig:radar}
+    \end{subfigure}
+
+    \caption{\textbf{HardMatch groups.} The dataset contains image pairs from a wide range of challenging scenarios, organized into 9 groups. (a) Example pairs illustrating each group. (b) HardMatch mAA@10px performance per group.}
+    
+    \label{fig:hardmatch}
+\end{figure}
+
+
+
+    

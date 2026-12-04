@@ -1,0 +1,115 @@
+% \vspace{-3mm}
+\section{Method}
+% \vspace{-3mm}
+
+We aim to build a semantic, diffusion-friendly visual tokenizer by aligning a pretrained visual encoder.
+We begin with a review of latent diffusion models, followed by an introduction of our method.
+
+\vspace{-2mm}
+\subsection{Background of Latent Diffusion Models in Image Generation}
+
+Latent diffusion models (LDMs)~\citep{rombach2022high} operate by learning a denoising process in the compressed latent space produced by a continuous visual tokenizer. The tokenizer consists of an encoder $E$ and a decoder $D$. The encoder maps an input image $x \in \mathbb{R}^{H \times W \times 3}$ to a latent code $z_0 = E(x) \in \mathbb{R}^{\tfrac{H}{f} \times \tfrac{W}{f} \times d}$, where $H$ is image height, $W$ is image width, $f$ is the downsampling factor and $d$ is the channel dimension. The decoder reconstructs $\hat{x} = D(z_0)$. The tokenizer is trained with a reconstruction objective combining pixel-level L1, perceptual, and adversarial losses:
+\begin{equation}
+\mathcal{L}_{\text{rec}} = \mathcal{L}_{\ell_1}(x, \hat{x})  + \, w_p \, \mathcal{L}_{\text{perceptual}}(x, \hat{x}) + w_g \, \mathcal{L}_{\text{GAN}}(x, \hat{x}),
+\label{eq:rec}
+\end{equation}
+where $w_p$ and $w_g$ are the weights for the perceptual and adversarial loss, respectively.
+In addition, a KL regularization term is often included alongside 
+the reconstruction loss to encourage a well-structured latent space.
+After training the tokenizer, a diffusion model learns to reverse a forward noising process in this learned latent space. 
+A common formulation is flow matching, where we define an interpolating path:
+\begin{equation}
+\vspace{-1mm}
+z_t = (1 - t)\, z_0 + t\, z_1, 
+\quad z_1 \sim \mathcal{N}(0, I), \; t \in [0,1],
+\end{equation}
+where $t$ is the diffusion timestep. The velocity field is given by $u_t = \tfrac{d}{dt} z_t = z_1 - z_0$. 
+The diffusion model $v_\theta$ is trained to predict this velocity, with the loss 
+$
+\mathcal{L}_{\text{FM}} = \mathbb{E}_{z_0, z_1, t}\! \left[ \| v_\theta(z_t, t) - u_t \|_2^2 \right].
+$
+% \begin{equation}
+% \mathcal{L}_{\text{FM}} = \mathbb{E}_{z_0, z_1, t}\! \left[ \| v_\theta(z_t, t) - u_t \|_2^2 \right].
+% \end{equation}
+% We aim to improve the tokenizer to produce a more semantic latent space that benefits LDM training.
+
+\vspace{-2mm}
+\subsection{Aligning Pretrained Encoder to Visual Tokenizer}
+\vspace{-2mm}
+
+Our method leverages a pretrained visual encoder, which offers rich semantic representations, and progressively adapts it into a diffusion-friendly visual tokenizer.
+This is implemented through three alignment stages, as illustrated in Fig.~\ref{fig:pipeline}. First, we align the encoder’s semantic space to a generative latent space by training a lightweight adapter and decoder (\textit{Latent Alignment}). Second, we jointly optimize all components to enhance generation and reconstruction fidelity while preserving semantic structure (\textit{Perceptual Alignment}). Finally, we fine-tune the decoder to further improve reconstruction quality while keeping the latent space untouched (\textit{Decoder Refinement}).
+% This progressive design produces a tokenizer that retains high-level semantic structure while maintaining sufficient detail for effective reconstruction and downstream generative modeling.
+
+
+\input{fig_tex/method/pipeline}
+
+
+% \subsubsection{Latent Alignment}
+\noindent\textbf{Stage 1: Latent Alignment.}
+As the first stage, the goal is to adapt the pretrained encoder to create a latent space suitable for generation (Fig.~\ref{fig:pipeline} top). 
+This requires that the latent representations contain semantic information and can be mapped back to the image domain for reconstruction.
+
+Given an input image $x$, we extract its embedding using a frozen pretrained encoder $E_p$. 
+Since embeddings from encoders trained for representation learning tasks are typically very high-dimensional (\eg, 1024 channels for \textit{DINOv2-L/14}), they are not directly suitable for diffusion models, which usually operate in lower dimensions (\eg, 32 or 64). 
+To address this, we introduce an adapter $A$ that projects the high-dimensional features into a compact latent code of dimension $d$ (32 by default):  
+\begin{equation}
+z_0 = A(E_p(x)).
+\end{equation}
+\vspace{-7mm}
+
+
+To complete the tokenizer, a decoder $D$ is then introduced to reconstruct the input image from $z_0$. 
+During this stage, only the adapter $A$ and decoder $D$ are trained with the reconstruction loss in Eq.~\ref{eq:rec}, while the pretrained encoder $E_p$ remains frozen to ensure a semantically-rich latent space.
+We omit the KL term because we found that it does not provide benefits and only imposes unnecessary distributional constraints, which can distort the encoder’s semantics in the latent space.
+
+
+Although this stage yields a semantically grounded latent space, it does not achieve high-fidelity reconstruction (see a noticeable color shift in top right image of Fig.~\ref{fig:pipeline} and the orange point in Fig.~\ref{fig:rec_lp} left), 
+as the frozen encoder cannot capture the fine-grained perceptual details required for precise image reconstruction and high-quality generation.
+
+
+% The goal of this stage is to align the pretrained foundational encoder to construct a semantically-rich generation-friendly latent space, as shown in Fig.\ref{fig:pipeline} (top).
+% Given an input image $x$, we extract its embedding using a frozen pretrained encoder $E_p$. Since embeddings from encoders trained for understanding tasks are usually very high-dimensional (e.g., 1024 channels for DINOv2-L/14), they are not well-suited for generative models, which typically operate in much lower dimensions (e.g., 32 or 64). To bridge this gap, we use an adapter $A$ to project the high-dimensional features into a compact latent space of dimension $d=32$, producing the latent code:
+% \begin{equation}
+% z_0 = E(x) = A \cdot E_p(x).
+% \end{equation}
+% A decoder $D$ is then used to reconstruct the input image. Note that without this decoder, the latent representation would not be directly mappable back to the image domain, making generation impossible.
+% During this stage, only the adapter $A$ and decoder $D$ are optimized with the reconstruction loss in Eq.~\ref{eq:rec}, while $E_p$ remains frozen.  
+% We omit the KL loss to avoid imposing unnecessary distributional constraints, ensuring that the latent space remains faithful to the encoder’s semantic representation while still being suitable for downstream generation.
+
+% Although this stage yields a semantically rich latent space, it does not achieve high-fidelity reconstruction (see the orange point in Fig.~\ref{fig:rec_lp}). This limitation arises because $E_p$ is frozen and therefore unable to capture all the fine-grained details needed for precise reconstruction.
+
+
+
+% \subsubsection{Perceptual Alignment}
+\noindent\textbf{Stage 2: Perceptual Alignment.}
+The goal of this stage is to adapt the pretrained encoder so that it can capture fine-grained, low-level image details while still preserving semantic features, as shown in Fig.~\ref{fig:pipeline} (bottom left). Starting from the checkpoints of the previous stage, we jointly optimize $E_p$, $A$, and $D$ using the same reconstruction loss as in Eq.~\ref{eq:rec}. This encourages $E_p$ to encode richer details, thereby improving reconstruction quality, as indicated by the green curve in Fig.~\ref{fig:rec_lp} (left). However, while reconstruction improves rapidly, this optimization simultaneously causes the latent space to catastrophically lose its semantic structure, as reflected by the sharp drop in linear probing accuracy (green curve in Fig.~\ref{fig:rec_lp} right).
+To address this issue, we introduce a simple yet effective semantic preservation loss, which constrains the latent codes produced in the current stage to remain close to those obtained in the previous stage. Formally, we define this loss as an L2 loss:
+\begin{equation}
+\mathcal{L}_{\text{sp}} = L_{\ell_2}(z_0^*, z_0),
+\label{eq:sp_loss}
+\end{equation}
+where $z_0^*$ and $z_0$ are the latent codes produced by $E_p$ and $A$ in the current stage (being updated) and the previous stage (kept frozen), respectively.  An alternative is to apply this loss directly on the output of $E_p$, providing more flexibility by leaving the adapter $A$ unregularized. However, we found this variant degrades generation quality (see ablation study).
+The overall loss for this stage is:
+\begin{equation}
+\mathcal{L}_{\text{pa}} = \mathcal{L}_{\text{rec}} + w_{sp} \mathcal{L}_{\text{sp}},
+\label{eq:pa_loss}
+\end{equation}
+where $w_{sp}=1$ balances the semantic preservation loss. As shown in Fig.~\ref{fig:rec_lp} (blue curve), this strategy maintains a semantically rich latent space while achieving comparable reconstruction performance.
+
+\input{fig_tex/experiments/rfid_lp}
+
+
+
+% \subsubsection{Decoder Refinement}
+\noindent\textbf{Stage 3: Decoder Refinement.}
+The previous two stages already align the pre-trained encoder into a visual tokenizer that significantly boosts generation performance.
+The goal of this stage is to further refine the decoder to improve reconstruction quality, as shown in Fig.~\ref{fig:pipeline} (bottom right).
+The key motivation is that, although the latent space is semantically aligned, the decoder may still underfit because the latent space kept changing throughout the previous two stages.
+Fine-tuning the decoder alone allows it to better exploit the existing latent representation without disturbing its semantic structure.
+Specifically, we continue training from the second stage but only update the decoder. This preserves the learned latent space and can even be applied after training the downstream generative model.
+As shown in Fig.~\ref{fig:rec_lp} left (purple curve), this stage improves reconstruction performance.
+
+
+
+% \kai{May need better intuitions here regarding the underfit of decoder; i've been wondering if it's generally a good practice to use larger lr for decoder than encoder when training AE from scratch}. 

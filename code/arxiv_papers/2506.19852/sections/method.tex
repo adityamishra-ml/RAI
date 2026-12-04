@@ -1,0 +1,84 @@
+\section{Method}
+\lblsect{Method}
+
+% \input{figure_texts/decay_curve}
+
+\looseness=-1
+The key insight of \method is that attention scores between tokens decay with increasing spatial and temporal distance. This motivates us to allocate computation based on the inherent spatiotemporal correlations. In \sect{Spatiotemporal Energy Decay in Attention}, we characterize the spatiotemporal energy decay phenomenon in attention. In \sect{Radial Attention}, we formally define \method, which translates energy decay into corresponding compute density reduction, enabling speedup. We also analyze its complexity and approximation error, showing that the complexity is $\bOnlogn$ and the effectiveness of our mask. Finally, in \sect{Low-Rank Adaptation for Long Videos}, we show how to extend pre-trained models to longer videos using \method.
+
+\input{figure_texts/decay.tex}
+
+\subsection{Spatiotemporal Energy Decay in Attention} 
+\lblsect{Spatiotemporal Energy Decay in Attention}
+
+\looseness=-1
+In \fig{decay}(a), we show two post-softmax attention maps from HunyuanVideo~\cite{kong2024hunyuanvideo}. Following the terminology in SVG~\cite{xi2025sparse}, the left map is referred to as spatial attention, where each token primarily attends to nearby tokens within adjacent frames. The right map represents temporal attention, where each token focuses on tokens at the same spatial location across different frames. \fig{decay}(b) illustrates the attention score distributions of these two maps, along with a third curve of averaged attention scores over multiple heads and diffusion steps. In \fig{decay}(b1), we show the average attention score between tokens at the same spatial location but with increasing temporal distance. In \fig{decay}(b2), we show the average score between tokens in the same frame as spatial distance increases. In both cases, attention scores exhibit a clear decay pattern with increasing distance between the query and key tokens. We refer to this phenomenon as Spatiotemporal Energy Decay. Moreover, regression analysis suggests that this decay closely follows an exponential distribution (see \sect{Ablation Study}).
+
+Specifically, following the notation from \sect{Preliminary}, assume the video latent consists of $f$ frames, each containing $s$ tokens (in total $n = fs$ tokens). Consider a query token located at the $k_0$-th spatial position of the $i_0$-th frame. The corresponding attention score after applying softmax, denoted by $\vp \in [0,1]^n$, is given by $\vp = \text{softmax}(\mQ_{i_0s+k_0} \mK^\top)$. Then there exist constants $\alpha, \beta > 0$ and $C_{\text{rel}} > 0$, for each key token at spatial position $l$ in frame $j$ satisfying
+\begin{equation}
+    p_{js+l} \le C_{\text{rel}}e ^{-\alpha |j-i_0|-\beta|l-k_0|} p_{i_0s+k_0}. \lbleqn{decay}
+\end{equation}
+
+Parameters $\alpha$ and $\beta$ control temporal and spatial decay, respectively. High $\beta$ (strong spatial locality) and low $\alpha$ model temporal attention, while high $\alpha$ and low $\beta$ capture spatial attention, as shown in the empirical plots in \fig{decay}(b). This motivates our unified sparsity pattern that leverages both spatial and temporal decay in a principled manner.
+
+\subsection{\method: Convert the Energy Decay to Compute Density Decay}
+\lblsect{Radial Attention}
+
+\method simulates energy decay through compute density decay to save computation. 
+
+\myparagraph{Temporal density decay.} Along the temporal dimension, \method applies an exponential decay rule: the compute density between tokens in frame $i$ and frame $j$ is $(\frac{1}{2})^{\lfloor\log_2(\max(|i-j|,1))\rfloor}$. This forms a structured pattern as illustrated in \fig{patterns}(a) with $2\lceil \log_2(\max(f, 2)) \rceil - 1$ diagonal bands centered on the main diagonal (band 0).
+Bands above and below the diagonal are indexed as $1, 2, 3, \ldots$ and $-1, -2, -3, \ldots$, respectively. Each band's width doubles relative to the previous one, ensuring that the total computation per band remains bounded by a constant.
+The attention from tokens in frame $i$ to frame $j$ lies in band $\text{sign}(j-i) \cdot \lfloor\log_2\max(|i-j|, 1)\rfloor$.
+The central band (band 0) retains 100\% compute density, while each successive band moving outward has half the compute density of the preceding one -- producing a radial decay effect with progressively lighter colors. 
+
+\looseness=-1
+\myparagraph{Spatial density decay.} As observed in \fig{decay} and formalized in \eqn{decay}, most attention energy is concentrated on tokens at similar spatial locations across frames. We preserve these high-energy interactions, which yield diagonal-like structures within each frame-to-frame attention block. Due to temporal decay, the computed diagonal width of these blocks shrinks as the temporal distance between frames increases.
+Specifically, as shown in \fig{patterns}(b), the diagonal width for attention between frame $i$ and frame $j$ is given by $\lfloor\dfrac{s}{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}\rfloor$. If it falls below 1, instead of further narrowing the diagonal, we reduce the frequency of diagonals. Specifically, we only retain diagonals in those blocks where $|i - j| \bmod \lceil\dfrac{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}{s}\rceil = 0$ to keep the same amortized attention density decay. 
+
+\input{figure_texts/patterns.tex}
+
+\looseness=-1
+\myparagraph{Formal definition.} Here we formally define the \method mask. We construct a 4D attention mask $\tilde \mM \in \{-\infty, 0\}^{f \times f \times s \times s}$, where each element $\tilde M_{i,j,k,l} = 0$ indicates that the token at spatial position $k$ in frame $i$ is permitted to attend to the token at position $l$ in frame $j$. Conversely, $\tilde M_{i,j,k,l} = -\infty$ denotes that attention between the token pair is suppressed. The mask is constructed according to:
+\begin{equation}
+\tilde M_{i,j,k,l} = \begin{cases} 
+    0, & \text{if }2^{\lfloor \log_2\max(|i-j|,1) \rfloor} \le s \text{ and } |k - l| + 1 \le \frac{s}{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}} \\
+    0, & \text{if }  |i-j| \bmod \lceil\frac{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}{s}\rceil =0 \text{ and }k = l\\
+    -\infty. & \text{otherwise}
+\end{cases}
+\end{equation}
+The final attention mask $\mM \in \{-\infty, 0\}^{n \times n}$ used in the attention operation of \eqn{sparseattn} is obtained by flattening frame and spatial indices: $M_{is + k, js + l} = \tilde M_{i,j,k,l}$. For better quality, we incorporate an attention sink~\cite{xiaoefficient,xi2025sparse} as the first frame's attention is crucial. \fig{patterns}(c) shows a example mask we use in HunyuanVideo for generating a 253-frame 720p video.
+This strategy keeps spatial interactions with high temporal proximity while using sparse sampling for distant frames to maintain efficiency.
+
+\myparagraph{Relation to SVG.} \method unifies spatial and temporal attention in SVG~\cite{xi2025sparse} using a single attention mask. Specifically, the central band (band 0 in \fig{patterns}(a)) of our mask already captures dense spatial interactions, effectively subsuming the spatial attention in SVG. For temporal attention, SVG overlooks temporal decay, allocating unnecessary computation to distant frames with low relevance. In contrast, \method reduces attention to these regions and reallocates the budget toward tokens nearer in time, achieving both improved efficiency and enhanced modeling.
+
+\myparagraph{Complexity analysis.} 
+The computational cost of our method is proportional to the number of zeros in the attention mask $\tilde \mM$. When the number of frames $f$ is large, we derive the following upper bound:
+\begin{align}
+     \text{\#zeros in }\tilde \mM &\le \underbrace{4s^2f}_{\text{central band and sink}} + \underbrace{\sum_{r=1}^{\lfloor\log_2 s\rfloor}2^{r+1}f\frac{2s^2}{2^r}}_{\text{diagonal width}\ge 1} + \underbrace{\sum_{r=\lfloor\log_2 s\rfloor+1}^{\lceil\log_2f\rceil-1}2^{\lfloor \log_2 s\rfloor+1}fs}_{\text{diagonal width}<1} \lbleqn{derivation} \\
+    & \le 4s^2f \log_2{f} = 4sn(\log_2n - \log_2s). \lbleqn{complexity}
+\end{align}
+A detailed derivation of \eqn{derivation} can be found in \app{Complexity}. From \eqn{complexity}, we find that for long videos (i.e., large $f$) with fixed resolution $s$, the computational complexity scales as $\bOnlogn$. Empirical results on HunyuanVideo, shown in \fig{complexity}, confirm this trend. Notably, our \method reduces attention computation by 9× compared to dense attention for 4$\times$ longer videos.
+
+\myparagraph{Error analysis.}
+Following \eqn{decay}, we derive an error bound for the attention score corresponding to a query token at position $k_0$ in the $i_0$-th frame. $\tilde \vp = \text{softmax}(\mQ_{i_0s + k_0} \mK^\top + \tilde \mM_{i_0s + k_0})$ denotes the masked attention score. The $\ell_1$ attention error of our approximated attention is bounded as follows:
+\begin{equation}
+    \bigl\|\tilde p-p\bigr\|_1
+     \;\le\;
+     C_{\mathrm{rel}}\,
+     \Biggl[
+       \frac{8\,e^{-\beta\bigl(\frac{s}{2}+1\bigr)}}
+            {(1-e^{-\alpha})(1-e^{-\beta})}
+       \;+\;
+       4\,\frac{1+e^{-\beta}}{1-e^{-\beta}}\,
+          \frac{e^{-\alpha(s+1)}}{1-e^{-\alpha}}
+     \Biggr] = O(C_{\mathrm{rel}}e^{-\min(\beta/2,\alpha)s}). \lbleqn{error bound}
+\end{equation}
+Proof details are provided in \app{Error Bound}. As \eqn{error bound} shows, the error decreases exponentially with larger decay rates $\alpha$ and $\beta$. In \sect{Ablation Study}, we further empirically compare this error bound to that of SVG, showing that \method achieves smaller errors, thereby validating its effectiveness.
+
+\myparagraph{Hardware-friendly block sparsity.} To ensure efficient execution on modern hardware, attention is computed over $128\times 128$ blocks rather than individual $1 \times 1$ tokens~\cite{li2022efficient,xi2025sparse,jiang2024minference,xu2025xattention,yang2025lserve,dao2022flashattention}.
+
+\subsection{Low-Rank Adaptation for Long Videos}
+\lblsect{Low-Rank Adaptation for Long Videos}
+
+\looseness=-1
+Although we employ an efficient attention mechanism, the pre-trained model was originally trained on short videos. Recent works~\cite{zhao2025riflex} have explored training-free methods for extending generation to longer videos, but their performance remains limited due to length distribution mismatch. Training directly on long videos, meanwhile, is computationally prohibitive. \method alleviates this challenge by reducing the training time complexity to $\bOnlogn$. Importantly, it preserves critical inter-token relations in the softmax attention, allowing the original pre-trained weights to remain largely intact. Thus, only minimal fine-tuning is required. To further minimize training overhead, we incorporate low-rank adapters (LoRA)~\cite{hulora,chenlonglora} into the attention mechanism. Specifically, LoRA is applied to the query, key, value, and output projections of the attention layers, enabling efficient fine-tuning with significantly reduced memory and computational costs. Empirically, we find that LoRA fine-tuning with \method not only minimizes overhead but also improves video quality by refining only the most critical weights and attention more effectively. See \sect{Ablation Study} for detailed results.

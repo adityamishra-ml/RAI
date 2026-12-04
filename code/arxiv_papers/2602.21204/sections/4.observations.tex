@@ -1,0 +1,69 @@
+\section{Empirical Contradictions to Memorization}\label{sec:observations}
+As we show in this section, the empirical behavior of TTT models consistently violates the properties implied by the storage-and-retrieval interpretation.
+
+\subsection{Better Inner Loss Leads to Worse Performance}
+Under a memorization-based interpretation, inner-loop loss serves as a natural proxy for memorization quality: lower loss indicates more accurate encoding of key–value mappings and should therefore improve task performance.
+
+To test this property, we vary the number of inner-loop gradient steps at inference time, which usually yields lower inner-loop loss in pretrained TTT models~\cite{zhang2025test, han2025vit}, without changing the architecture, training data, or learned parameters.
+
+\cref{fig:more_inner_iters} shows that despite improved inner-loop fitting, downstream performance degrades consistently as the number of inner-loop steps increases. This inverse relationship holds across both LLMs and novel view synthesis (NVS) tasks. Such behavior directly contradicts the memorization-based interpretation of TTT, under which more accurate key–value fitting should be beneficial, or at least not harmful for the downstream performance. Instead, these results indicate that the inner loop affects model computation in a fundamentally different manner, inconsistent with conventional notions of test-time memory.
+
+\subsection{TTT with Gradient Ascent}
+
+The degradation in downstream performance with improved inner-loop fitting raises a more fundamental question: \emph{is gradient-descent-based memorization in the inner loop necessary at all?}
+
+To test this, we replace gradient descent in the inner loop with \emph{gradient ascent}, effectively flipping the sign of all fast-weight gradients. Importantly, this is not a pure inference-time intervention on a pretrained checkpoint: each gradient-ascent model is retrained from scratch with the sign-flipped inner-loop update applied throughout both training and inference, so the surrounding parameters have a chance to adapt to the inverted objective. Under a memorization-based interpretation, this change should still have a strong negative effect, as gradient ascent explicitly worsens the fit to the key–value regression objective.
+
+Contrary to this expectation, across all evaluated models and tasks, TTT with gradient ascent performs comparably to, and in some cases even slightly better than, standard gradient descent (Table~\ref{tab:observation_results}). This holds despite the fact that gradient ascent consistently increases the inner-loop loss.
+
+Notably, in methods such as LaCT~\cite{zhang2025test}, where the inner-loop loss is a Frobenius inner product, flipping the gradient is equivalent to negating the loss itself. The fact that TTT remains effective even under such an inverted objective provides additional evidence that TTT does not rely on memorizing a key–value mapping.
+
+
+\begin{table}[t!]
+\centering
+\caption{
+\textbf{Observations Contradicting the Storage-and-Retrieval Interpretation of TTT.}
+Replacing gradient descent with ascent breaks the storage interpretation, and replacing queries with keys breaks the retrieval interpretation, yet task performance remains mostly unchanged. Experiments are base on LaCT~\cite{zhang2025test} and ViTTT~\cite{han2025vit}.
+}\label{tab:observation_results}
+\resizebox{0.48\textwidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+Model & \makecell{Perplexity $\downarrow$\\(LaCT-LLM)} & \makecell{PSNR $\uparrow$\\(LaCT-NVS)} & \makecell{Top-1 Acc$\uparrow$\\(ViTTT)} \\
+\midrule
+Baseline        & 16.43 & 25.94 & 79.34 \\
+Gradient Ascent  & 16.19 & 25.85 & 79.61 \\
+Replace $Q$ with $K$         & 16.18 & 25.95 & 79.18 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+
+\subsection{Distributional Asymmetry Between $Q$ and $K$}
+\begin{figure}[t]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/distribution.pdf}
+\caption{
+\textbf{Distributional Asymmetry Between $Q$ and $K$.}
+t-SNE visualizations of $(Q,K)$ and $(V,O)$ features in a pretrained LaCT~\cite{zhang2025test} model on the NVS task, showing that the TTT inner loop is evaluated out of distribution and thus does not perform reliable retrieval.
+}\label{fig:distribution}
+\end{figure}
+
+As we mentioned above, TTT is commonly interpreted as a \emph{storage-and-retrieval} mechanism. In the previous subsections, we showed that the \emph{storage} aspect of this interpretation is empirically inconsistent with model behavior. We now examine whether the \emph{retrieval} aspect provides a plausible explanation.
+
+During the TTT inner-loop update, the parametric function (e.g., MLP) is optimized using keys $K$ as inputs and values $V$ as regression targets. After this update, queries $Q$ are feed into the same function to produce outputs $O$. For such a retrieval process to be effective, the distribution of $Q$ must be close to that of the $K$ used during optimization. Otherwise, the parametric function is evaluated out-of-distribution, and its outputs are not expected to reliably lie on the manifold of $V$. In other words, meaningful retrieval requires substantial distributional overlap between $Q$ and $K$.
+
+
+To test this assumption, we analyze the distributions of $Q$ and $K$ in a pretrained LaCT~\cite{zhang2025test} model on the NVS task. For each layer, we collect $Q$ and $K$ vectors across all tokens and visualize their distributions using t-SNE~\cite{maatenVisualizingDataUsing2008}. As shown in \cref{fig:distribution}, we observe a pronounced and consistent mismatch between $Q$/$K$ and $V$/$O$ across layers, indicating that the parametric function optimized on keys, is systematically evaluated on out-of-distribution inputs when applied to queries, at both training and inference time. Under such conditions, the resulting outputs cannot be interpreted as reliable retrieval of stored key–value information, and this mismatch persists regardless of how accurately the inner loop fits the key–value regression objective.
+
+
+
+\subsection{Replacing $Q$ with $K$}
+The distributional asymmetry between queries and keys again raises a more direct question: \emph{is the query representation $Q$ necessary at all for TTT to function?}
+
+To test this, we perform a simple experiment in which we replace the query $Q$ with the key $K$ when computing the TTT output. In standard attention mechanisms, such a substitution would be highly disruptive. Because attention weights depend on query–key similarity, replacing $Q$ with $K$ typically leads to degenerate behavior dominated by self-similarity and a substantial drop in performance.
+
+Contrary to the expectation, we observe little to no degradation in TTT's performance. For both LaCT and ViTTT formulations performance remains comparable (Table~\ref{tab:observation_results}). This insensitivity to the query representation contradicts a retrieval-based interpretation of TTT. If the inner loop relied on query-based access to stored information, replacing $Q$ with $K$ should significantly alter model behavior. Instead, the observed invariance indicates that $Q$ does not function as a meaningful query into a memorized key-value map.
+
+\PAR{Summary.}
+Taken together, these observations challenge the interpretation of test-time training as a storage-and-retrieval mechanism. Downstream behavior is largely insensitive to both the quality and direction of inner-loop optimization, and to the presence of a meaningful query signal. These failures suggest that in practice TTT does not operate as test-time memorization.

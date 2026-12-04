@@ -1,0 +1,185 @@
+\section{Methodology}
+\label{methodology}
+
+We present \textbf{Consistency Diffusion Language Models (CDLM)}, a training scheme that accelerates DLM inference without sacrificing quality.
+We describe trajectory and hidden-state collection, our three-objective training, and the inference strategy.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{CDLM/figures/attn_masks.pdf}
+  \vspace{-7mm}
+  \caption{
+  \textbf{Left:} Teacher DLM with full bidirectional attention, attending to the entire context.
+  \textbf{Right:} Student DLM with a block-wise causal mask, attending to the prompt, previously completed blocks, and the current decoding block.
+  }
+  \label{fig:attn-masks}
+\end{figure}
+
+\begin{algorithm}[t]
+\caption{Trajectory Collection for Training CDLM}
+\label{alg:traj-collection}
+\begin{algorithmic}[1]
+\STATE \textbf{Input:} dataset $\mathcal{O}$ of pairs $(x,\hat{\mathbf{y}})$, generation length $L_g$, block size $B$, total steps $N{=}L_g$, teacher DLM $p_\theta$, temperature set $\mathcal{S}_\tau$, target count $n$
+\STATE \textbf{Output:} dataset $\mathcal{D}$ of quadruples $(x, \hat{\mathbf{y}}, \mathcal{T}_x, \mathbf{H}_x)$
+\STATE Initialize $\mathcal{D}\leftarrow\emptyset$
+\REPEAT
+  \STATE Sample $(x,\hat{\mathbf{y}})\sim\mathcal{O}$; build input ids $\mathbf{x}$ with the answer span masked
+  \FOR{each temperature $\tau\in\mathcal{S}_\tau$}
+    \STATE $\mathcal{T}\leftarrow[\,]$;\; $\mathbf{H}\leftarrow\mathbf{0}\in\mathbb{R}^{L_g\times d}$
+    % \STATE // single DLM inference with block-wise decoding
+    \FOR{blocks $b=1,\dots,\lceil L_g/B\rceil$}
+      \FOR{steps $s=1,\dots,B$}
+        \STATE Run $p_\theta(\mathbf{x})$; obtain logits $\ell$ and last hidden $\mathbf{h}$
+        \STATE Sample $\mathbf{y}$ and compute confidence $\mathbf{c}$
+        \STATE Finalize top-1 token $y_i$ in the current block; write $\mathbf{h}_i\!\to\!\mathbf{H}$; append $\mathbf{x}\!\to\!\mathcal{T}$
+      \ENDFOR
+    \ENDFOR
+    \STATE Append $(x,\hat{\mathbf{y}},\mathcal{T},\mathbf{H})$ to $\mathcal{D}$
+  \ENDFOR
+\UNTIL{$|processed\_pairs|\ge n$}
+\end{algorithmic}
+\end{algorithm}
+
+
+\subsection{Trajectory Collection for CDLM}
+\label{subsec:trajectory-collection}
+
+Let $p_{\theta}$ denote the teacher DLM and $q_{\phi}(\cdot \mid x)$ the student DLM initialized from the teacher’s weights.
+The teacher uses a \textit{bidirectional} attention mask as in standard DLMs, whereas the student is trained with a \textit{block-wise causal} mask, as illustrated in Figure~\ref{fig:attn-masks}.
+To enable consistency training, we collect trajectories offline by running the teacher on domain-specific prompts.
+For each prompt $x$, we denote the token-level trajectory as $\mathcal{T}_x$ and the corresponding hidden-state buffer by $\mathbf{H}_x \in \mathbb{R}^{L_g\times d}$; the resulting dataset is $\mathcal{D}=\{(x,\hat{\mathbf{y}},\mathcal{T}_x,\mathbf{H}_x)\}$ with ground-truth text $\hat{\mathbf{y}}$ included.
+The overall procedure is summarized in Algorithm~\ref{alg:traj-collection}.
+
+Prior work reports that block-wise decoding is effective for instruction-tuned models and attains high quality when the number of steps matches the generation length~\cite{nie2025large}.
+Accordingly, we adopt block-wise decoding with the number of sampling steps equal to the generation length ($N{=}L_g$) and finalize exactly one token per step within the current block (the highest-confidence token $y_i$).
+This configuration places the teacher at its most performant operating point and yields higher-quality trajectories.
+For white-box distillation, we store not only $\mathcal{T}_x$ but also the states required to reconstruct logits.
+Concretely, we record the last hidden states at the moments when tokens are finalized. We also augment each prompt with multiple trajectories generated at different temperatures.
+Additional details on dataset construction are provided in Appendix~\ref{appendix:dataset}.
+
+
+\begin{algorithm}[t]
+\caption{Training Algorithm for CDLM}
+\label{alg:cdlm-train}
+\begin{algorithmic}[1]
+\STATE \textbf{Input:} dataset $\mathcal{D}=\{(x,\hat{\mathbf{y}},\mathcal{T}_x,\mathbf{H}_x)\}$, block size $B$, generation length $L_g$, weights $w_{\text{cons}}, w_{\text{distill}}$, $w_{\text{dlm}}$, student DLM $q_\phi(\cdot\mid x)$ \emph{with block-wise causal attention}, total steps $N{=}L_g$
+\STATE \textbf{Output:} updated student parameters $\phi$
+\REPEAT
+  \STATE Sample $(x,\hat{\mathbf{y}},\mathcal{T}_x,\mathbf{H}_x)\sim\mathcal{D}$
+  \STATE Sample $t_{\text{start}}$; set $t_{\text{end}}\leftarrow \min\!\left(N,\, \left\lceil \tfrac{t_{\text{start}}}{B} \right\rceil B\right)$
+  \STATE Retrieve states at $t_{\text{start}}$ and $t_{\text{end}}$ from $\mathcal{T}_x$
+  \STATE Compute $\mathcal{L}_{\text{Distillation}}$ (Eq.~(4)) using $\mathbf{H}_x$
+  \STATE Compute $\mathcal{L}_{\text{Consistency}}$ (Eq.~(5))
+  \STATE Compute $\mathcal{L}_{\text{DLM}}$ (Eq.~(6))
+   using ground-truth text $\hat{\mathbf{y}}$
+  \STATE $\mathcal{L} \leftarrow 
+  w_{\text{distill}}\mathcal{L}_{\text{Distillation}} +
+  w_{\text{cons}}\mathcal{L}_{\text{Consistency}} + 
+  w_{\text{dlm}}\mathcal{L}_{\text{DLM}}$
+  \STATE Update $\phi$ with $\mathcal{L}$
+\UNTIL{max epochs}
+\end{algorithmic}
+\end{algorithm}
+
+
+\subsection{CDLM Training}
+\label{subsec:training}
+
+We jointly minimize three objectives to train CDLMs:
+(i) a \textbf{Distillation loss} that transfers the teacher’s multi-token finalization signal to the block-wise causal student;
+(ii) a \textbf{Consistency loss} that enforces within-block temporal consistency between two states; and
+(iii) a \textbf{DLM loss} that preserves the model’s masked-token prediction capability.
+The detailed training procedure is depicted in Algorithm~\ref{alg:cdlm-train}.
+
+\paragraph{Notation}
+
+Given the dataset $\mathcal{D}=\{(x,\hat{\textbf{y}}, \mathcal{T}_x,\mathbf{H}_x)\}$, we first sample a prompt $x$ and its trajectory $\mathcal{T}_x$, then sample a state $y\in\mathcal{T}_x$ and its block-completion state $y^\star$.
+Here, $y^\star$ denotes the state obtained by fully unmasking the active block of $y$ (thus $y$ and $y^\star$ are at most $B$ steps apart).
+% \amir{do you mean unmasking? If so use that} 
+The right panel of Figure~\ref{fig:trajectory} visualizes this setup.
+We denote $\mathcal{U}_y=\{i \mid y_i=\texttt{[MASK]},\, y_i^\star\neq\texttt{[MASK]}\}$ as the newly unmasked token indices between $y$ and $y^\star$, and $\mathcal{S}_y=\{i \mid y_i=\texttt{[MASK]},\, y_i^\star=\texttt{[MASK]}\}$ as the still-masked token indices at $y^\star$.
+
+\paragraph{Distillation Loss}
+
+We use the student’s predictions at state $y$ together with the teacher’s hidden-state buffer $\mathbf{H}_x$.
+For each $i \in \mathcal{U}_y$, we reconstruct the teacher’s distribution by applying
+$\ell^{(T)}_i = \texttt{lm\_head}(\mathbf{h}_{x,i})$ and
+$p^{(T)}_i = \operatorname{softmax}(\ell^{(T)}_i)$
+to the stored hidden state $\mathbf{h}_{x,i}$.
+With these teacher distributions, we define the distillation objective as
+\begin{equation}
+\label{eq:kd}
+\begin{aligned}
+\mathcal{L}_{\text{Distillation}}
+&= \mathbb{E}_{(x,\mathcal{T}_x,\mathbf{H}_x)\sim\mathcal{D}}\,\mathbb{E}_{y\sim\mathcal{T}_x}\Bigg[ \\[0.25em]
+&\qquad \frac{1}{|\mathcal{U}_y|}
+\sum_{i\in\mathcal{U}_y}
+D_{\mathrm{KL}}\!\Big(
+p^{(T)}_i \,\big\|\, q_\phi(\,\cdot \mid y, x)_i
+\Big)
+\Bigg],
+\end{aligned}
+\end{equation}
+which applies forward KL divergence on the positions newly unmasked between $y$ and $y^\star$.
+This serves as the main anchor that transfers the bidirectional teacher’s guidance to the block-wise student, effectively providing \textit{supervision for multi-token finalization} within each block.
+
+\paragraph{Consistency Loss}
+
+We compare the student’s predictive distributions at state $y$ and block-completion state $y^\star$, enforcing agreement on still-masked positions. Concretely, we minimize the following objective:
+\begin{equation}
+\label{eq:consistency}
+\begin{aligned}
+\mathcal{L}_{\text{Consistency}}
+&= \mathbb{E}_{(x,\mathcal{T}_x)\sim\mathcal{D}}\,\mathbb{E}_{y\sim\mathcal{T}_x}\Bigg[\\
+&\hspace{-1.5em}
+\frac{1}{|\mathcal{S}_y|}
+\sum_{i\in\mathcal{S}_y}
+D_{\mathrm{KL}}\!\Big(
+q_{\phi^-}(\,\cdot \mid y^\star, x)_i
+\;\big\|\;
+q_{\phi}(\,\cdot \mid y, x)_i
+\Big)
+\Bigg].
+\end{aligned}
+\end{equation}
+Here, $q_{\phi^-}$ denotes a stop-gradient target (detached from backpropagation) for stable training~\cite{song2023consistency}, and $D_{\mathrm{KL}}$ is the forward KL divergence between two distributions.
+Intuitively, Eq.~\eqref{eq:consistency} aligns the student at a \emph{less-informed} state with itself at a \emph{more-informed} state, encouraging stable multi-step jumps along the decoding trajectory.
+Since DLMs are trained to predict only \texttt{[MASK]} tokens, restricting the loss to still-masked positions ($\mathcal{S}_y$) avoids ill-defined supervision.
+
+\paragraph{DLM loss}
+
+We include an auxiliary loss, identical to the masked denoising objective used in standard DLM pre-training~\cite{nie2025large,ye2025dream7b}, to preserve the model’s mask prediction capability.
+For a prompt $x$ and its ground-truth response $\hat{\mathbf{y}}$, we randomly sample a masking ratio $t\sim\mathcal{U}[0,1]$ and independently mask each token with a probability $t$ to obtain the masked sequence $\hat{\mathbf{y}}_t$.
+The resulting objective is
+\begin{equation}
+\label{eq:dlm}
+\begin{aligned}
+\mathcal{L}_{\text{DLM}}
+&= -\mathbb{E}_{(x,\hat{\mathbf{y}})\sim\mathcal{D}}\,
+\mathbb{E}_{t}\Bigg[\\
+&\qquad
+\frac{1}{t}
+\sum_{i=1}^{L_g}
+\mathbf{1}\!\big[\hat{y}_{t,i}=\texttt{[MASK]}\big]\,
+\log q_\phi\big(\hat{y}_i \mid \hat{\mathbf{y}}_t,x\big)
+\Bigg].
+\end{aligned}
+\end{equation}
+Here, $\mathbf{1}[\cdot]$ denotes the indicator function. 
+
+Consequently, the total training objective is
+\begin{equation}
+\label{eq:total_loss}
+\mathcal{L}(\phi)
+= w_{\text{distill}}\,\mathcal{L}_{\text{Distillation}}
++ w_{\text{cons}}\,\mathcal{L}_{\text{Consistency}}
++ w_{\text{dlm}}\,\mathcal{L}_{\text{DLM}}.
+\end{equation}
+
+\subsection{Inference}
+\label{subsec:inference}
+
+At inference time, the student decodes block-wise under a block-causal mask (Figure~\ref{fig:attn-masks}), reusing the KV cache for the prompt and all previously finalized blocks.
+Within each block, we apply \emph{confidence-thresholded} parallel finalization: at each step, among the masked positions of the current block, we reveal every token whose confidence exceeds a threshold $\tau_{\text{conf}}$, following Fast-dLLM~\cite{wu2025fastdllm}.
+We also adopt early stopping: decoding terminates once an \texttt{<endoftext>} token is produced within the current block, analogous to AR decoding.
+We intentionally avoid additional heuristics such as inter-block parallelism~\cite{wang2025d2f}, which introduce extra hyperparameters whose optimal values are task- and domain-dependent.

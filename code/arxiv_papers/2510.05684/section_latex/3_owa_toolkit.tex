@@ -1,0 +1,108 @@
+\section{Open-World Agents Toolkit}
+\label{sec:owa_toolkit}
+
+\input{fig_latex/owa_toolkit}
+
+
+We introduce the \textbf{Open-World Agents (OWA) Toolkit} alongside large-scale desktop data, establishing both the infrastructure and data foundation for embodied AI research.
+The toolkit provides a unified interface~\citep{zhang2024ufo, zhang2025ufo2} for capturing interaction patterns across diverse applications without domain-specific action space definitions, while our data release demonstrates the practical scalability and diversity achievable through this standardized approach.
+
+\subsection{\texttt{ocap}: Synchronized Desktop Recorder}
+
+Existing desktop recording tools lack critical features for desktop data collection.
+Content creation tools like OBS Studio~\citep{obs2024studio} focus on streaming quality, while action modeling requires synchronized input event logging to capture the precise keyboard and mouse actions that caused visual changes.
+The \texttt{ocap} (Omnimodal CAPture) tool addresses this gap by capturing desktop signals in a synchronized manner, recording video, audio, keyboard, and mouse interactions with high temporal precision.
+Figure~\ref{fig:owa_toolkit} (Left) illustrates an event timeline where these multimodal streams are well synchronized.
+By leveraging hardware acceleration using Windows APIs, we achieve real-time FHD/QHD recording at 60 Hz on consumer-grade GPUs with low overhead, ensuring that normal user activities remain unaffected and effectively lowering the hardware barrier for large-scale data collection.
+Implementation details are in Appendix~\ref{app:owa_toolkit_details}.
+
+
+\subsection{OWAMcap: Standardized Data Format}
+
+Prior desktop datasets suffer from storage inefficiency and poor random access capabilities.
+Existing approaches~\citep{baker2022video,pearce2022counter} either store image-encoded frames in monolithic tables unsuitable for real-time recording, or use formats like JSONL that lack proper indexing and crash-safety.
+To address these limitations, we introduce OWAMcap (Figure~\ref{fig:owa_toolkit}, Right), which extends the industry-standard MCAP format~\citep{foxglove2022mcap}—widely adopted in robotics for multimodal sensor logging and providing efficient indexing, crash-safe writes, and broad ecosystem support—with two key desktop-specific additions.
+
+First, we define standardized message schemas for desktop events (screen, keyboard, mouse) based on Windows APIs, enabling unified processing across different datasets without complex post-processing logic.
+Unlike other formats (e.g., RLDS~\citep{ramos2021rlds}) that lack solid message definitions, our standardized schemas allow users to process identical message sets through a single pipeline for foundation model training.
+
+Second, MediaRef enables efficient video storage while maintaining MCAP compatibility.
+Raw video captures and image encoding approaches like PNG are prohibitively large for foundation model training, making efficient compression essential.
+MediaRef addresses this by enabling modern video codecs (H.265), achieving $217\times$ compression over raw captures and $68\times$ over PNG while maintaining sufficient visual quality for agent training (Table~\ref{tab:compression_performance}).
+
+\subsection{Optimized Data Pipeline}
+
+Training foundation models on OWAMcap data requires specialized data loading strategies to maximize throughput, as I/O and data pipeline bottlenecks have been identified as critical limitations in large-scale video model training~\citep{zhao2023training, leclerc2023ffcv}. We present a four-stage optimized pipeline: (1) Media transcoding with optimized x264 parameters for consistent random access; (2) Event dataset conversion to HuggingFace datasets~\citep{lhoest-etal-2021-datasets} format for efficient sequential and random access; (3) Fixed Sequence Length Dataset (FSLDataset) generation through tokenization and packing to maximize training throughput; (4) On-the-fly media loading with adaptive batch decoding that defers expensive media operations until training time. Our complete data pipeline optimizations are detailed in Appendix~\ref{app:data_pipeline_optimizations}, with comprehensive benchmark configurations provided in Appendix~\ref{app:benchmark_configuration}.
+
+\paragraph{Fixed Sequence Length Dataset (FSLDataset)}
+To optimize training throughput, we introduce FSLDataset that packs sequences to uniform lengths while preserving episode structure. Unlike conventional random concatenation, FSLDataset sequentially lists events within each episode up to the maximum sequence length, terminating at episode completion. This design enables consistent batch processing and converts fine-grained random access into coarse, coalesced patterns for improved I/O efficiency.
+
+\paragraph{Adaptive Batch Decoding Strategy}
+Video decoding requires seeking to a keyframe and then sequentially decoding subsequent frames, since compressed video formats do not support independent decoding of arbitrary frames.
+To address this constraint, our adaptive batch decoding algorithm operates as follows: (1) seek to the target frame; (2) demux and decode until a keyframe is encountered; (3) upon hitting a keyframe, resume seeking to the target frame.
+This strategy ensures stable performance across fine-grained, coarse-grained, and mixed access patterns.
+
+\paragraph{Benchmarking Media Decoding on FSLDataset}
+We evaluate our optimized pipeline on a representative FSLDataset containing 64 episodes of 5-minute Minecraft gameplay at 640×360 resolution and 20 Hz.
+The baseline uses single-frame decoding per frame, while TorchCodec and our approach use batch decoding for all frames within each FSLDataset sample.
+Throughput is measured as images processed per second, while I/O efficiency is measured as average disk read per image using isolated filesystem monitoring.
+Combining these optimizations—optimized x264 parameters and adaptive batch decoding—our complete pipeline achieves 119.16 img/s (10.2× over baseline) while reducing average disk read per image to 18.73 KB (3.4× less than baseline and 41× less than TorchCodec~\citep{torchcodec2024}).
+Table~\ref{tab:pipeline_performance} summarizes results across different configurations.
+
+\paragraph{InternVL3-1B Training Throughput}
+Using the FSLDataset from the media decoding benchmark, we benchmarked InternVL3-1B training throughput on single H100 GPU. Our optimized pipeline achieves 4.77 it/s with 1 dataloading worker, while the baseline requires 16 workers to reach comparable throughput (4.55 it/s), demonstrating 16× efficiency gains. Moreover, the baseline performance saturates beyond 8 workers, indicating fundamental I/O bottlenecks that our optimizations successfully address (Table~\ref{tab:framework_comparison}).
+
+
+\begin{figure}[!htb]
+    \centering
+    \begin{minipage}[c]{0.48\textwidth}
+        \centering
+        \includegraphics[width=0.97\linewidth]{figs/fsl.pdf}
+        \caption{Our FSLDataset design, coupled with a batched decoding API, converts fine-grained random I/O into coarse, coalesced random access, thereby avoiding the limitations of large-scale filesystems that are inefficient for small random reads.}
+        \label{fig:fsl}
+    \end{minipage}
+    \hfill
+    \begin{minipage}[c]{0.48\textwidth}
+        \centering
+        \captionof{table}{Media decoding benchmark on FSLDataset (Minecraft, 64×5 min, 640×360 @ 20Hz).}
+        \label{tab:pipeline_performance}
+        \small
+        \begin{tabular}{lcc}
+            \toprule
+            Configuration               & Throughput      & Avg. Read      \\
+                                        & (img/s)         & (KB/img)       \\
+            \midrule
+            Baseline                    & 11.68           & 63.46          \\
+            + optimized x264            & 24.25           & 41.69          \\
+            \hspace{3mm}+ TorchCodec    & 79.73           & 770.39         \\
+            \hspace{3mm}+ \textbf{Ours} & \textbf{119.16} & \textbf{18.73} \\
+            \bottomrule
+        \end{tabular}
+
+        \captionof{table}{InternVL3-1B training throughput on FSLDataset.}
+        \label{tab:framework_comparison}
+        \small
+        \begin{tabular}{lc}
+            \toprule
+            Configuration         & Throughput (it/s) \\
+            \midrule
+            Ours (1 worker)       & \textbf{4.77}     \\
+            Ours (4 workers)      & 4.73              \\
+            Baseline (8 workers)  & 3.79              \\
+            Baseline (12 workers) & 4.42              \\
+            Baseline (16 workers) & 4.55              \\
+            \bottomrule
+        \end{tabular}
+    \end{minipage}
+\end{figure}
+
+\subsection{Collecting Human Demonstrations at Scale}
+
+We collect a desktop dataset that provides high-quality, synchronized multimodal signals for vision-action pretraining.
+While the OWA Toolkit can capture arbitrary desktop tasks (e.g., web surfing, productivity applications) with multimodal events—including the screen, mouse, and keyboard—we focus on gameplay interactions.
+Gameplay data offer behavioral diversity while minimizing privacy concerns, which enables broad community contribution and data sharing.
+Using the \texttt{ocap} desktop recorder for efficient collection, 14 human annotators recorded the dataset.
+The dataset comprises 335 hours of newly collected human demonstrations across 31 games.
+It spans diverse genres, including 3D third-person games such as GTA V and Cyberpunk 2077, first-person games like Apex Legends and Minecraft, and 2D top-down games like Brotato and Stardew Valley.
+This variety captures a wide range of visual environments and interaction styles, making it well-suited for vision-action pretraining.
+Further details on the dataset and collection process are provided in Appendix~\ref{app:dataset_details}.

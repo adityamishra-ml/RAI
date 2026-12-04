@@ -1,0 +1,439 @@
+% paper_id: 2508.15884
+% compute information is masked as [REDACTED]
+\title{Jet-Nemotron\xspace: Efficient Language Model with Post Neural Architecture Search\xspace}
+
+\begin{figure}
+\caption{Comparison Between Jet-Nemotron\xspace and State-of-the-Art Efficient Language Models. The generation throughput is measured on the [REDACTED] under a context length of 64K tokens. Jet-Nemotron\xspace-2B delivers a higher accuracy than Qwen3-1.7B-Base on MMLU-Pro while achieving 47$\times$\xspace higher generation throughput. Jet-Nemotron\xspace-4B, despite its larger model size, still achieves higher generation throughput than all full-attention models with less than 2B parameters.}
+\end{figure}
+
+\section{Introduction}
+
+To address this challenge, substantial efforts have been dedicated to designing more efficient LM architectures by developing attention mechanisms with reduced $O(n)$ complexity \cite{katharopoulos2020transformers,peng2025rwkv,yang2023gated,sun2023retentive,minimax,minimax-m1}.  While these models offer improved efficiency over full-attention architectures, their accuracy still significantly falls behind state-of-the-art (SOTA) full-attention models, particularly on challenging benchmarks such as MMLU(-Pro) \cite{hendrycks2020measuring,wang2024mmlu}, mathematical reasoning \cite{rein2024gpqa,amini2019mathqa,cobbe2021training}, retrieval~\cite{fda,swde,squad}, coding~\cite{mbpp,humaneval,cruxeval}, and long-context tasks~\cite{longbench}.
+
+  Notably, Jet-Nemotron\xspace-2B achieves higher accuracy on MMLU-Pro than Qwen3-1.7B-Base \cite{qwen3}, while offering 47×\xspace higher generation throughput on the [REDACTED] under a context length of 64K.
+
+\begin{figure}
+\caption{\textbf{PostNAS\xspace Roadmap.} Our pipeline starts from a pre-trained full-attention model and keeps the MLP frozen. It then performs a coarse-to-fine search for efficient attention block designs, first determining the optimal placement of full-attention layers, then selecting the best linear attention block or using a new linear attention block, and finally searching for optimal architectural hyperparameters.}
+\end{figure}
+
+Jet-Nemotron\xspace is built upon Post Neural Architecture Search\xspace (PostNAS\xspace), a novel neural architecture exploration pipeline (Figure~\ref{fig:roadmap}) that enables the rapid design of efficient model architectures. Unlike the mainstream LM architecture design approaches, PostNAS\xspace begins with a pre-trained full-attention model, from which it inherits the Multi-Layer Perceptron (MLP) weights and keeps them frozen throughout the process. This strategy significantly reduces training costs while still allowing for comprehensive exploration of the attention block.
+
+\myparagraph{i) Full Attention Placement and Elimination.} Retaining a few full-attention layers within the model \cite{waleffe2024empirical} is essential for maintaining high accuracy on challenging tasks such as retrieval. However, the optimal placement of these layers remains unclear. In Section~\ref{subsec:full_attention_placement}, we introduce a novel approach that automatically learns where to use full-attention layers by training a once-for-all super network~\cite{cai2019once} (Figure~\ref{fig:layer_placement}).
+
+\myparagraph{ii) Linear Attention Block Selection.} After finalizing the placement of full-attention layers, we conduct an attention block search to identify the optimal linear attention block (Section~\ref{subsec:attention_block_search}).  Importantly, our approach eliminates the need to rely on small proxy tasks, such as training tiny LMs (e.g., 50M or 150M parameters), ensuring that the search results directly translate to improvements in final model accuracy.
+
+  However, prior methods rely solely on static convolution kernels, lacking the ability to dynamically adapt convolution kernels' feature extraction patterns.
+ JetBlock\xspace uses a kernel generator to produce dynamic causal convolution kernels conditioned on the input, which are then applied to the value (V) tokens.
+
+\myparagraph{iv) Hardware-Aware Architecture Search.} Last, in Section~\ref{subsec:hardware_aware_architecture_search}, we introduce a hardware-aware architecture search to identify optimal architectural hyperparameters. Traditionally, the number of parameters has been used as a proxy for LM efficiency.  Our hardware-aware search discovers architectural hyperparameters that deliver similar generation throughput, while using more parameters to achieve better accuracy (Table~\ref{tab:ablation_architecture_hyperparameter_search}).
+
+We evaluate Jet-Nemotron\xspace across a comprehensive suite of benchmarks, including MMLU(-Pro) \cite{hendrycks2020measuring,wang2024mmlu}, commonsense reasoning~\cite{boolq,arc,piqa,winogrande,truthfulqa,openbookqa}, mathematical reasoning \cite{rein2024gpqa,amini2019mathqa,cobbe2021training,hendrycksmath2021}, retrieval~\cite{fda,swde,squad}, coding~\cite{mbpp,humaneval,cruxeval,evalplus}, and long-context tasks~\cite{longbench}. Our Jet-Nemotron\xspace-2B model matches or surpasses SOTA full-attention models, such as Qwen2.5~\cite{yang2024qwen2}, Qwen3 \cite{qwen3}, Gemma3~\cite{team2025gemma,matformer} and Llama3.2 \cite{grattafiori2024llama}, across all benchmarks, while achieving significantly higher generation throughput.  For example, with a 256K context length, Jet-Nemotron\xspace-2B delivers a 6.14$\times$ prefilling speedup and a 53.6$\times$ decoding speedup compared to Qwen3-1.7B-Base.
+We hope that our efficient LM family (Jet-Nemotron\xspace), our new linear attention block (JetBlock\xspace), and our architecture design pipeline (PostNAS\xspace) will benefit the community and accelerate the development and deployment of next-generation efficient LMs. We summarize our main contributions below:
+\begin{itemize}
+    \item We introduce PostNAS\xspace, a novel model architecture exploration paradigm for language models. By reusing pre-trained LLMs, PostNAS\xspace reduces the cost and risk associated with LLM architecture exploration, enabling faster and more efficient innovation in the architecture design of LMs.
+    \item We offer novel insights into the architecture design of efficient LMs, such as the task-specific importance of attention layers and the finding that KV cache size is a more critical factor than parameter count for generation throughput.
+    \item We introduce a novel linear attention block, JetBlock\xspace, which integrates linear attention with dynamic convolution and hardware-aware architecture search.
+    \item We introduce Jet-Nemotron\xspace, a novel hybrid-architecture LM family that achieves superior accuracy across a wide range of tasks and offers significantly higher generation throughput than prior SOTA full-attention models (e.g., Qwen2.5, Qwen3, Gemma3, and Llama3.2).
+
+\end{itemize}
+
+\section{Method}
+\label{sec:method}
+\subsection{PostNAS\xspace Motivation and Roadmap}
+\label{subsec:motivation_and_roadmap}
+
+\begin{figure}
+\caption{\textbf{PostNAS\xspace Accuracy Improvement Breakdown.} By applying PostNAS\xspace to the baseline model, we achieve significant accuracy improvements across all benchmarks.}
+\end{figure}
+
+Designing new language model architectures is challenging and risky due to the high cost of pre-training. Moreover, the significant gap in computational resources and training data makes it difficult for researchers outside of major organizations to match the accuracy of state-of-the-art full-attention models developed by large industry players \cite{yang2024qwen2,team2025gemma,grattafiori2024llama}. This disparity hinders innovation in language model architecture design.
+
+This paper proposes an alternative strategy for developing new language model architectures. Rather than pre-training models from scratch, we explore novel architectures by building on top of existing full-attention models. This approach dramatically reduces both training costs and data requirements.
+
+While architectures designed within this framework may not yield optimal results when trained from scratch, we argue that they remain highly valuable. First, as demonstrated in Figure~\ref{fig:figure1}, they can deliver immediate gains in efficiency and accuracy over state-of-the-art full-attention models, translating to practical benefits such as improved services and reduced operational costs. Second, our framework serves as a rapid testbed for architectural innovation. If a new design fails to perform well in this setting, it will be unlikely to succeed in full pre-training~\cite{zoph2018learning}. This filtering mechanism helps researchers avoid wasting substantial computational resources on unpromising designs.
+
+Figure~\ref{fig:roadmap} illustrates the roadmap of PostNAS\xspace. Starting from a pre-trained full-attention model, it freezes the MLP weights and explores attention block designs in a coarse-to-fine manner through four key steps: full attention placement and elimination (Section~\ref{subsec:full_attention_placement}), linear attention block selection (Section~\ref{subsec:attention_block_search}), new attention block design (Section~\ref{subsec:new_attention_block_design}), and hardware-aware architecture search (Section~\ref{subsec:hardware_aware_architecture_search}). Figure~\ref{fig:roadmap_results} shows the accuracy improvement breakdown from these steps. We observe substantial accuracy improvements across all benchmarks: +5.3 on MMLU, +8.4 on math, +7.8 on retrieval, and +3.2 on commonsense reasoning.
+
+\subsection{Full Attention Placement and Elimination}
+\label{subsec:full_attention_placement}
+
+\begin{figure}
+\caption{\textbf{Learning to Place Full Attention with PostNAS\xspace.} We train a once-for-all super network and perform beam search to identify the optimal placement of full attention layers.}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{(a) Layer Placement Search Results on Qwen2.5-1.5B.} Each grid cell represents the search objective value of the corresponding attention layer; higher values indicate greater importance. \textbf{(b) Comparison Between PostNAS\xspace and Uniform Placement.}}
+\end{figure}
+
+Incorporating a few full-attention layers has become a common strategy for improving accuracy \cite{waleffe2024empirical,glorioso2024zamba2,dong2024hymba,ren2024samba}. The standard approach applies full attention uniformly across a fixed subset of layers, with the remaining layers using linear attention. However, this uniform strategy is suboptimal, especially in our setting, where we begin with a pre-trained full-attention model.
+
+To address this, we propose an automatic method for efficiently determining the placement of full-attention layers. The overall approach is illustrated in Figure~\ref{fig:layer_placement}. We construct a once-for-all super network \cite{cai2018proxylessnas,cai2019once} by augmenting the pre-trained full-attention model with alternative linear attention paths. During training, we randomly sample an active path at each step, forming a subnetwork, which is trained using feature distillation loss \cite{hinton2015distilling,minillm,minilm}.
+
+After training, we perform beam search~\cite{beam_search} to determine the optimal placement of full-attention layers under a given constraint (e.g., two full-attention layers). The search objective is task-dependent: for MMLU, we select the configuration with the lowest loss on the correct answer (i.e., maximizing $-loss$), while for mathematical and retrieval tasks, we choose the one with the highest accuracy. As shown in Figure~\ref{fig:attention_heatmap}(b), PostNAS\xspace significantly outperforms uniform placement in terms of accuracy.
+
+Figure~\ref{fig:attention_heatmap}(a) presents the search results for Qwen2.5-1.5B. For each layer, we extract the corresponding subnetwork from the super network by configuring that layer as full attention while setting all remaining layers to linear attention. We evaluate the accuracy or loss of each subnetwork on a given task and visualize the results using a heatmap. Our analysis reveals three key findings:
+
+\finding{1}{In the pre-trained full-attention model, not all attention layers contribute equally. For MMLU, only two layers exhibit critical importance, while for retrieval tasks, just two to three layers are particularly crucial.}
+
+\finding{2}{Different attention layers contribute to different capabilities. Layers that are critical for MMLU accuracy are not necessarily important for retrieval tasks.}
+
+\finding{3}{The pattern of attention importance becomes more intricate for complex tasks like mathematical reasoning. Fortunately, the combined set of top critical layers identified for MMLU and retrieval already encompasses most of the key layers needed for math.}
+
+In addition to these key findings, we observe that the search results remain consistent when using different linear attention operations. In our final experiments, we use GLA \cite{yang2023gated} in the once-for-all super network training for simplicity and slightly improved training throughput.
+
+\subsection{Linear Attention Block Selection}
+\label{subsec:attention_block_search}
+
+Building on the discovered full-attention layer placement, we conduct an attention block search to identify the most suitable linear attention block for our setup. In our experiments, we evaluate six SOTA linear attention blocks, including RWKV7 \cite{peng2025rwkv}, RetNet \cite{sun2023retentive}, Mamba2 \cite{dao2024transformers}, GLA \cite{yang2023gated}, Deltanet \cite{yang2024parallelizing}, and Gated DeltaNet \cite{yang2024gated}.
+
+After initial efficiency profiling, we observe that RWKV7 exhibits significantly lower training throughput compared to other linear attention blocks, possibly due to suboptimal kernel implementation. Consequently, we exclude it from our training experiments. The results, summarized in Table~\ref{tab:ablation_block_search}, indicate that Gated DeltaNet achieves the best overall accuracy among the evaluated linear attention blocks. This is attributed to the combination of two factors: (1) the Data-Dependent Gating Mechanism~\cite{unreasonable_effectiveness_gating}, which dynamically controls whether the model should focus more on the current token or the history state, and (2) the Delta Rule~\cite{prados1989neural}, which updates the history state with the information increment from the current token, to save the limited state memory. Therefore, we proceed with Gated DeltaNet in our experiments.
+
+\begin{table}[t]
+    \small\centering\setlength{\tabcolsep}{3pt}
+    \begin{tabular}{ l | c c | c c | c c c c }
+        \toprule
+        \multirow{2}{*}{\textbf{Attention Block}} & \textbf{Data-Depend} & \textbf{Delta} & \multicolumn{2}{c|}{\textbf{Throughput $\uparrow$}} & \multicolumn{4}{c}{\textbf{Accuracy $\uparrow$}} \\
+        & \textbf{Gating} & \textbf{Rule} & \textbf{Training} & \textbf{Inference} & \textbf{MMLU} & \textbf{Math} & \textbf{Retreival} & \textbf{Common.} \\
+        \midrule
+        \color{gray} RWKV7 \cite{peng2025rwkv} & \color{gray} \ding{51} & \color{gray} \ding{51} & \color{gray} 123 & \color{gray} 2,542 & \color{gray} - & \color{gray} - & \color{gray} - & \color{gray} - \\
+        RetNet \cite{sun2023retentive}        &        &        & 269 & 2,535 & 53.6 & 29.9 & 63.7 & 58.1 \\
+        Mamba2 \cite{dao2024transformers}     &        &        & 273 & 3,220 & 51.5 & 26.0 & 68.9 & 57.5 \\
+        GLA \cite{yang2023gated}              & \ding{51} &        & 265 & 3,079 & 55.8 & 31.2 & 66.6 & 58.5 \\
+        Deltanet \cite{yang2024parallelizing} &        & \ding{51} & 254 & 2,955 & 48.9 & 27.4 & 67.9 & 56.6 \\
+        Gated DeltaNet \cite{yang2024gated}   & \ding{51} & \ding{51} & 247 & 2,980 & 55.6 & 32.3 & 69.3 & 58.7 \\
+        \midrule
+        \rowcolor{mitblue} JetBlock\xspace         & \ding{51} & \ding{51} & 233 & 2,885 & 56.3 & 32.8 & 69.9 & 58.5 \\
+        \rowcolor{mitblue} + {\scriptsize Hardware-Aware Search} & \ding{51} & \ding{51} & 227 & 2,883 & \textbf{58.1} & \textbf{34.9} & \textbf{70.4} & \textbf{59.5} \\
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Accuracy and Efficiency of JetBlock\xspace}. JetBlock\xspace is designed through \textbf{Linear Attention Block Selection}, \textbf{New Attention Block Design}, and \textbf{Hardware-Aware Search} in PostNAS\xspace. It achieves higher accuracy than previous linear attention blocks while maintaining comparable training and inference efficiency.}
+    \label{tab:ablation_block_search}
+\end{table}
+
+\begin{table}[t]
+    \small\centering\setlength{\tabcolsep}{7pt}
+    \begin{tabular}{ c c c | c c | c | c c }
+        \toprule
+        \thead{$d_K$} & \thead{$d_V$} & \thead{$n_{\text{head}}$} & \thead{Params \\ (B)} & \thead{Cache Size \\ (MB)} & \thead{Throughput \\ (token/s)} $\uparrow$ & \thead{Retrieval \\ Accuracy} $\uparrow$ & \thead{Math \\ Accuracy} $\uparrow$ \\
+        \midrule
+        256 & 288 & 4  & 1.62 & 154 & 2,969 & 67.6 & 31.3\\
+        \rowcolor{shadecolor}
+        192 & 384 & 4  & 1.64 & 154 & 2,961 & 69.3 & 32.3\\
+        128 & 576 & 4  & 1.70 & 154 & 2,979 & 69.5 & 32.5\\
+        \midrule
+        256 & 144 & 8  & 1.66 & 154 & 2,986 & 68.3 & 32.1\\
+        192 & 192 & 8  & 1.70 & 154 & 2,970 & 70.6 & 32.8 \\
+        128 & 288 & 8  & 1.74 & 154 & 2,971 & 69.6 & 33.2 \\
+        \midrule
+        128 & 192 & 12 & 1.78 & 154 & 2,959 & 68.8 & 32.9   \\
+        \rowcolor{mitblue}
+        96  & 256 & 12 & 1.84 & 154 & 2,955 & 69.6 & 34.8 \\
+        64  & 384 & 12 & 1.98 & 154 & 2,952 & 70.1 & 34.2 \\
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Detailed Results of Hardware-Aware Architecture Search.} The gray row is the original design \cite{yang2024gated}, while the blue row shows the new design produced by our hardware-aware architecture search.}
+    \label{tab:ablation_architecture_hyperparameter_search}
+\end{table}
+
+\subsection{New Attention Block Design}
+\label{subsec:new_attention_block_design}
+
+We propose a new linear attention block, JetBlock\xspace, designed to enhance the model's expressive power by incorporating dynamic convolution \cite{wu2019pay,cai2024condition} into linear attention. Convolution has been shown to be essential for achieving strong accuracy in many linear attention blocks \cite{yang2024gated,cai2023efficientvit}. However, prior works typically use static convolution kernels, which cannot adapt their feature extraction patterns based on the input.
+
+To address this limitation, we introduce a kernel generator module that dynamically produces convolution kernels based on the input features. The overall structure is shown in Figure~\ref{fig:roadmap} (\#3). This module shares the same input as the Q/K/V projection layer and begins with a linear reduction layer to improve efficiency, using a reduction ratio of 8. A SiLU activation function \cite{elfwing2018sigmoid} is applied, followed by a final linear layer that outputs the convolution kernel weights.
+
+We adopt Gated DeltaNet for time-mixing, as it performs best compared with other designs as discussed in Section~\ref{subsec:attention_block_search}.
+
+We apply the dynamic convolution kernels to the value (V) tokens, as applying them to the query (Q) or key (K) tokens offers little benefit.
+Furthermore, we find that static convolutions on Q and K can be removed with negligible impact on the final model accuracy once dynamic convolution is applied to V.
+We adopt this design in our final experiments for its slightly improved efficiency. Table~\ref{tab:ablation_block_search} compares JetBlock\xspace with previous linear attention blocks. It provides better accuracy on math reasoning and retrieval tasks than Gated DeltaNet while maintaining similar efficiency.
+
+\subsection{Hardware-Aware Architecture Search}
+\label{subsec:hardware_aware_architecture_search}
+
+After finalizing the macro architecture, specifically the placement of full-attention layers, and selecting the linear attention block, we perform a hardware-aware architecture search to optimize core architectural hyperparameters, including key/value dimension and the number of attention heads.
+
+Conventionally, parameter size is the primary efficiency metric used to guide model architecture design. However, this approach is suboptimal, as parameter count does not directly correlate with hardware efficiency. We address this limitation by using the generation throughput as a direct target for selecting architectural hyperparameters. We find that:
+\finding{4}{KV cache size is the most critical factor influencing long-context and long-generation throughput. When the KV cache size is constant, models with different parameter counts exhibit similar generation throughput (Table~\ref{tab:ablation_architecture_hyperparameter_search}).}
+This is because the decoding stage is typically memory-bandwidth-bound rather than compute-bound. In long-context scenarios, the KV cache often consumes more memory than the model weights. Reducing its size decreases memory transfer time per decoding step and enables a larger batch size, thereby improving the generation throughput.
+
+Based on Finding 4, we fix the KV cache size to match the original design and conduct a small-scale grid search over the key dimension, value dimension, and number of attention heads. Table~\ref{tab:ablation_architecture_hyperparameter_search} summarizes the results, where all variants use the same linear attention block (i.e., Gated DeltaNet) but have different configurations. The blue row represents our final design, while the gray row corresponds to the original design. Our final configuration achieves a generation throughput comparable to the original while incorporating more parameters and improving accuracy. From Table~\ref{tab:ablation_block_search}, we can see that our hardware-aware search in PostNAS\xspace boosts the JetBlock\xspace's accuracy, while maintaining training and inference throughput.
+
+\section{Experiments}
+\label{sec:exp}
+
+\subsection{Setup}
+\label{subsec:exp_setup}
+
+\begin{table}[t]
+    \small\centering\setlength{\tabcolsep}{3pt}
+    \begin{tabular}{l f | g g | g | g g g}
+        \toprule
+        \rowcolor{white} & & \textbf{Params} & \textbf{Cache Size} & \multicolumn{1}{c|}{\textbf{Throughput}} & \textbf{MMLU} & \textbf{MMLU-Pro} & \textbf{BBH} \\
+        \rowcolor{white} \multirow{-2}{*}{\textbf{Type}} & \multirow{-2}{*}{\textbf{Model}} & \textbf{(B)} & \textbf{(MB)}  & \textbf{(token/s) $\uparrow$} & \textbf{Acc. $\uparrow$} & \textbf{Acc. $\uparrow$} & \textbf{Acc. $\uparrow$} \\
+        \midrule
+        \rowcolor{white} & Qwen2.5-1.5B \cite{yang2024qwen2}             & 1.5                            &    1,792         &         241              &       59.5         & 28.9             & 44.1 \\
+        \rowcolor{white} & Qwen3-1.7B-Base \cite{qwen3}                  & 1.7                            &    7,168         &         61               &       60.3         &  37.8            & 54.2 \\
+        \rowcolor{white} & Llama3.2-3B \cite{grattafiori2024llama}       & 3.0                            &    7,168         &          60              &       54.9         &  25.0            & 47.1 \\
+        \rowcolor{white} & MiniCPM-2B-128K \cite{hu2024minicpm}          & 2.8                            &    23,040        &          18              &       46.0         &  18.0            & 36.5 \\
+        \rowcolor{white} & MobileLLM-1.5B \cite{mobilellm}               & 1.5                            &    4,320         &          101             &       26.0         &  9.4             &  27.2   \\
+        \rowcolor{white} & Smollm2-1.7B \cite{allal2025smollm2}          & 1.7                            &    12,288        &          32              &       48.5         &  18.3            & 35.1 \\
+        \cmidrule{2-8}
+        \rowcolor{white} & DeepSeek-V3-Small@1.3T \cite{liu2024deepseek} & 2.2/15                         &    -             &          -               &       53.3         &  -               & - \\
+        \rowcolor{white} \multirow{-8}{*}{$O(n^2)$} & Moonlight@1.2T \cite{liu2025muon} &     2.2/15      &    -             &          -               &       60.4         &  28.1            & 43.2 \\
+        \midrule
+        \rowcolor{white} & Mamba2-2.7B \cite{dao2024transformers}        & 2.7                            &    80            &        2,507             &       25.1         &  8.6             & 25.7 \\
+        \rowcolor{white} & RWKV7-1.5B \cite{peng2025rwkv}                & 1.5                            &    24            &        3,050             &       41.0         &  13.4            & 15.9 \\
+        \rowcolor{white} \multirow{-3}{*}{$O(n)$} & Rec.Gemma-2B \cite{botev2024recurrentgemma}  & 2.0    &    16            &        2,355             &       28.6         &  12.8            & 33.3 \\
+        \midrule
+        \rowcolor{white} & Gemma3n-E2B \cite{matformer}                  & 2.0                            &   768            &         701              &       53.9         &  24.3            & 45.1 \\
+        \rowcolor{white} & Hymba-1.5B \cite{dong2024hymba}               & 1.5                            &   240            &         180              &       49.7         &  17.4            & 29.8 \\
+        \rowcolor{white} & Zamba2-1.2B \cite{glorioso2024zamba2}         & 1.2                            &   6,114          &         71               &       43.1         &  14.2            & 19.6 \\
+        \cmidrule{2-8}
+                         & \textbf{Jet-Nemotron\xspace-2B}                        & 2.0                            &   154            &         2,885            &   \underline{60.8} & \underline{39.0} & \underline{58.3} \\
+        \multirow{-6}{*}{Hybrid}
+                         & \textbf{Jet-Nemotron\xspace-4B}                        & 4.0                            &   258            &         1,271            &    \textbf{65.2}   &  \textbf{44.2}   & \textbf{65.0}  \\
+
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Results on MMLU(-Pro) and BBH.} DeepSeek-V3-Small@1.3T and Moonlight@1.2T are MoE models with 2.2B activated and 15B total parameters, trained on 1.3T and 1.2T tokens, respectively.}
+    \label{tab:main_mmlu}
+\end{table}
+
+\begin{table}[t]
+    \small\centering\setlength{\tabcolsep}{2pt}
+    \begin{tabular}{ l f | g | g | g g g g g }
+        \toprule
+         \rowcolor{white} & & \textbf{Throughput} & \multicolumn{6}{c}{\textbf{Accuracy $\uparrow$}}  \\
+         \cmidrule{4-9}
+        \rowcolor{white} \multirow{-2}{*}{\textbf{Type}} & \multirow{-2}{*}{\textbf{Model}} & \textbf{(token/s) $\uparrow$} & \textbf{Avg.} & \textbf{GSM8K} & \textbf{MATH} & \textbf{MathQA} & \textbf{MMLU-Stem} & \textbf{GPQA}  \\
+        \midrule
+        \rowcolor{white} & Qwen2.5-1.5B \cite{yang2024qwen2}             & 241   & 38.4             & 62.4              & 13.1              & 34.4              & 52.7              & 29.4              \\
+        \rowcolor{white} & Qwen3-1.7B-Base \cite{qwen3}                  & 61    & 42.3         & 62.8              & 16.7              & 46.0              & 50.8              & 27.9                            \\
+        \rowcolor{white} & Llama3.2-3B \cite{grattafiori2024llama}       & 60    & 28.8             & 25.8              & 8.6               & 34.2              & 45.3              & 30.1                             \\
+        \rowcolor{white} & MiniCPM-2B-128K \cite{hu2024minicpm}          & 18    & 27.6             & 39.2              & 5.9               & 28.5              & 36.3              & 28.1                             \\
+        \rowcolor{white} \multirow{-5}{*}{$O(n^2)$} & Smollm2-1.7B \cite{allal2025smollm2}
+                                                                         & 32    & 28.9             & 30.3              & 9.2               & 33.7              & 41.3              & 30.1                           \\
+        \midrule
+        \rowcolor{white} & Mamba2-2.7B \cite{dao2024transformers}        & 2,507 & 16.6             & 3.0               & 3.9               & 24.3              & 26.6              & 25.3                          \\
+        \rowcolor{white} & RWKV7-1.5B \cite{peng2025rwkv}                & 2,669 & 18.3             & 5.6               & 0.8               & 27.2              & 34.9              & 23.0                          \\
+        \rowcolor{white} \multirow{-3}{*}{$O(n)$}
+                         & Rec.Gemma-2B \cite{botev2024recurrentgemma}   & 2,355 & 20.8             & 13.9              & 7.6               & 25.3              & 28.5              & 28.6                          \\
+        \midrule
+        \rowcolor{white} & Gemma3n-E2B \cite{matformer}                  & 701   & 28.3             & 24.9              & 10.1              & 31.1              & 45.7              & 31.8                          \\
+        \rowcolor{white} & Hymba-1.5B \cite{dong2024hymba}               & 180   & 23.1             & 17.9              & 0.8               & 28.0              & 40.9              & 27.9                          \\
+        \rowcolor{white} & Zamba2-1.2B \cite{glorioso2024zamba2}         & 71    & 24.8             & 28.1              & 5.9               & 26.0              & 36.5              & 27.7                          \\
+        \cmidrule{2-9}
+                         & \textbf{Jet-Nemotron\xspace-2B}                        & 2,885 & \underline{49.6} & \underline{76.2}  & \underline{23.3}  & \textbf{53.8}     & \underline{62.7}  & \underline{32.1}    \\
+        \multirow{-6}{*}{Hybrid}
+                         & \textbf{Jet-Nemotron\xspace-4B}                        & 1,271 & \textbf{51.3}    & \textbf{78.7}     & \textbf{25.2}     & \underline{52.5}  & \textbf{65.6}     & \textbf{34.6}        \\
+
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Results on Math Tasks.}}
+    \label{tab:main_math}
+\end{table}
+
+\myparagraph{Jet-Nemotron\xspace Model Family.} We construct two versions of Jet-Nemotron\xspace with different parameter sizes: Jet-Nemotron\xspace-2B and Jet-Nemotron\xspace-4B. We use the Retrieval task to guide the placement of full attention layers and the MMLU task to guide the placement of sliding window attention (SWA) layers.
+Jet-Nemotron\xspace-2B is built upon Qwen2.5-1.5B \cite{yang2024qwen2}, incorporating two full-attention layers (No.~15 and 20) for retrieval tasks and two sliding window attention (SWA) layers (No.~21 and 22) for multiple-choice tasks like MMLU.
+We find multiple-choice tasks mainly rely on the pattern-matching property of the softmax operation to route the knowledge of answers to their options. SWA effectively preserves the accuracy on such tasks.
+The remaining attention layers are replaced with JetBlock\xspace. Similarly, Jet-Nemotron\xspace-4B is based on Qwen2.5-3B and includes three full-attention layers (No.~18, 21, 33) and seven SWA layers (No.~6, 17, 20, 22, 23, 26, and 28). We summarize the final model architectures in Appendix~\ref{app:model_arch}.
+
+\myparagraph{Training Details.} The training consists of two stages. In the first stage, we freeze the MLPs and train the model using a distillation loss. In the second stage, we perform full-model training.
+At the first stage, we use a combination of Nemotron-CC~\cite{su2024nemotron} and Redstone-QA~\cite{chang2024redstone} as our pre-training corpus and train Jet-Nemotron\xspace models for 50B tokens.
+This is also the setting in Section~\ref{sec:method} where we perform PostNAS\xspace.
+At the second stage, we include more high-quality data from math~\cite{zhou2025megamath} and coding~\cite{python-edu,swallow-math-code} domains into our data mixture.
+The models are then trained on 350B tokens. We summarize the experimental costs in Appendix~\ref{app:exp_time}.
+
+\myparagraph{Evaluation Details.} We evaluate Jet-Nemotron\xspace across mainstream benchmark settings: MMLU(-Pro)~\cite{hendrycks2020measuring,wang2024mmlu}, mathematical reasoning \cite{hendrycks2020measuring,rein2024gpqa,amini2019mathqa,cobbe2021training}, commonsense reasoning \cite{boolq,arc,piqa,winogrande,truthfulqa,openbookqa}, retrieval~\cite{fda,swde,squad}, coding~\cite{mbpp,humaneval,cruxeval,evalplus}, and long-context tasks~\cite{longbench}. We compare our models against state-of-the-art full-attention models \cite{grattafiori2024llama,yang2024qwen2,qwen3}, linear attention models \cite{peng2025rwkv,dao2024transformers}, and hybrid models \cite{team2025gemma,dong2024hymba}. We adopt 4-shot evaluation for GSM8K~\cite{cobbe2021training} and MATH~\cite{hendrycks2020measuring} and 5-shot evaluation for GPQA~\cite{rein2024gpqa} and MMLU-Pro~\cite{wang2024mmlu}. We use the official implementation of EvalPlus~\cite{evalplus} and CRUXEval~\cite{cruxeval} for coding tasks. For all other tasks, we use the zero-shot setting. All evaluations are based on LM-Evaluation-Harness~\cite{lm-eval-harness}.
+
+\myparagraph{Throughput Testbed.}
+Our throughput evaluation was performed on a [REDACTED] [REDACTED] server, featuring [REDACTED], 2 Intel Xeon Platinum 8480C (112 cores) CPUs, and 2TB of RAM.
+For fair and consistent comparisons, we employ the latest available software versions.
+Specifically, our environment include Pytorch 2.7.0 and Triton 3.3.0.
+We implement the full-attention block with FlashAttention 2.7.4~\cite{flash_attention_2} and linear attention blocks with Flash-Linear-Attention 0.2.1~\cite{fla}.
+Model inference is based on the Transformers 4.52.0 implementation~\cite{wolf-etal-2020-transformers}. The context length is 64K, except stated explicitly, and each model is tested on [REDACTED].
+We report the cache sizes for a 64K input context in Table~\ref{tab:main_mmlu}.
+When testing the throughput, we adopt chunk-prefilling \cite{chunk_prefilling} and search for the chunk sizes to maximize the batch size for each model under the constraint of the [REDACTED] memory. In this way, we measure the highest achievable decoding throughput on the device. We list the batch sizes used for each model in Appendix~\ref{app:throughput}.
+
+\subsection{Main Results on Accuracy}
+
+Jet-Nemotron\xspace-2B even outperforms recent MoE models like DeepSeek-V3-Small~\cite{liu2024deepseek} and Moonlight~\cite{liu2025muon} with larger activated parameters (2.2B) and much larger total parameters (15B). When scaled to 4B parameters, Jet-Nemotron\xspace-4B \textit{still maintains a 21$\times$ throughput advantage against Qwen3-1.7B-Base}.
+
+\myparagraph{Results on Long-Context Tasks.}
+A common concern with linear and hybrid architectures is their accuracy on long-context tasks.
+In Table~\ref{tab:main_longbench}, we evaluate this on LongBench~\cite{longbench} up to a 64K context length. Our findings show that Jet-Nemotron\xspace-2B, with two full-attention layers, achieves performance comparable to leading models like Qwen2.5-1.5B and Gemma3n-E2B, which feature considerably more such layers.
+
+ With significantly fewer full-attention layers and smaller KV cache size, Jet-Nemotron\xspace-2B and Jet-Nemotron\xspace-4B deliver 47$\times$ and 21$\times$ higher generation throughput than Qwen3-1.7B-Base, respectively.
+
+\subsection{Efficiency Benchmark Results} Figure~\ref{fig:speedup} shows the throughput comparison between Qwen3-1.7B-Base and Jet-Nemotron\xspace-2B across various context lengths.
+During the prefilling stage, Jet-Nemotron\xspace-2B is initially 1.14 and 1.15 times faster than Qwen3-1.7B-Base at shorter context lengths (4K and 8K). This can be further improved by designing a better optimized kernel implementation of the JetBlock\xspace. As the context length increases, the benefits of linear attention become prominent, making Jet-Nemotron\xspace-2B achieve 6.14$\times$ speedup at a 256K context length.
+
+Since Jet-Nemotron\xspace-2B includes 2 full-attention layers with 2 groups of key-value states, its theoretical maximum speedup is $14 \times 4=56$ times compared to Qwen3-1.7B-Base with 28 full-attention layers, where each layer contains 8 groups of key-value states. In our throughput testbed, Jet-Nemotron\xspace-2B achieves a 15.6$\times$ speedup at a 4K context length and up to a 53.6$\times$ speedup at a 256K context length, almost reaching the theoretical upper bound.
+
+\begin{figure}
+\caption{\textbf{Efficiency Comparison Across Different Context Lengths.} Jet-Nemotron\xspace-2B achieves up to a 6.14$\times$ speedup in prefilling and a 53.6$\times$ speedup in decoding compared to Qwen3-1.7B-Base.}
+\end{figure}
+
+\appendix
+\section{Experimental Details}
+\label{app:exp_detail}
+
+\subsection{Final Model Architecture}
+\label{app:model_arch}
+The final Jet-Nemotron\xspace models are composed of a stack of blocks, each containing a Multi-Layer Perceptron (MLP) layer and an attention layer. The attention layer is selected from one of three types: full attention, sliding window attention, or JetBlock\xspace. The detailed architecture configurations are presented in Table~\ref{tab:overall_arch}.
+\begin{table}[ht]
+    \centering\small
+    \begin{tabular}{@{}lcc@{}}
+    \toprule
+     & \textbf{Jet-Nemotron\xspace-2B} & \textbf{Jet-Nemotron\xspace-4B} \\ \midrule
+    Total blocks & 28 & 36 \\
+    Full Attention Layers & No. 15, 20 & No. 18, 21, 22, 28, 33 \\
+    Sliding Window Attention Layers & No. 21, 22 & No. 17, 20, 23, 24, 26 \\
+    Vocabulary Size & 151,643 & 151,643 \\
+    Hidden Size & 1,536 & 2,048 \\
+    MLP Intermediate Size & 8,960 & 11,008 \\ \bottomrule
+    \end{tabular}
+    \caption{The overall model architectures of Jet-Nemotron\xspace families.}
+    \label{tab:overall_arch}
+\end{table}
+
+The full attention and sliding window attention layers use grouped-query attention~\cite{gqa} and are configured as in Table~\ref{tab:arch_full_attn}. For sliding window attention layers, the window size is set to 1,152 in Jet-Nemotron\xspace-2B and 2,048 in Jet-Nemotron\xspace-4B.
+
+\begin{table}[ht]
+    \centering\small
+    \begin{tabular}{@{}lccc@{}}
+    \toprule
+    \textbf{Full Attention / SWA} & \textbf{Jet-Nemotron\xspace-2B} & \textbf{Jet-Nemotron\xspace-4B} \\ \midrule
+    Attention Head Number & 12 & 16 \\
+    Dimensions of Q/K/V & 128 & 128 \\
+    K/V Head Number & 2 & 2 \\
+    Position Embedding & RoPE & RoPE \\ \bottomrule
+    \end{tabular}
+    \caption{The configurations of full-attention layers in Jet-Nemotron\xspace models.}
+    \label{tab:arch_full_attn}
+\end{table}
+
+The configuration of JetBlock\xspace are shown in Table~\ref{tab:arch_jetlm} :
+
+\begin{table}[ht]
+    \centering\small
+    \begin{tabular}{@{}lcc@{}}
+    \toprule
+    \textbf{JetBlock\xspace} & \textbf{Jet-Nemotron\xspace-2B} & \textbf{Jet-Nemotron\xspace-4B} \\ \midrule
+    Q/K Dimension & 96 & 128 \\
+    V Dimension & 256 & 256 \\
+    Head Number & 12 & 16 \\
+    Convolution Kernel Size & 4 & 4 \\
+    DConv Generator Hidden Size & 32 & 32 \\ \bottomrule
+    \end{tabular}
+    \caption{The configurations of JetBlock\xspace.}
+    \label{tab:arch_jetlm}
+\end{table}
+
+\subsection{Experimental Costs}
+\label{app:exp_time}
+Table~\ref{tab:exp_time} summarizes the costs for PostNAS\xspace and training the Jet-Nemotron\xspace-2B model. We used [REDACTED] in parallel. The reported [REDACTED] hours already account for the total number of devices.
+
+\begin{table}[ht]
+    \centering \small
+    \begin{tabular}{@{}llcccc@{}}
+    \toprule
+     &  & Tokens (B) & ZFLOPs & Time (H100 GPU Hours) \\ \midrule
+    \multirow{4}{*}{PostNAS\xspace} & Full Attention Placement and Elimination & 50 & 0.8 & [REDACTED] \\
+     & Linear Attention Block Selection & 50 & 4.0 & [REDACTED] \\
+     & New Attention Block Design & 50 & 0.8 & [REDACTED] \\
+     & Harware-Aware Arch Search & 50 & 7.2 & [REDACTED] \\ \midrule
+    \multirow{2}{*}{Training} & Stage1 & 50 & 0.8 & [REDACTED] \\
+     & Stage2 & 350 & 5.6 & [REDACTED] \\ \bottomrule
+    \end{tabular}
+    \caption{Experimental Costs for PostNAS\xspace and training the Jet-Nemotron\xspace-2B model.}\label{tab:exp_time}
+\end{table}
+
+\subsection{Throughput Measurement}
+\label{app:throughput}
+Throughout the experiments, we measure the maximum reachable prefilling and decoding throughput of Jet-Nemotron\xspace and the baselines on [REDACTED].
+This is achieved by adjusting the chunk size in chunk-prefilling~\cite{chunk_prefilling} to maximize the decoding batch size without sacrificing the prefilling throughput.
+We list the optimized batch size and the corresponding chunk size for each model in Table~\ref{tab:efficiency_hyper_param}. The prefilling context length is 64K. Since the KV cache memory dominates [REDACTED] usage during inference, by reducing the memory footprint per sequence, smaller caches allow more sequences to be processed in parallel, greatly boosting generation throughput.
+\begin{table}[ht]
+    \centering \small
+    \begin{tabular}{c|cc}
+        \toprule
+        Model           & Batch Size      & Chunk Size \\
+        \midrule
+        Qwen2.5-1.5B    & 32              & 8,192 \\
+        Qwen3-1.7B      & 8               & 16,384 \\
+
+        Llama3.2-1B     & 32              & 4,096 \\
+        MiniCPM-2B-128K & 2               & 2,048 \\
+        Pythia-2.8B     & 2               & 16,384 \\
+        Smollm2-1.7B    & 4               & 16,384 \\
+
+        Mamba2-2.7B     & 128             & 1,024 \\
+        RWKV7-1.5B      & 256             & 2,048 \\
+        Rec.Gemma-2B    & 128             & 512 \\ \midrule
+
+        Gemma3n-E2B     & 64              & 4,096 \\
+        Gemma2-2.6B     & 16              & 2,048 \\
+        Hymba-1.5B      & 64              & 512 \\
+        Zamba2-1.2B     & 8               & 8,192 \\ \midrule
+        Jet-Nemotron\xspace-2B        & 128             & 2,048 \\
+        Jet-Nemotron\xspace-4B        & 64             & 1,024\\
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Hyper-Parameters in Efficiency Measurement.} We adjust the chunk size to maximize decoding batch size without compromising prefilling throughput.}
+    \label{tab:efficiency_hyper_param}
+\end{table}
+
+\subsection{Controlled Study on Training Data}
+To exclude the influence of training data, we continually pre-train the baseline models (Qwen2.5, RWKV-7, and Mamba-2) on Jet-Nemotron\xspace’s training dataset to provide a more comprehensive evaluation. The results in Table~\ref{tab:continual} show that Jet-Nemotron\xspace-2B outperforms all these finetuned baseline models by a significant margin.
+
+\begin{table}[htbp]
+\centering
+\small
+\label{tab:model_benchmark_comparison}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{MMLU} & \textbf{Math} & \textbf{Commonsense} & \textbf{Retrieval} \\
+\midrule
+Qwem2.5-1.5B-continual & 56.7 & 37.6 & 59.8 & 71.5 \\
+Mamba2-2.7B-continual & 41.0 & 22.5 & 56.9 & 55.9 \\
+RWKV7-1.5B-continual & 49.8 & 25.2 & 59.3 & 57.2 \\
+Jet-Nemotron\xspace-2B & \textbf{59.6} & \textbf{40.2} & \textbf{61.7} & \textbf{73.6} \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Controlled Study on Training Data}. All models are pre-trained or continually pre-trained on the Jet-Nemotron\xspace stage-2 training corpus discussed in Section~\ref{subsec:exp_setup}.}
+\label{tab:continual}
+\end{table}
+
+\subsection{Throughput Results on Lower-End Hardware}
+We measure the throughput of Jet-Nemotron\xspace-2B and Qwen2.5-1.5B on the [REDACTED] Jetson Orin (32GB) and [REDACTED] with a context length of 64K.
+
+\subsection{Comparison to Falcon-H1}
+We compare our work with the concurrent Falcon-H1~\cite{falconh1}, a hybrid model that incorporates Mamba2~\cite{dao2024transformers} and full attention. Unlike Jet-Nemotron\xspace, which alternates between component types at the layer level, Falcon-H1 employs a head-wise hybrid strategy. As shown in Table~\ref{tab:falcon_h1}, Jet-Nemotron\xspace-2B outperforms Falcon-H1-1.5B and is comparable to Falcon-H1-1.5B-deep in accuracy, while achieving significantly higher generation throughput. Jet-Nemotron\xspace-4B outperforms both the two Falcon-H1 models while still achieves higher generation throughput. This efficiency gap arises because the head-wise strategy requires sequential computation of Mamba2 and full attention operations within a single layer, thereby limiting parallelism. The ``-deep'' variant further exacerbates this issue by reducing model width in favor of greater depth.
+
+\begin{table}[t]
+    \small\centering\setlength{\tabcolsep}{4pt}
+    \begin{tabular}{f | g | g g g g g g}
+        \toprule
+        \rowcolor{white} \multirow{2}{*}{\textbf{Model}} & \textbf{Throughput} & \multicolumn{6}{c}{\textbf{Accuracy $\uparrow$}}\\
+        \cmidrule{3-8}
+        \rowcolor{white} & \textbf{(token/s) $\uparrow$} & \textbf{MMLU} & \textbf{MATH} & \textbf{Common.} & \textbf{Retrieval} & \textbf{Code} & \textbf{Long-Context} \\
+        \midrule
+        \rowcolor{white} Falcon-H1-1.5B \cite{falconh1}            & 223   & 60.5                      & 40.1         & 59.9          & 73.5          & 56.0          & 40.7          \\
+        \rowcolor{white} Falcon-H1-1.5B-deep \cite{falconh1}              & 66    & \underline{63.5}          & 46.8          & 60.6          & \underline{74.6} & \underline{60.3}          & 33.4 \\
+        \midrule
+        \textbf{Jet-Nemotron\xspace-2B}                                          & 2,885 & 60.8          & \underline{49.6}          & \underline{62.0}          & 74.2          & 59.5          & \underline{41.1}          \\
+        \textbf{Jet-Nemotron\xspace-4B}                                        & 1,271 & \textbf{65.2} & \textbf{51.3}          & \textbf{64.7}          & \textbf{76.2} & \textbf{63.5}          & \textbf{43.9}          \\
+
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Comparison with Falcon-H1.}}
+    \label{tab:falcon_h1}
+\end{table}

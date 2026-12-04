@@ -1,0 +1,342 @@
+\section{Kernel Highlight}
+\label{appendix:kernel-highlight}
+
+As an example, we look at one the task form our evaluation set, \texttt{Conv3D\_GELU\_Tanh\_Clamp}:
+
+\begin{lstlisting}
+import torch
+import torch.nn as nn
+
+class Model(nn.Module):
+    """
+    Model using Conv3d, GELU, Clamp, Tanh
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, clamp_min, clamp_max):
+        super(Model, self).__init__()
+        self.conv = nn.Conv3d(in_channels, out_channels, kernel_size)
+        self.clamp_min = clamp_min
+        self.clamp_max = clamp_max
+
+    def forward(self, x):
+        """
+        Forward pass of the model.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, in_channels, depth, height, width).
+
+        Returns:
+            torch.Tensor: Output tensor of shape (batch_size, out_channels, depth-kernel_size+1, height-kernel_size+1, width-kernel_size+1).
+        """
+        x = self.conv(x)
+        x = torch.tanh(x)
+        x = torch.clamp(x, min=self.clamp_min, max=self.clamp_max)
+        x = torch.nn.functional.gelu(x)
+        return x
+\end{lstlisting}
+
+
+The task is made up of a computationally intensive function (\texttt{3D convolution}) and a series of lightweight functions (\texttt{tanh, clamp, gelu}).
+
+The model implements a correct solution in the first turn by fusing the kernels, but it only achieves a speedup of \textbf{1.06x} over the reference implementation.
+
+% \UseRawInputEncoding
+\begin{lstlisting}
+    import torch
+from torch.utils.cpp_extension import load_inline
+import math
+
+class ModelNew(torch.nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, clamp_min, clamp_max):
+        super(ModelNew, self).__init__()
+        self.clamp_min = clamp_min
+        self.clamp_max = clamp_max
+        
+        # Initialize convolution weights and bias
+        self.weight = torch.nn.Parameter(torch.empty(out_channels, in_channels, kernel_size, kernel_size, kernel_size))
+        self.bias = torch.nn.Parameter(torch.empty(out_channels))
+        # Weight initialization following PyTorch's Conv3d default
+        torch.nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        fan_in, _ = torch.nn.init._calculate_fan_in_and_fan_out(self.weight)
+        bound = 1 / math.sqrt(fan_in)
+        torch.nn.init.uniform_(self.bias, -bound, bound)
+
+        # Define the fused convolution and activation CUDA kernel
+        conv_activation_source = """
+        #include <torch/extension.h>
+        #include <cuda_runtime.h>
+        #include <math.h>
+        
+        __global__ void conv_activation_kernel(const float* input, const float* weights, const float* bias, float* output, 
+                                              int N, int C_in, int D, int H, int W, int C_out, int kD, int kH, int kW, 
+                                              float clamp_min, float clamp_max) {
+            int idx = blockIdx.x * blockDim.x + threadIdx.x;
+            const int W_out = W - kW + 1;
+            const int H_out = H - kH + 1;
+            const int D_out = D - kD + 1;
+            const int total_elements = N * C_out * D_out * H_out * W_out;
+            if (idx >= total_elements) return;
+
+            // Decompose index into output coordinates
+            int w_out = idx % W_out;
+            int h_out = (idx / W_out) % H_out;
+            int d_out = (idx / (W_out * H_out)) % D_out;
+            int f = (idx / (W_out * H_out * D_out)) % C_out;
+            int n = idx / (C_out * D_out * H_out * W_out);
+
+            float sum = 0;
+            for (int c = 0; c < C_in; ++c) {
+                for (int kd = 0; kd < kD; ++kd) {
+                    for (int kh = 0; kh < kH; ++kh) {
+                        for (int kw = 0; kw < kW; ++kw) {
+                            // Input tensor index calculation
+                            int d_in = d_out + kd;
+                            int h_in = h_out + kh;
+                            int w_in = w_out + kw;
+                            int input_idx = n * C_in * D * H * W +
+                                            c * D * H * W +
+                                            d_in * H * W +
+                                            h_in * W +
+                                            w_in;
+                            // Weight tensor index calculation
+                            int weight_idx = f * C_in * kD * kH * kW +
+                                             c * kD * kH * kW +
+                                             kd * kH * kW +
+                                             kh * kW +
+                                             kw;
+                            sum += input[input_idx] * weights[weight_idx];
+                        }
+                    }
+                }
+            }
+            sum += bias[f];
+
+            // Apply activations sequentially
+            sum = tanh(sum);
+            sum = fmaxf(clamp_min, fminf(sum, clamp_max));
+            {
+                float inner = sum + 0.044715f * sum * sum * sum;
+                inner *= 0.79788456f; // sqrt(2/pi) approximation
+                sum = sum * 0.5f * (1.0f + tanh(inner));
+            }
+
+            // Output tensor index calculation
+            int output_idx = n * C_out * D_out * H_out * W_out +
+                            f * D_out * H_out * W_out +
+                            d_out * H_out * W_out +
+                            h_out * W_out +
+                            w_out;
+            output[output_idx] = sum;
+        }
+
+        torch::Tensor conv_activation_cuda(torch::Tensor input, torch::Tensor weights, torch::Tensor bias, 
+                                          float clamp_min, float clamp_max) {
+            // Dimension extraction
+            int N = input.size(0);
+            int C_in = input.size(1);
+            int D = input.size(2);
+            int H = input.size(3);
+            int W = input.size(4);
+            int C_out = weights.size(0);
+            int kD = weights.size(2);
+            int kH = weights.size(3);
+            int kW = weights.size(4);
+
+            // Output dimensions
+            int D_out = D - kD + 1;
+            int H_out = H - kH + 1;
+            int W_out = W - kW + 1;
+
+            // Create output tensor
+            auto output = torch::empty({N, C_out, D_out, H_out, W_out}, input.options());
+
+            // Launch kernel
+            int total_elements = N * C_out * D_out * H_out * W_out;
+            const int block_size = 256;
+            const int grid_size = (total_elements + block_size - 1) / block_size;
+            conv_activation_kernel<<<grid_size, block_size>>>(
+                input.data_ptr<float>(), weights.data_ptr<float>(), bias.data_ptr<float>(), 
+                output.data_ptr<float>(), N, C_in, D, H, W, C_out, kD, kH, kW, 
+                clamp_min, clamp_max
+            );
+            return output;
+        }
+        """
+
+        conv_activation_header = """
+        torch::Tensor conv_activation_cuda(torch::Tensor input, torch::Tensor weights, torch::Tensor bias, 
+                                          float clamp_min, float clamp_max);
+        """
+
+        # Load the CUDA kernel
+        self.conv_activation = load_inline(
+            name="conv_activation",
+            cpp_sources=conv_activation_header,
+            cuda_sources=conv_activation_source,
+            functions=["conv_activation_cuda"],
+            verbose=True
+        )
+
+    def forward(self, x):
+        return self.conv_activation.conv_activation_cuda(x, self.weight, self.bias, self.clamp_min, self.clamp_max)
+\end{lstlisting}
+
+On turn 2 it attempts to improve on the existing implementation, but fails due to a compilation error.
+
+On turn 3, it attempts to modify the loop order to improve coalesced memory access, but this actually worsens performance, as the kernel now exhibits a speedup of \textbf{0.61x}. 
+The model attempts this strategy again at turn 4, and is able to order the loops in a way that increases memory coalescing: this brings up the performance to \textbf{1.19x}. 
+At turn 5 and 6, the model attempts some minor optimizations (such as precomputing certain indices, or deleting intermediate variables), which however has no measurable effect in performance.
+
+On turn 7, the model figures out a surprising optimization: it records the convolution's kernel size as a compile time constant, which allows it to use \lstinline{# pragma unroll} to unroll the 3 loops needed to apply the convolution. This results in a significant speedup of \textbf{1.93x} over baseline.
+
+
+\begin{lstlisting}import torch
+from torch.utils.cpp_extension import load_inline
+import math
+
+class ModelNew(torch.nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, clamp_min, clamp_max):
+        super(ModelNew, self).__init__()
+        self.clamp_min = clamp_min
+        self.clamp_max = clamp_max
+        
+        # Initialize convolution weights and bias
+        self.weight = torch.nn.Parameter(torch.empty(out_channels, in_channels, kernel_size, kernel_size, kernel_size))
+        self.bias = torch.nn.Parameter(torch.empty(out_channels))
+        # Weight initialization following PyTorch's Conv3d default
+        torch.nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        fan_in, _ = torch.nn.init._calculate_fan_in_and_fan_out(self.weight)
+        bound = 1 / math.sqrt(fan_in)
+        torch.nn.init.uniform_(self.bias, -bound, bound)
+
+        # Define the fused convolution and activation CUDA kernel with optimizations
+        kernel_size_val = kernel_size
+        conv_activation_source = f"""
+        #include <torch/extension.h>
+        #include <cuda_runtime.h>
+        #include <math.h>
+        
+        #define KERNEL_SIZE {kernel_size_val}
+        #define KERNEL_D {kernel_size_val}
+        #define KERNEL_H {kernel_size_val}
+        #define KERNEL_W {kernel_size_val}
+        
+        __global__ void conv_activation_kernel(
+            const float* __restrict__ input, const float* __restrict__ weights, const float* __restrict__ bias, 
+            float* __restrict__ output, 
+            int N, int C_in, int D, int H, int W, int C_out, 
+            float clamp_min, float clamp_max) {{
+                int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                const int W_out = W - KERNEL_W + 1;
+                const int H_out = H - KERNEL_H + 1;
+                const int D_out = D - KERNEL_D + 1;
+                const int total_elements = N * C_out * D_out * H_out * W_out;
+                if (idx >= total_elements) return;
+
+                int w_out = idx % W_out;
+                int h_out = (idx / W_out) % H_out;
+                int d_out = (idx / (W_out * H_out)) % D_out;
+                int f = (idx / (W_out * H_out * D_out)) % C_out;
+                int n = idx / (C_out * D_out * H_out * W_out);
+
+                float sum = 0.0;
+
+                // Precompute constants for GELU
+                const float sqrt_2_over_pi = 0.79788456f;
+                const float approx_coeff = 0.044715f;
+
+                for (int c = 0; c < C_in; ++c) {{
+                    // Compute input channel base pointer
+                    const int input_c_offset = n * C_in * D * H * W + c * D * H * W;
+                    const float* input_c = input + input_c_offset;
+
+                    // Compute center position in the input channel
+                    const int center_offset = d_out * H * W + h_out * W + w_out;
+                    const float* center = input_c + center_offset;
+
+                    // Weight base for current output channel f and input channel c
+                    const int weight_base = f * C_in * KERNEL_D * KERNEL_H * KERNEL_W + c * KERNEL_D * KERNEL_H * KERNEL_W;
+
+                    #pragma unroll
+                    for (int kd = 0; kd < KERNEL_D; ++kd) {{
+                        #pragma unroll
+                        for (int kh = 0; kh < KERNEL_H; ++kh) {{
+                            #pragma unroll
+                            for (int kw = 0; kw < KERNEL_W; ++kw) {{
+                                const int offset = kd * H * W + kh * W + kw;
+                                const float input_val = center[offset];
+                                const int w_off = weight_base + kd * KERNEL_H * KERNEL_W + kh * KERNEL_W + kw;
+                                const float weight_val = weights[w_off];
+
+                                sum += input_val * weight_val;
+                            }}
+                        }}
+                    }}
+                }}
+
+                sum += bias[f];
+
+                // Apply activations with optimized order
+                {{
+                    float tanh_val = tanhf(sum);
+                    float clamped = fmaxf(clamp_min, fminf(tanh_val, clamp_max));
+                    float inner = clamped + approx_coeff * clamped * clamped * clamped;
+                    inner *= sqrt_2_over_pi;
+                    sum = clamped * 0.5f * (1.0f + tanhf(inner));
+                }}
+
+                // Output index calculation
+                const int output_base = n * C_out * D_out * H_out * W_out +
+                                        f * D_out * H_out * W_out +
+                                        d_out * H_out * W_out +
+                                        h_out * W_out;
+                output[output_base + w_out] = sum;
+            }}
+
+        torch::Tensor conv_activation_cuda(torch::Tensor input, torch::Tensor weights, torch::Tensor bias, 
+                                          float clamp_min, float clamp_max) {{
+            int N = input.size(0);
+            int C_in = input.size(1);
+            int D = input.size(2);
+            int H = input.size(3);
+            int W = input.size(4);
+            int C_out = weights.size(0);
+
+            int D_out = D - KERNEL_D + 1;
+            int H_out = H - KERNEL_H + 1;
+            int W_out = W - KERNEL_W + 1;
+
+            auto output = torch::empty({{N, C_out, D_out, H_out, W_out}}, input.options());
+
+            int total_elements = N * C_out * D_out * H_out * W_out;
+            const int block_size = 256;
+            const int grid_size = (total_elements + block_size - 1) / block_size;
+
+            conv_activation_kernel<<<grid_size, block_size>>>(
+                input.data_ptr<float>(), weights.data_ptr<float>(), bias.data_ptr<float>(), 
+                output.data_ptr<float>(), N, C_in, D, H, W, C_out, 
+                clamp_min, clamp_max
+            );
+            return output;
+        }}
+        """
+
+        conv_activation_header = """
+        torch::Tensor conv_activation_cuda(torch::Tensor input, torch::Tensor weights, torch::Tensor bias, 
+                                          float clamp_min, float clamp_max);
+        """
+
+        # Load the CUDA kernel with fast math optimization
+        self.conv_activation = load_inline(
+            name="conv_activation",
+            cpp_sources=conv_activation_header,
+            cuda_sources=conv_activation_source,
+            functions=["conv_activation_cuda"],
+            extra_cuda_cflags=['-use_fast_math'],
+            verbose=True
+        )
+
+    def forward(self, x):
+        return self.conv_activation.conv_activation_cuda(x, self.weight, self.bias, self.clamp_min, self.clamp_max)
+\end{lstlisting}
+
+In its final turn, the model attempts a more advanced implementation that further parallelizes the computation across kernels before performing a warp-level reduction. However, it fails to implement the strategy correctly, due to applying the reduction across the wrong axis. We do note the model has shown success in implementing complex warp reductions in several other tasks.

@@ -1,0 +1,80 @@
+\section{The Dual Randomized Smoothing Framework}\label{sec:ars_frame}
+
+\input{figures/ars.tex}
+
+In this section, we present the dual RS framework implementing RS with input-dependent noise variances. We first give an overview of the framework, followed by details of the inference and certification process. Then, we describe the training methods to optimize the performance. Finally, we discuss an alternative routing perspective of the dual RS framework.
+
+\subsection{Inference \& Certification}
+
+\cref{fig:ars} illustrates the dual RS framework. Given an input $\vx$, a \emph{variance estimator} predicts an appropriate variance, $\sigma_c$, followed by a \emph{classifier} smoothed with $\sigma_c$ to perform the final classification. Intuitively, the variance estimator partitions the input space into disjoint subsets associated with different values of $\sigma_c$, and assign the input (ideally also its neighborhood) to the corresponding subset. This formulation exactly matches the definition of robustness, in the task of predicting the optimal $\sigma_c$. Therefore, a separate RS model is applied, which uses a pre-defined global noise variance to certify the estimated $\sigma_c$. Then, another base model can be smoothed via RS with $\sigma_c$ to perform certified classification. The final certified radius is then guaranteed by \cref{thm:adaptive-RS-probabilistic}. Note that we set $\sigma_e \ge \max_{\sigma_c \in \Sigma} \sigma_c$ to not limit the final certified radius inherently.
+
+Unless otherwise noted, we use diffusion denoised smoothing to build both the variance estimator and the RS classifier, for the simplicity and efficiency. Formally, we denote the two RS models as:
+\begin{align*}
+    g_e(\vx, \sigma_e) := \argmax_{\sigma_i \in \Sigma} \mathbb{P}_{\bm{\delta_e} \sim \mathcal{N}(0, \sigma_e^2 I)}(h_e(\texttt{denoise}(\vx + \bm{\delta_e})) = \sigma_i), \\
+    g_c(\vx, \sigma_c) := \argmax_{\hat{y} \in \gY} \mathbb{P}_{\bm{\delta_c} \sim \mathcal{N}(0, \sigma_c^2 I)}(h_c(\texttt{denoise}(\vx + \bm{\delta_c})) = \hat{y}),
+\end{align*}
+where \texttt{denoise} represents a single-step denoising using an off-the-shelf diffusion denoiser, and $h_e$ and $h_c$ are base models for variance estimation and classification, respectively.
+
+At inference time, given an input $\vx$, we sample noise samples $\{\bm{\delta_e}\}$ from $\gN(0, \sigma_e^2 I)$, and use the \predict function from \citet{CohenRK19} to predict the noise variance $\sigma_c(\vx)$ with uncertainty $\alpha/2$. Then, we sample noise samples $\{\bm{\delta_c}\}$ from $\gN(0, \sigma_c(\vx)^2 I)$, and use the \predict function again to predict the class label $\hat{y}$ with uncertainty $\alpha/2$. The final prediction is $\hat{y}$, with a total uncertainty of $\alpha$, using the union bound again on the failure events, similar to the proof of \cref{thm:adaptive-RS-probabilistic}.
+To certify the prediction, we use the \certify function from \citet{CohenRK19} to certify the local constancy of $\sigma_c(\vx)$ with uncertainty $\alpha/2$, and certify the classification with uncertainty $\alpha/2$. The final certified radius is $R_{\text{final}} = \min(R_{\sigma}, R_c)$, where $R_{\sigma}$ is the certified radius for the estimation of $\sigma_c(\vx)$, and $R_c$ is the certified radius for the classification. The total uncertainty is $\alpha$, as guaranteed by \cref{thm:adaptive-RS-probabilistic}. We note that for simplicity, we use the same uncertainty level $\alpha/2$ for both certifications, but they can be adjusted flexibly as long as the total uncertainty does not exceed $\alpha$.
+
+\subsection{Training methods}
+
+\subsubsection{Training the Variance Estimator} \label{sec:sigma_train}
+
+\paragraph{Building the Training Dataset.} Training $h_e$ requires ground-truth labels for the optimal noise $\sigma_c(\vx)$ of each input. Given a candidate set $\Sigma$ and a fixed $h_c$, we evaluate for each input the certified radius under each $\sigma_i \in \Sigma$. The label for the optimal noise $\sigma_c(\vx)$ is then $\argmax_{i} R_c(\vx, \sigma_i)$. This step is usually the most computationally expensive part of the training, as it requires multiple certifications for each input. However, it only needs to be performed once before training $h_e$, and can be parallelized across multiple devices. In practice, we use a smaller budget $N$ than required during certification to estimate $R_c(\vx, \sigma_i)$. Specifically, a much smaller $N$ can be used to estimate $\hat{p}_A$, then this weaker estimation can be plugged into the radius formula to compute an approximation of the certified radius. In \cref{app:reduce-training-cost}, we conduct a detailed study on the effect of using a smaller budget, showing that it can significantly reduce the training cost with minimal performance degradation. As a result, we build the dataset with $N=100$ in the main experiments (c.f. \cref{sec:exp}), which matches the cost of performing a single RS inference. Another strategy to reduce the training cost is to train only on a subset of the train data, which we also study in \cref{app:reduce-training-cost}. Additionally, we discard inputs with zero certified radius across all $\sigma_i$ to reduce the noise during the training.
+
+
+\paragraph{Training with Soft Labels.}
+Estimating optimal variance is formulated as a classification task, but it has certain special properties. Even if the estimated $\sigma_c$ is not optimal, a non-zero certified radius is still likely. For example, assume that given $\Sigma = \{0.25, 0.5, 1.0\}$, the certified radii of $x_1$ are 0.0, 1.6 and 0.0, respectively, while those of $x_2$ are 0.3, 0.4 and 0.3, respectively. Choosing the wrong $\sigma$ for $x_1$ is more harmful than for $x_2$ intuitively, as the latter still has a reasonably close certified radius. 
+Motivated by this, we propose to use soft labels introduced below to train the variance estimator. Formally, the soft label for the variance estimation is defined as:
+\begin{equation*}
+    y_i = \frac{\exp(R_c(\vx, \sigma_i))}{\sum_{\sigma_j \in \Sigma} \exp(R_c(\vx, \sigma_j))}.
+\end{equation*}
+A standard cross-entropy loss is then applied between the soft labels and the predicted class probabilities to evaluate the estimation performance. 
+
+\paragraph{Consistency Regularization.}
+
+Many strategies have been proposed to increase the certified radius in the standard RS training. We choose one of them, consistency regularization \citep{JeongS20}, to further improve the certified radius of the estimated $\sigma$.
+Formally,
+\begin{equation*}
+   \mathcal{L}_{\text{con}}(\vx) := \lambda \mathbb{E}_{\delta}\left[ \mathrm{KL} (\hat{f}(\vx) \| f(\vx+\bm{\delta}))  \right] + \eta \mathrm{H}(\hat{f}(\vx)),
+\end{equation*}
+where $\hat{f}(x) = \mathbb{E}(f(x+\delta))$, $\mathrm{KL}$ is the Kullback-Leibler divergence, $\mathrm{H}$ is the entropy, and $\lambda$ and $\eta$ are hyperparameters controlling the trade-off between accuracy and robustness. We remark that any other RS training strategies can be alternatively applied; we choose consistency because it is the fastest while being competitive in performance (\citet{JeongKS23}, Appendix E).
+
+
+\paragraph{Overall Objective.}
+
+The overall loss function to train the variance estimator is a weighted average  between the soft-label cross-entropy loss and the consistency loss:
+\begin{equation*}
+    \mathcal{L}_{\sigma} = \E_{\vx} \left[ w_e(\vx)\left(\mathcal{L}_{\text{softCE}}(\vx) + w_r(\vx)\mathcal{L}_{\text{con}}(\vx)\right) \right],
+\end{equation*}
+where $w_e(\vx)$ and $w_r(\vx)$ are two weighting functions. We introduce a balancing weight $w_e(\vx)$ because the distribution of optimal $\sigma_c$ is usually skewed. Formally, assume the fraction of training samples with optimal noise $\sigma_i$ is $q_i$, then $w_e(\vx) = 1/q_i$ if the optimal noise for $\vx$ is $\sigma_i$. We apply two versions of the consistency regularization weight $w_r(\vx)$ in our experiments, i.e. a weaker version $w_{r,\text{weak}}(\vx)$ and a stronger version $w_{r,\text{strong}}(\vx)$. We set $w_{r,\text{weak}}(\vx) = R_c(\vx, \hat{\sigma}_{\text{min}}) / C$ and $w_{r,\text{strong}}(\vx) = R_c(\vx, \hat{\sigma}_{\text{max}}) / C$, where $\hat{\sigma}_{\text{min}}$ and $\hat{\sigma}_{\text{max}}$ are the minimum and maximum variance predicted by the variance estimator among all noisy samples respectively, and both of them are rescaled to $[0,1]$ by a constant $C$. The stronger version is more optimistic, as it asks for larger certified radius for the variance estimator, with the risk of over-regularization; the weaker version is more conservative, as it only asks for necessary certified radius for the variance estimator, with the risk of under-regularization. We find the stronger version works slightly better for easy tasks such as \cifar, while the weaker version is slightly better for harder tasks such as \IN, consistent to intuition. In many cases, both versions perform similarly (c.f. \cref{sec:delving}). We keep the choice fixed within each dataset.
+
+
+\vspace{-1mm}
+
+\subsubsection{Adapting the Classifier to the Variance Estimator} \label{sec:cls_finetune}
+
+Prior work \citep{carlinicertified} have shown that finetuning the off-the-shelf classifier with regard to the RS framework can significantly improve the performance. In this section, we follow a similar approach, showing how to adapt the classifier to the dual RS framework.
+
+Given a fixed variance estimator $g_e$, we finetune the classifier $h_c$ under the estimated noise variances. Formally, given an input $\vx$, we first query the noise variance $\sigma_c(\vx)$ from $g_e$. Then, we sample noise $\bm{\delta_c} \sim \gN(0, \sigma_c(\vx)^2 I)$, and apply the denoising step to obtain $\tilde{\vx} = \texttt{denoise}(\vx + \bm{\delta_c})$. Finally, we apply a standard cross-entropy loss between the prediction $h_c(\tilde{\vx})$ and the ground-truth label $y$. This procedure follows \citet{carlinicertified} with only one difference: the noise variance is input-dependent, estimated by $g_e$, instead of being a global constant.
+
+The described training process naturally leads to an alternating training scheme, where we iteratively train the variance estimator and finetune the classifier. In practice, we find that one round of classifier finetuning is usually sufficient to achieve good performance, i.e., training the variance estimator from scratch based on the off-the-shelf classifier, followed by one round of classifier finetuning. More rounds of alternating training may lead to marginal improvements, but at a much higher computational cost (c.f. \cref{app:finetune-rounds}).
+
+\vspace{-2mm}
+
+\subsection{Routing with Expert RS Models} \label{sec:route}
+\vspace{-1mm}
+
+Routing is to select the best model from a pool of expert models for each input. It has been widely studied in the context of mixture-of-experts, especially for large language models \citep{varangotreille2025doinglesssurveyrouting}. In this section, we present a novel perspective of the proposed dual RS framework as a router among a pool of pretrained expert RS models.
+
+\cref{sec:sigma_train} proposes strategies to train the variance estimator to predict the best $\sigma_c$ for a fixed base classifier $h_c$. This naturally requires $h_c$ to perform well under all $\sigma_i \in \Sigma$, each for a subset of inputs. However, as well-known in the RS literature (e.g., \citet{chenhao25acr}), no single model wins uniformly across all noise levels. Luckily, \cref{thm:adaptive-RS-probabilistic} does not restrict $h_c$ to be the same model under different $\sigma_i$. Therefore, we can define $g_c(\vx, \sigma(\vx))$ to be the best expert among a pool of models. Formally, let $\gH := \{ \gH_{\sigma_i}\}$ be the pool of the pretrained expert models where $\gH_{\sigma_i}$ are expert models performing well under $\sigma_i$. Define $\gX_{\sigma_i} := \{\vx \mid g_e(\vx, \sigma_e) = \sigma_i\}$ to be the subset of inputs assigned to $\sigma_i$ by the variance estimator. Then we define $g_c(\vx, \sigma(\vx)) := \gH_{\sigma_i}(\vx, \sigma_i)$ for all $\vx \in \gX_{\sigma_i}$. In other words, the variance estimator $g_e$ serves not only as a predictor for the optimal noise variance, but also as a router to select the best expert RS model for each input. The training process of $g_e$ remains unchanged, except that the certified radius $R_c(\vx, \sigma_i)$ is now evaluated using the corresponding expert model $\gH_{\sigma_i}$. Note that we do not evaluate the performance of the expert models except with the corresponding variance, i.e., $\gH_{\sigma_i}$ is not evaluated with $\sigma_j$ for $j \ne i$.
+
+The proposed routing perspective of dual RS has several advantages. First, it allows leveraging existing expert models without the need for training a new base classifier that performs well under all noise levels. This is particularly useful when the training cost is prohibitively high. Second, it enables the use of specialized models that excel in specific noise regimes, potentially improving overall performance. Third, it provides a flexible framework that can easily incorporate new expert models, with the minimal effort of re-training the variance estimator. This is because certification under dual RS has much smaller overhead given the certified radii of the expert models since the variance estimator is usually lightweight. Fourth, assuming the expert models are trained independently, improving expert models usually leads to a strict improvement in the overall performance, as we will demonstrate in \cref{sec:exp}. However, due to the routing nature, the performance of dual RS is upper bounded by the performance of the expert model $\gH_{\sigma_i}$ within each $\gX_{\sigma_i}$.
+
+As a final remark, the routing perspective of RS is not limited to the dual RS framework, and can be extended to deterministic certification methods as well. Given a pool of expert models (potentially trained with different algorithms and hyperparameters), offering different trade-offs between accuracy and robustness, one can train a standard RS model to route each input to the best expert model, then certify the routing choice by RS. The final certified radius is the minimum between the certified radius of the routing RS model and that of the selected expert model. This generalization opens up new possibilities for combining the strengths of various certification methods within a unified framework. We leave the exploration of this direction to future work.
+
+\textbf{Comparison with Prior Works.}  \citet{mueller2021boosting} presents a similar idea which routes among a standard network and a robust network using a deterministically certified router. We generalize their idea in the following ways: (i) they only considers routing between two models due to the design of their router, while our framework allows routing among multiple models natively; (ii) they uses a deterministic certification method to certify a heuristically trained router, while our framework uses RS to train and certify the router, which is more scalable and flexible; (iii) they focus on improving the accuracy-robustness trade-off under the given radii, while our objective is to optimize the overall performance across all radii.
+
+\vspace{-2mm}

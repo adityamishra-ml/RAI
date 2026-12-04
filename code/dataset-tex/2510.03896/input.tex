@@ -1,0 +1,816 @@
+% paper_id: 2510.03896
+% compute information is masked as [REDACTED]
+\begin{icmlauthorlist}\end{icmlauthorlist}
+
+\begin{abstract}
+
+    GAE is pretrained on a large-scale pointcloud–trajectory dataset comprising \textbf{150k} trajectories from both simulation and real-world robots. To further improve efficiency and generalization, we introduce an \textbf{Action Pre-training, Pointcloud Fine-tuning (APPF)} scheme that decouples learning action dynamics from geometry grounding. After pretraining, GAE is frozen and reused across downstream tasks, requiring only lightweight fine-tuning of the VLM to produce the sparse interface.
+
+\end{abstract}
+
+\section{Introduction}
+
+  A prominent strategy to bridge this gap is the Vision-Language-Action (VLA) paradigm~\citep{kim2024openvla, brohan2022rt, zitkovich2023rt}, which integrates reasoning and action within a unified architecture. However, precise robotic control typically requires intensive fine-tuning on limited robotics data, which can cause catastrophic forgetting and weaken the VLM's generalization to new tasks and environments.
+
+  In practice, however, the action module is still required to process semantically rich inputs, such as visual features~\citep{bjorck2025gr00t, li2024hamster} or abstract embeddings~\citep{huang2025thinkact0} from the VLM.  This semantic burden hinders cross-task training, limits generalization, and necessitates costly fine-tuning for new scenarios.
+
+This separation enables a task-agnostic \textbf{G}eneralizable \textbf{A}ction \textbf{E}xpert (\textbf{GAE}) that can be trained once and reused across tasks without task-specific fine-tuning.
+
+ We address this with a large-scale pointcloud–trajectory dataset containing 150k trajectories from both simulation and real-world robots, and a two-stage \textbf{Action Pre-training, Pointcloud Fine-tuning (APPF)} scheme that first learns action dynamics from trajectories and then grounds them in geometry.
+
+\begin{itemize}[leftmargin=*, noitemsep, topsep=0pt]
+    \item We curate a large-scale pointcloud--trajectory dataset containing \textbf{150k} trajectories from both simulation and real-world robots, and introduce an \textbf{Action Pre-training, Pointcloud Fine-tuning (APPF)} scheme that decouples learning action dynamics from geometry grounding, improving training efficiency and generalization.
+
+\end{itemize}
+
+\section{Method}
+\label{sec:3}
+
+\begin{figure}
+\caption{\textbf{The pipeline of our proposed method.} Our approach begins with a VLM predicting a sparse set of 3D waypoints directly in the camera frame, preserving its vision-centric knowledge. These sparse points are then transformed and interpolated via a B-spline into a continuous and smooth pose trajectory to provide dense guidance for a low-level action expert.}
+\end{figure}
+
+Figure~\ref{fig:gdp} illustrates the overall pipeline of our method, which employs 3D pose trajectories as an interface between the high-level VLM and the low-level action expert. The VLM reasons over 2D keypoints together with their depth values, and outputs a sparse set of 3D waypoints as well as a final end-effector pose associated with the target keypoint. We adopt Qwen2.5VL~\citep{bai2025qwen2} as the VLM backbone; comparisons with alternative backbones and model scales are provided in Appendix~\ref{app:model}.
+
+The predicted waypoints and target pose are transformed from the camera frame to the robot base frame, followed by B-spline interpolation to obtain a smooth continuous trajectory. We sample one guidance pose every 8 steps along this trajectory and feed these poses to the Action Expert. Additional implementation details are provided in Sections~\ref{sec:3.1} and~\ref{sec:3.3}.
+
+Most existing Vision-Language-Action (VLA) models predict action coordinates directly in the robot base frame. While effective in controlled settings, this formulation places the burden of learning camera-to-robot transformations largely on the VLM, often with limited explicit geometric supervision. As a consequence, the model may rely on dataset-specific spatial correlations rather than developing robust, transferable spatial representations, which can negatively impact generalization. In contrast, our approach predicts waypoints in the camera frame, which aligns naturally with the VLM’s image-centric pre-training. This design simplifies the spatial reasoning problem faced by the VLM and allows it to focus on interpreting visual observations and instructions, while leaving geometric grounding and motion refinement to the action expert.
+
+\subsection{Lightweight Finetuning of VLM}
+\label{sec:3.1}
+
+\begin{figure}
+\caption{\textbf{Overview of our data annotation pipeline.} We construct our SFT dataset by first selecting keyframes based on gripper state changes. $L_{n}$ means the ${n}$th keyframe of left hand, and $R_{n}$ means the ${n}$th keyframe of right hand. For Single Arm dataset, the annotation pipeline is same.}
+\end{figure}
+
+Recent studies show that vision-language models pre-trained on internet-scale data exhibit strong performance in 2D localization and coarse spatial reasoning. However, directly inferring target robot poses from images and instructions remains non-trivial. To enable this capability while preserving the VLM’s general-purpose knowledge, we lightly fine-tune the VLM using a small amount of carefully constructed supervision.
+
+Specifically, we identify keyframes at moments when the gripper’s kinematic state changes (e.g., opening or closing), as these often correspond to meaningful interaction events. Based on these keyframes, we build a supervised fine-tuning (SFT) dataset that provides sparse pose-level supervision. The overall annotation pipeline is illustrated in Figure~\ref{fig:annovlm}. This design supplies explicit spatial grounding signals without requiring dense trajectory-level supervision, thereby limiting the extent of task-specific adaptation.
+
+For each selected keyframe, the VLM is first prompted to predict a 2D anchor point corresponding to the target grasping or placing location. Using depth information, we recover the associated 3D coordinate \((u, v, d)\). The VLM then predicts a sparse set of intermediate waypoints along the motion path, together with a final target end-effector pose. These waypoints and the target pose are subsequently interpolated using a spline to form a continuous end-effector pose trajectory, which serves as guidance for the action expert.
+
+As shown in Table~\ref{tab:vlm_finetuning_performance}, after this lightweight fine-tuning, the VLM retains strong language understanding and general reasoning capabilities, indicating that our supervision preserves the model’s general-purpose knowledge.
+
+\subsection{Closed-Loop Trajectory Update}
+To handle external disturbances during execution, we make our VLM performs asynchronous secondary inference while executing the current trajectory. When updated waypoints from the VLM become available, we merge the new plan with the executing trajectory at a future time step.
+
+Let $\boldsymbol{T}_0(t_2)$ denote the predicted robot pose at the merge time and $\mathcal{P}'=\{\boldsymbol{p}_i'\}_{i=1}^{n'}$ the new waypoint sequence. We first select the closest waypoint
+\begin{equation}
+k^* = \arg\min_{1\le i\le n'} \big\|\boldsymbol{p}_i' - \boldsymbol{T}_0(t_2)\big\|_2 .
+\end{equation}
+To avoid backtracking, we require directional consistency with the local path direction $\hat{\boldsymbol{v}}_{\text{path}}$:
+\begin{equation}
+\gamma = (\boldsymbol{p}_{k^*}' - \boldsymbol{T}_0(t_2))^\top \hat{\boldsymbol{v}}_{\text{path}}, \qquad \gamma>0 .
+\end{equation}
+All earlier waypoints are discarded, and a transition spline connects $(\boldsymbol{T}_0(t_2), \dot{\boldsymbol{T}}_0(t_2))$ to the remaining trajectory to ensure smooth position and velocity continuity.
+
+This closed-loop merging enables online correction of execution deviations without stopping motion.
+
+\subsection{Directly Using IK for Manipulation}
+
+Given that our VLM predicts sparse 3D end-effector waypoints, a natural question is whether these waypoints can be directly converted into joint trajectories using inverse kinematics (IK), without learning an additional action expert. Indeed, for simple tasks in uncluttered environments, we find that applying IK to the interpolated end-effector trajectory can already produce reasonable motions.
+
+However, relying solely on IK presents several practical limitations. First, IK-based execution does not account for environmental geometry beyond the target pose, and therefore cannot adapt trajectories to avoid obstacles or reason about contact-rich interactions. This becomes particularly problematic for tasks requiring fine-grained manipulation or complex motion patterns, such as inserting objects into tight spaces, stacking multiple blocks. Second, IK is highly sensitive to errors in the predicted end-effector poses. When the depth estimation or waypoint prediction is noisy, even small geometric inaccuracies can lead to infeasible joint solutions or unstable motions.
+
+We empirically evaluate direct IK-based execution in both simulation Tab~\ref{tab:main_performance_comparison_centered} and real-world experiments Tab~\ref{tab:horizon_task_performance_ood}, and observe a substantial performance gap compared to our full system. These results indicate that sparse pose guidance alone is insufficient for robust manipulation.
+
+Motivated by these observations, we introduce a geometry-aware action expert that refines the sparse end-effector trajectory using real-time point cloud observations. This learned refinement enables the system to adjust motions based on local geometry, improve robustness to pose noise, and handle contact-rich and cluttered scenarios, while still benefiting from the high-level guidance provided by the VLM.
+
+\subsection{Training Generalizable Action Expert}
+\label{sec:3.3}
+Developing a generalizable action expert presents two main challenges: obtaining high-quality point cloud data at scale, and efficiently training a model that conditions on both guidance poses and point clouds. We describe our solutions to these challenges respectively.
+
+\textbf{Data Preparation.} Training a generalizable action expert requires large-scale high-quality point cloud annotations from both simulation and real-world environments. In simulation~\cite{mu2025robotwin,mees2022calvin,liu2023libero,james2019rlbench}, accurate depth and camera parameters allow us to directly replay trajectories and obtain reliable point clouds.
+
+Real-world datasets, however, often lack dense and accurate depth annotations, which limits their usefulness for learning geometry-conditioned policies. To address this issue, we re-annotate several large-scale real-world robot datasets~\cite{khazatsky2025droidlargescaleinthewildrobot,agibot-world-contributors2025agibot,walke2023bridgedata} with improved depth and point cloud estimates, enabling the construction of a unified pointcloud--trajectory dataset spanning both simulation and real-world settings.
+
+We further standardize all point clouds through foreground cropping and uniform downsampling, and use exclusively uncolored point clouds to encourage the action expert to focus on geometric structure rather than visual semantics. Detailed dataset sources, annotation pipelines, and statistics are provided in Appendix~\ref{app:detail}.
+
+\textbf{Action Pre-training, Pointcloud Fine-tuning (APPF).}
+\label{sec:3.2.2}
+Training our generalized action expert with extensive point cloud and trajectory data concurrently poses a significant efficiency challenge. We identified that the expert's role can be decomposed into two core skills: basic trajectory-following and environment-aware trajectory refinement using point clouds. To avoid the high cost and suboptimal learning that can result from training these coupled skills together, we introduce the ``Action Pre-training, Pointcloud Fine-tuning'' (\textbf{APPF}) paradigm. We first pre-train the expert on large batches of pure trajectory data (up to a batch size of 31,824) to master motion following, and then fine-tune it with point cloud data to learn refinement. Our experiments confirm this decoupled approach achieves faster convergence and substantially improves data utilization efficiency. Now we detail the architecture of our proposed model and its training process:
+
+\textbf{Model Architecture.} Our action expert's architecture is inspired by the design of 3D Diffusion Policy~\citep{ze20243d}. It integrates multimodal sensory inputs to guide the action generation process. The full set of conditioning inputs $\mathcal{C}_A$ for the action expert at any given timestep $t$ is defined as:
+\begin{equation}
+    \mathcal{C}_A = \{S_t, \mathcal{P}_g, O_{pcd}\}
+\end{equation}
+where $S_t$ represents the robot's proprioceptive state, including information like joint positions and gripper state. $\mathcal{P}_g$ is the guidance pose, which is sampled from the continuous trajectory $\mathcal{T}(t)$ generated by the high-level VLM. $O_{pcd}$ is the cropped point cloud observation of the local environment, which is \textbf{uncolored}.
+
+Each component of $\mathcal{C}_A$ is processed by a dedicated encoder (MLPs for $S_t$ and $\mathcal{P}_g$, and a PointNet-based encoder for $O_{pcd}$) to produce a final conditioning feature vector $f_t^A$.
+\begin{equation}
+    f_t^A = \text{concat}(f_t^s, f_t^g, f_t^{pc})
+\end{equation}
+
+\textbf{Conditional Diffusion Model Training.}
+We model the action expert as a conditional diffusion policy. Instead of directly predicting an action, the policy learns to reverse a Gaussian diffusion process, iteratively refining a noisy action into a clean one, conditioned on $f_t^A$. The policy is parameterized as a noise prediction network $\epsilon_\theta$.
+
+During training, we sample a ground-truth action $a_t^0$ from the expert demonstration dataset $\mathcal{D}$. We then create a noisy action $a_t^k$ by adding $k$ steps of Gaussian noise according to the noise schedule $\bar{\alpha}_k$:
+\begin{equation}
+    a_t^k = \sqrt{\bar{\alpha}_k}a_t^0 + \sqrt{1-\bar{\alpha}_k}\epsilon
+\end{equation}
+where $\epsilon \sim \mathcal{N}(0, \mathbf{I})$ is random Gaussian noise. The noise prediction network $\epsilon_\theta$ is trained to predict the added noise $\epsilon$ based on the noisy action $a_t^k$, the diffusion step $k$, and the conditioning feature $f_t^A$. The learning objective is to minimize the L2 error on the predicted noise:
+\begin{equation}
+    \mathcal{L}_{AE} = \mathbb{E}_{k \sim [1, K], a_t^0 \sim \mathcal{D}, \epsilon \sim \mathcal{N}(0, \mathbf{I})} \left[ \| \epsilon - \epsilon_\theta(a_t^k, k, f_t^A) \|^2 \right]
+\end{equation}
+
+At inference time, an action is generated by starting with a random noise vector $a_t^K \sim \mathcal{N}(0, \mathbf{I})$ and iteratively applying the learned network $\epsilon_\theta$ to denoise it over $K$ steps, finally yielding a clean action $a_t^0$. In our experiments, the action chunk is set to 8, the action space is end-effector space.
+
+This formulation fits our ``Action Pre-training, Point Cloud Fine-tuning'' paradigm. During pre-training, the point cloud feature within $f_t^A$ is masked out, training the diffusion model to follow trajectories. During fine-tuning, the full conditioning vector is used, enabling the model to refine its actions based on environmental context. More training details can be found in Appendix~\ref{app:train}.
+
+\section{Simulation Experiments}
+
+{\bf Setup}.
+Our experimental validation in simulation is conducted on both single arm simulation environment SIMPLER~\citep{li2024evaluating} and dual arm simulation environment RoboTwin~\citep{chen2025robotwin}. We analyze the effect of varying the number of SFT steps in Section~\ref{sec:4.2}, covering settings from zero-shot manner to more extensive fine-tuning.
+
+To further demonstrate that our method mitigates catastrophic forgetting and preserves the generalization ability of the VLM, we evaluate cross-environment transfer of single-arm skills. Specifically, a VLM fine-tuned on SIMPLER is directly deployed on ManiSkill without any additional adaptation. The results show that the transferred model achieves performance comparable to the expert policy, indicating that our lightweight SFT does not overfit to the source environment and maintains strong generalization.
+
+\subsection{Results}
+\label{sec:4.2}
+
+\textbf{SIMPLER}
+Many tasks in the SIMPLER benchmark involve cluttered scenes and require non-trivial obstacle avoidance, where pure inverse-kinematics (IK) based execution often fails due to collisions or kinematic infeasibility.
+
+\textbf{RoboTwin}
+We present a comprehensive comparison of our model against existing generalist and expert models across 11 tasks in the RoboTwin benchmark, categorized into short, middle, and long horizons in Table~\ref{tab:main_performance_comparison_centered}.     Notably, while other generalist models like $\pi_0$ and RDT require task-specific fine-tuning after multi-task training to achieve a moderate performance, our method does not. The fine-tuning steps for our VLM are detailed in Table~\ref{tab:2}.We present more generalization experiments of RoboTwin in Appendix~\ref{app:gen_on_robotwin}.
+
+\begin{table}[h]
+
+\centering
+\caption{Training Steps for Different Methods ([REDACTED] num × batchsize × steps).}
+\label{tab:2}
+\footnotesize
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lcccccccc}
+\toprule
+\textbf{Method}
+& \textbf{Ours}
+& \textbf{ACT}
+& \textbf{DP}
+& \textbf{DP3}
+& \textbf{$\pi_0$}
+& \textbf{$\pi_0$-FAST}
+& \textbf{$\pi_{0.5}$}
+& \textbf{RDT} \\
+\midrule
+\textbf{Training Steps (All tasks)}
+& 8*32*1k
+& 0
+& 0
+& 0
+& 8*32*1k
+& 8*32*1k
+& 8*32*5k
+& 8*32*1k \\
+\textbf{Single task fine-tuning}
+& 0
+& 32*10k
+& 32*10k
+& 32*30k
+& 8*32*5k
+& 8*32*5k
+& 0
+& 8*32*5k \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Real-World Experiments}
+
+\subsection{Setup}
+
+\textbf{In-Distribution (ID) Setup.}
+For each task, we collect $20$ demonstration trajectories in the training workspace.
+To systematically control the initial object placement, we discretize the workspace into $4$ predefined ID positions, and record $5$ trajectories per position.
+We use a localization light marker to indicate and log the exact position used in each rollout, ensuring consistent and repeatable placement across data collection.
+
+\textbf{Out-of-Distribution (OOD) Setup.}
+To evaluate position generalization, we additionally select $4$ extra object positions that never appear in the training set.
+For each task, we test the trained policy $5$ times at each unseen position. The same localization light marker is used to record each OOD position, enabling a controlled comparison between ID and OOD settings. The detail of how we design ID and OOD position is presented in Appendix~\ref{app:real}
+
+\textbf{Platform.}
+Our real-world setup includes both single-arm and dual-arm platforms, aligned with our simulation environments. For single-arm experiments, we use a Franka Research 3 robot equipped with a UMI gripper~\citep{chi2024universal}. For dual-arm experiments, we use two aligex piperX to assemble a dual-arm robot. In both setups, a third-person RealSense D435 camera is mounted in a fixed position to capture environmental observations.
+
+\textbf{Protocols.}
+For the real-world evaluation, 20 trials are performed per method for each task. All methods are evaluated under closely matched randomized initial scene configurations for each trial. Expert-based baselines are fine-tuned separately for each individual task, while generalist methods are co-trained on all tasks. Our result is presented in Table~\ref{tab:horizon_task_performance_ood}. Experiment setups and task definition are briefly shown in Figure~\ref{fig:real}. Detailed training and evaluation settings of our method can be found in Appendix~\ref{app:real}.
+
+\begin{figure}
+\caption{\textbf{Real-World Task Setting}. We evaluate our method on both single-arm and dual-arm platforms, and design tasks spanning different horizons. We include fine-grained dual-arm manipulation tasks, such as towel folding and flower insertion, to further assess the model’s capability for precise and coordinated manipulation. }
+\end{figure}
+
+\begin{table*}[t]
+\caption{\textbf{Real world performance of our method and baselines.}
+We report success rate drops under OOD settings.}
+\label{tab:horizon_task_performance_ood}
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccccccccc}
+\toprule
+\multirow{2}{*}{\textbf{Method}} &
+\multicolumn{3}{c}{\textbf{Short Horizon}} &
+\multicolumn{3}{c}{\textbf{Middle Horizon}} &
+\multicolumn{4}{c}{\textbf{Long Horizon}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-11}
+& \textbf{pick toy} & \textbf{open drawer} & \textbf{stack bowl}
+& \textbf{stack cubes} & \textbf{toy basket} & \textbf{erase symbol}
+& \textbf{rank cubes} & \textbf{stack cups} & \textbf{fold towel} & \textbf{insert flower} \\
+\midrule
+ACT~\citep{zhao2023learning}
+& 0.65$\rightarrow$0.35 & 0.55$\rightarrow$0.35 & 0.45$\rightarrow$0.25
+& 0.40$\rightarrow$0.25 & 0.50$\rightarrow$0.30 & 0.35$\rightarrow$0.20
+& 0.10$\rightarrow$0.05 & 0.00$\rightarrow$0.00 & 0.05$\rightarrow$0.05 & 0.00$\rightarrow$0.00 \\
+
+DP~\citep{chi2023diffusion}
+& 0.85$\rightarrow$0.60 & 0.75$\rightarrow$0.50 & 0.55$\rightarrow$0.40
+& 0.40$\rightarrow$0.25 & 0.45$\rightarrow$0.30 & 0.40$\rightarrow$0.25
+& 0.15$\rightarrow$0.10 & 0.00$\rightarrow$0.00 & 0.10$\rightarrow$0.05 & 0.05$\rightarrow$0.00 \\
+
+DP3~\citep{ze20243d}
+& 0.90$\rightarrow$0.70 & 1.00$\rightarrow$0.45 & 0.65$\rightarrow$0.45
+& 0.60$\rightarrow$0.45 & 0.75$\rightarrow$0.55 & 0.55$\rightarrow$0.40
+& 0.20$\rightarrow$0.10 & 0.15$\rightarrow$0.10 & 0.20$\rightarrow$0.10 & 0.15$\rightarrow$0.00 \\
+
+\midrule
+OpenVLA~\citep{kim2024openvla}
+& 0.85$\rightarrow$0.60 & 0.40$\rightarrow$0.25 & 0.30$\rightarrow$0.20
+& 0.35$\rightarrow$0.20 & 0.55$\rightarrow$0.35 & 0.25$\rightarrow$0.15
+& 0.45$\rightarrow$0.25 & 0.20$\rightarrow$0.10 & 0.15$\rightarrow$0.10 & 0.10$\rightarrow$0.05 \\
+
+$\pi_0$~\citep{black2410pi0}
+& 0.75$\rightarrow$0.55 & 0.55$\rightarrow$0.40 & 0.40$\rightarrow$0.30
+& 0.45$\rightarrow$0.30 & 0.60$\rightarrow$0.40 & 0.35$\rightarrow$0.25
+& 0.50$\rightarrow$0.30 & 0.10$\rightarrow$0.05 & 0.20$\rightarrow$0.10 & 0.15$\rightarrow$0.10 \\
+
+$\pi_0$-FAST~\citep{pertsch2025fast}
+& 0.80$\rightarrow$0.60 & 0.60$\rightarrow$0.45 & 0.45$\rightarrow$0.30
+& 0.50$\rightarrow$0.35 & 0.65$\rightarrow$0.45 & 0.40$\rightarrow$0.30
+& 0.55$\rightarrow$0.35 & 0.15$\rightarrow$0.10 & 0.25$\rightarrow$0.15 & 0.20$\rightarrow$0.10 \\
+
+$\pi_{0.5}$~\citep{intelligence2504pi0}
+& 1.00$\rightarrow$\textbf{0.95} & 0.85$\rightarrow$0.50 & 0.80$\rightarrow$0.30
+& 0.50$\rightarrow$0.30 & 0.60$\rightarrow$0.40 & 0.40$\rightarrow$0.25
+& 0.50$\rightarrow$0.30 & 0.45$\rightarrow$0.15 & 0.20$\rightarrow$0.15 & 0.20$\rightarrow$0.10 \\
+
+SoFAR~\citep{qi2025sofar}
+& 0.80$\rightarrow$0.65 & 0.70$\rightarrow$0.55 & 0.60$\rightarrow$0.45
+& 0.60$\rightarrow$0.45 & 0.70$\rightarrow$0.55 & 0.55$\rightarrow$0.40
+& 0.60$\rightarrow$0.45 & 0.35$\rightarrow$0.25 & 0.50$\rightarrow$0.40 & 0.45$\rightarrow$0.35 \\
+
+HAMSTER~\citep{li2024hamster}
+& 0.70$\rightarrow$0.50 & 0.55$\rightarrow$0.40 & 0.45$\rightarrow$0.30
+& 0.45$\rightarrow$0.30 & 0.55$\rightarrow$0.40 & 0.40$\rightarrow$0.30
+& 0.45$\rightarrow$0.30 & 0.30$\rightarrow$0.20 & 0.40$\rightarrow$0.30 & 0.35$\rightarrow$0.05 \\
+
+GR00T-N1~\citep{bjorck2025gr00t}
+& 0.70$\rightarrow$0.50 & 0.60$\rightarrow$0.45 & 0.50$\rightarrow$0.30
+& 0.55$\rightarrow$0.40 & 0.60$\rightarrow$0.45 & 0.45$\rightarrow$0.30
+& 0.50$\rightarrow$0.30 & 0.25$\rightarrow$0.15 & 0.35$\rightarrow$0.25 & 0.30$\rightarrow$0.20 \\
+
+\midrule
+VLM+IK
+& 0.75$\rightarrow$0.60 & 0.60$\rightarrow$0.45 & 0.45$\rightarrow$0.30
+& 0.40$\rightarrow$0.25 & 0.50$\rightarrow$0.35 & 0.35$\rightarrow$0.25
+& 0.50$\rightarrow$0.30 & 0.30$\rightarrow$0.20 & 0.25$\rightarrow$0.15 & 0.20$\rightarrow$0.10 \\
+\rowcolor[HTML]{EFEFEF}
+VLM+GAE (Ours)
+& 0.90$\rightarrow$0.90 & 0.80$\rightarrow$\textbf{0.70} & 0.75$\rightarrow$\textbf{0.65}
+& 0.75$\rightarrow$\textbf{0.65} & 0.80$\rightarrow$\textbf{0.70} & 0.70$\rightarrow$\textbf{0.60}
+& 0.70$\rightarrow$\textbf{0.60} & 0.55$\rightarrow$\textbf{0.45} & 0.65$\rightarrow$\textbf{0.55} & 0.55$\rightarrow$\textbf{0.45} \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+\section{Ablation Studies}
+
+\textbf{Ablation on Training Steps.}
+We study the effect of different Vision-Language Model (VLM) fine-tuning budgets, from zero-shot to heavy fine-tuning that degrades language capability, in Table~\ref{tab:vlm_finetuning_performance}. On the RoboTwin tasks, we evaluate success rates together with VLM’s language performance. Results show that using the generalizable action expert allows performance to saturate with substantially fewer supervised fine-tuning (SFT) steps (Figure~\ref{fig:step_minipage}), reducing the required VLM adaptation and better preserving language generalization.
+
+\begin{table}[H]
+
+\footnotesize
+\centering
+\caption{\textbf{SFT step ablation study.} VLM's language ability degrades as sft steps increase}
+\label{tab:vlm_finetuning_performance}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lccccccccc}
+\toprule
+\textbf{SFT Steps} & \textbf{0} & \textbf{500} & \textbf{1k} & \textbf{1.5k} & \textbf{2k} & \textbf{2.5k} & \textbf{3k} & \textbf{3.5k} & \textbf{4k} \\
+\midrule
+\textbf{VLM + IK} & 0.04 & 0.26 & 0.32 & 0.34 & 0.40 & 0.43 & 0.47 & 0.52 & 0.52 \\
+\textbf{VLM + GAE} & 0.10 & 0.44 & 0.56 & 0.56 & 0.57 & 0.57 & 0.58 & 0.58 & 0.58 \\
+\textbf{MMLU~\cite{hendrycks2020measuring}} & 70.1 & 61.3 & 49.3 & 41.8 & 37.3 & 30.0 & 29.9 & 29.9 & 29.4 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{Robustness to Input Depth Noise.}
+In real-world settings, accurate ground-truth depth is often unavailable and depth estimates can be noisy. To evaluate robustness under such conditions, we inject Gaussian noise with varying maximum amplitudes into the input depth and report success rates in Table~\ref{tab:depth_noise_robustness}. Notably, the same noisy depth is used both for generating pose guidance and for constructing the point clouds consumed by the GAE.As the noise level increases, direct IK execution degrades rapidly and fails on many tasks. In contrast, using GAE leads to a much slower performance degradation across all noise scales.
+
+\begin{table}[H]
+\centering
+\caption{\textbf{Robustness analysis against depth estimation noise}. GAE is more robust to depth noise than IK}
+\label{tab:depth_noise_robustness}
+\resizebox{0.8\linewidth}{!}{
+\begin{tabular}{lcccccccc}
+\toprule
+\multirow{2}{*}{\textbf{Task Name}} &
+\multicolumn{8}{c}{\textbf{Noise Level ($\sigma_{max}$)}} \\
+\cmidrule(lr){2-9}
+& \multicolumn{2}{c}{\textbf{0 cm}}
+& \multicolumn{2}{c}{\textbf{1.0 cm}}
+& \multicolumn{2}{c}{\textbf{10.0 cm}}
+& \multicolumn{2}{c}{\textbf{50.0 cm}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9}
+& IK & GAE & IK & GAE & IK & GAE & IK & GAE \\
+\midrule
+Place a2b left      & 0.40 & 0.55 & 0.35 & 0.50 & 0.20 & 0.35 & 0.10 & 0.25 \\
+Place a2b right     & 0.30 & 0.45 & 0.25 & 0.40 & 0.15 & 0.30 & 0.05 & 0.10 \\
+Place object scale  & 0.65 & 0.75 & 0.25 & 0.55 & 0.25 & 0.45 & 0.05 & 0.35 \\
+Stack blocks three  & 0.35 & 0.55 & 0.30 & 0.50 & 0.00 & 0.30 & 0.00 & 0.10 \\
+Stack bowl three    & 0.65 & 0.75 & 0.40 & 0.60 & 0.10 & 0.35 & 0.00 & 0.30 \\
+Blocks ranking size & 0.20 & 0.40 & 0.20 & 0.35 & 0.00 & 0.25 & 0.00 & 0.20 \\
+Blocks ranking rgb  & 0.40 & 0.55 & 0.35 & 0.50 & 0.05 & 0.30 & 0.10 & 0.15 \\
+\midrule
+\textbf{Average}    & 0.42 & \textbf{0.57} & 0.30 & \textbf{0.49} & 0.11 & \textbf{0.33} & 0.04 & \textbf{0.21} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{Ablation on Guidance Pose's Noise.}
+We evaluate \textbf{GAE}'s robustness to goal-pose perturbations in Table~\ref{tab:horizon_noise_performance}, and observe optimal performance on the tasks in Table~\ref{tab:main_performance_comparison_centered} when training with a noise scale of 0.1. This noise is injected during training of GAE to mimic variability in VLM-generated trajectories, improving generalization. No additional noise is applied at inference time. Resuls show proper noise magnitude is critical: insufficient noise causes overfitting, while excessive noise degrades performance.
+
+\begin{table}[H]
+
+\footnotesize
+\centering
+\caption{\textbf{Noise scale ablation.} Introducing a suitable noise shift during training enhances performance on downstream tasks.}
+\label{tab:horizon_noise_performance}
+
+\resizebox{0.8\linewidth}{!}{
+    \begin{tabular}{cccc}
+    \toprule
+    \textbf{Noise scale} & \textbf{Short Horizon} & \textbf{Middle Horizon} & \textbf{Long Horizon} \\
+    \midrule
+    0.00 & 0.71 & 0.67 & 0.43 \\
+    0.05 & 0.76 & 0.74 & 0.49 \\
+    0.10 & \textbf{0.82} & \textbf{0.77} & \textbf{0.60} \\
+    0.20 & 0.80 & 0.72 & 0.59 \\
+    0.50 & 0.68 & 0.68 & 0.41 \\
+    \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\textbf{Different Interpolation Choices.}
+We compare B-spline interpolation with simple linear interpolation. B-splines are used by default as they produce smoother trajectories that better match typical robotic motion. Results show that linear interpolation can achieve reasonably good performance.
+
+\begin{table}[H]
+\caption{\textbf{Ablation study of different interpolation methods.}}
+\label{tab:ablation_interpolation}
+\vskip 0.15in
+\begin{center}
+\begin{small}
+\setlength{\tabcolsep}{4pt}
+\resizebox{1\columnwidth}{!}{
+\begin{tabular}{lccc}
+\toprule
+ & \textbf{Short Horizon} & \textbf{Middle Horizon} & \textbf{Long Horizon} \\
+\midrule
+\textbf{Linear}   & 0.75 & 0.69 & 0.58 \\
+\textbf{B-spline} & \textbf{0.82} & \textbf{0.77} & \textbf{0.60} \\
+\bottomrule
+\end{tabular}
+}
+\end{small}
+\end{center}
+\vskip -0.1in
+\end{table}
+
+\textbf{Different Training Strategy.}
+To evaluate the proposed ``Action Pre-training, Point Cloud Fine-tuning'' (\textbf{APPF}) paradigm, we compare it with a conventional end-to-end strategy that jointly trains on trajectories and point clouds from the beginning. Results show that \textbf{APPF} consistently outperforms joint training. By pre-training only on trajectory data, \textbf{APPF} avoids the computational overhead of point cloud processing, allowing substantially larger batch sizes (up to 32,768) and faster convergence (Figure~\ref{fig:appf_minipage}). We further report a quantitative comparison of the two strategies at 50k training steps in Table~\ref{tab:ablation_strategy_appf}.
+
+\begin{figure}
+\caption{Training steps.}
+\caption{Training strategy.}
+\end{figure}
+
+\begin{table}[H]
+
+\caption{\textbf{Ablation study of different training strategy.} With our APPF strategy, the model outperforms the vanilla setting in all horizon tasks.}
+\label{tab:ablation_strategy_appf}
+\centering
+\footnotesize
+\resizebox{0.95\linewidth}{!}{
+\begin{tabular}{lccc}
+\toprule
+ & \textbf{Short Horizon} & \textbf{Middle Horizon} & \textbf{Long Horizon}  \\
+\midrule
+\textbf{w/o APPF} & 0.72 & 0.66 & 0.50  \\
+\textbf{APPF} & \textbf{0.82} & \textbf{0.77} & \textbf{0.60}  \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Ablation on Keyframe Extraction.}
+Our kinetic-keyframe rule is one specific instantiation of a more general principle, rather than a claim that sparse supervision must rely on gripper kinematics. To verify that the overall framework does not critically depend on this hand-designed heuristic, we compare it against a simple \emph{uniform} keyframe sampling baseline under a matched supervision budget on RoboTwin. As shown in Table~\ref{tab:ablation_keyframe}, uniform sampling remains highly competitive across all horizons, while the kinetic variant gives a small but consistent improvement on most settings.
+
+\begin{table}[H]
+
+\caption{\textbf{Ablation on keyframe extraction strategy.}}
+\label{tab:ablation_keyframe}
+\centering
+\footnotesize
+\resizebox{0.95\linewidth}{!}{
+\begin{tabular}{lccc}
+\toprule
+ & \textbf{Short Horizon} & \textbf{Middle Horizon} & \textbf{Long Horizon} \\
+\midrule
+\textbf{Uniform}        & 0.81 & 0.74 & \textbf{0.61} \\
+\textbf{Kinetic (ours)} & \textbf{0.82} & \textbf{0.77} & 0.60 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{Ablation on VLM Finetuning Setup.}
+Our default setup uses \emph{multi-benchmark joint finetuning} for the simulation is jointly finetuned across all simulation benchmarks. To clarify the fairness of this protocol, we additionally finetune the VLM in a \emph{single-benchmark specialized} manner on RoboTwin only, which matches the setting used by the baselines in our paper. As shown in Table~\ref{tab:ablation_vlm_setup}, single-benchmark finetuning yields a modest improvement on its own test benchmark, as expected. Crucially, however, our default multi-benchmark setting, which is strictly harder, still surpasses conventional baselines trained under the easier single-benchmark protocol, while also requiring fewer finetuning steps.
+
+\begin{table}[H]
+
+\caption{\textbf{Ablation on VLM finetuning setup.}}
+\label{tab:ablation_vlm_setup}
+\centering
+\footnotesize
+\resizebox{0.95\linewidth}{!}{
+\begin{tabular}{lccc}
+\toprule
+ & \textbf{Short Horizon} & \textbf{Middle Horizon} & \textbf{Long Horizon} \\
+\midrule
+\textbf{Multi-bench (ours)} & 0.82 & 0.77 & \textbf{0.60} \\
+\textbf{Single-bench}       & \textbf{0.85} & \textbf{0.78} & 0.58 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\section{Limitations and Future Work}
+Our current interface between the VLM and the action expert uses sparse 3D waypoints, which provide an effective and simple abstraction but are manually designed. A promising direction is to explore more expressive and compact continuous representations that enable end-to-end optimization. In addition, our method relies on external depth sensing to construct point clouds, which may introduce estimation error and additional computation. Although our model show strong robustness to moderate depth noise, tighter integration of geometry estimation and action generation could further improve efficiency and reliability. Finally, real-world deployment currently needs an initial camera extrinsic calibration, advances in camera pose estimation may further simplify deployment and broaden real-world applicability.
+
+\appendix
+\section{Detail Annotation Pipeline and Description of Pointcloud Dataset}
+\label{app:detail}
+Training a well-generalized action expert model requires a large volume of high-quality 3D point cloud annotations from both real-world and simulated environments. In simulation, obtaining high-fidelity point clouds is straightforward due to precise depth and camera data. We replayed trajectories from multiple simulators, including RoboTwin~\citep{mu2025robotwin,chen2025robotwin}, CALVIN~\citep{mees2022calvin}, LIBERO~\citep{liu2023libero} and RLBench~\citep{james2019rlbench}, yielding a total of 50k trajectories accompanied by high-accuracy point clouds and joint poses.
+
+In contrast, real-world datasets present significant challenges. Most existing robot manipulation datasets lack high-quality depth annotations and accurate camera calibration parameters. Their depth information typically comes from depth sensors, resulting in sparse and incomplete depth maps. This severely limits their utility for training general-purpose robot learning models.
+
+To overcome this limitation, we have re-annotated several real-world robot datasets with more accurate and dense depth information. Specifically, for the DROID dataset~\citep{khazatsky2025droidlargescaleinthewildrobot}, which provides stereo imagery, we employ FoundationStereo~\citep{wen2025foundationstereo} to generate high-quality stereo depth estimates, significantly enhancing the accuracy and density of the depth annotations. For AGIBOT~\citep{agibot-world-contributors2025agibot}, the raw depth maps from its native camera are often sparse and of low quality. To address this limitation, we employ PromptDepthAnything~\citep{lin2024prompting} to perform depth completion, generating dense and high-quality depth information for downstream tasks.
+
+To account for real-world scenarios where high-precision point cloud data may be unavailable, we further utilized MoGe~\citep{wang2024moge0, wang2025moge020} to re-annotate point clouds for a subset of the BridgeV2~\citep{walke2023bridgedata} and pre-mentioned simulation data. This step allows us to simulate conditions lacking reliable depth information and test our model's robustness.
+
+To improve point cloud downsampling efficiency, we adopt the cropping strategy from 3D Diffusion Policy~\citep{ze20243d}. For simulated data, we directly use ground-truth segmentation IDs. For real-world data, we generate foreground masks through a custom pipeline: initial masks from RoboEngine~\citep{yuan2025roboengine} are refined using temporal consistency tracking and integrated with Segment Anything Model 2 (SAM 2)~\citep{ravi2024sam} to ensure accuracy and temporal consistency. During both training and inference, we use exclusively uncolored point clouds to ensure the action expert to focus on geometric structures rather than visual semantics. All point clouds are uniformly downsampled to 512 points after crop to maintain a practical balance between spatial accuracy and computational efficiency. Table~\ref{tab:dataset_comparison_grouped} presents the statistical summary of our dataset. Our dataset will be open-sourced to facilitate research within the community.
+
+\begin{table}[ht]
+\centering
+\caption{Statistics of Our Pointcloud Datasets}
+\label{tab:dataset_comparison_grouped}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{llcc}
+\toprule
+\textbf{Environment} & \textbf{Dataset} & \textbf{Number of Trajectories} & \textbf{Arm Type} \\
+\midrule
+\multirow{4}{*}{Simulation} & LIBERO~\cite{liu2023libero} & 12,000 & Single \\
+ & RoboTwin~\citep{mu2025robotwin} & 8,000 & Dual \\
+ & RLBench~\citep{james2019rlbench} & 10,000 & Single \\
+ & CALVIN~\citep{mees2022calvin} & 20,000 & Single \\
+\midrule
+\multirow{3}{*}{Real World} & DROID~\citep{khazatsky2025droidlargescaleinthewildrobot} & 76,000 & Single \\
+ & AGIBOT~\citep{agibot-world-contributors2025agibot} & 10,000 & Dual \\
+ & BridgeV2~\citep{walke2023bridgedata} & 14,000 & Single \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Details on RoboTwin}
+We evaluated all the official tasks in RoboTwin, and additionally customized several tasks by modifying the cameras and assets in the simulation environment to assess the generalization ability of our model. Official task definition is listed in~\ref{sec:official_tasks}, the specific definitions are descripted in~\ref{sec:custom_tasks}:
+
+\subsection{RoboTwin Official Tasks}
+\label{sec:official_tasks}
+
+\begin{description}
+
+  \item[Click Bell] Press the bell actuator at the indicated position to produce a ringing signal.
+
+  \item[Grab Roller] Reach for and grasp the roller object securely, then lift or move it to the target location.
+
+  \item[Handover Mic] Grasp the microphone and transfer it to another agent or specified handover position.
+
+  \item[Lift Pot] Grasp the pot handle(s) and lift it carefully to the required height or location.
+
+  \item[Place A2B Left] Pick up object A and place it at location B on the left-side target as specified.
+
+  \item[Place Bread Basket] Place the bread item into the basket, arranging it neatly.
+
+  \item[Place Phone Stand] Place the phone onto the stand in the correct orientation.
+
+  \item[Stack Block Two] Stack two blocks as required and confirm alignment.
+
+  \item[Stack Block Three] Stack three blocks vertically in the specified order and ensure stability.
+
+  \item[Blocks Ranking RGB] Rank blocks by visual RGB features and sort them according to the specified criterion.
+
+  \item[Blocks Ranking Size] Rank blocks by size and arrange them in the required order.
+
+\end{description}
+
+\subsection{RoboTwin Custom Tasks}
+\label{sec:custom_tasks}
+
+\begin{description}
+
+  \item[Stack Blocks Two Inverse] Using a previously known instruction, stack two blocks in the reversed sequence. Both the execution order and the instruction order are inverted.
+
+  \item[Stack Random Color Blocks] Given a novel instruction specifying a color order, stack two blocks of the indicated colors in the required arrangement.
+
+  \item[Move Block Random Color Pad] Pick up the multicolored block and place it onto the pad with the matching color, ensuring correct pairing and a stable final pose.
+
+  \item[Stack Numberblocks Two] Select the two designated number blocks and stack them according to their numerical order, from lower to higher.
+
+  \item[Stack Random Blocks Two From Three] From a set of three available blocks, randomly choose any two and stack them according to the specified color order.
+
+  \item[Place Block Flagpad] Pick the target block and accurately place it onto the pad marked with a flag, ensuring it is centered and fully supported.
+
+  \item[Move Colorfulblock Colorfulpad] Pick up the colorful block and place it onto the pad with the corresponding color pattern, aligning edges for a stable placement.
+
+  \item[Place Block Flagpad (choice)] Choose one of multiple flag-labeled pads and place the block on the selected pad.
+
+  \item[Place A2B Randomly] Pick an object from region A and place it at a valid random pose within region B, remaining within bounds and avoiding collisions.
+
+\end{description}
+
+\subsection{Generalization Results on RoboTwin}
+\label{app:gen_on_robotwin}
+
+\begin{enumerate}[leftmargin=*, label=\textbf{\arabic*.}]
+    \item \textbf{Novel Objects and Instructions:} We tested the same model on unseen colors, object types, and natural language instructions not present in the training dataset.
+
+\end{enumerate}
+
+\begin{table}[h]
+\centering
+\caption{Camera View Generalization. Our method generalizes to novel cameras with minimal performance drop compared to in-domain settings.}
+\label{tab:camera_view_performance}
+
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lcc}
+\toprule
+\textbf{Task Name} & \multicolumn{2}{c}{\textbf{Camera View}} \\
+\cmidrule(lr){2-3}
+ & \textbf{In-Domain} & \textbf{Out-of-Domain} \\
+\midrule
+Place A2B Left & 0.52 & 0.51 \\
+Place A2B Right & 0.48 & 0.46 \\
+Stack Block 3 & 0.36 & 0.30 \\
+Stack Bowl 3 & 0.54 & 0.56 \\
+Rank Size & 0.52 & 0.49 \\
+Rank RGB & 0.71 & 0.68 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\section{Real World Robot Setting}
+\label{app:real}
+
+Our experimental platform consists of both single-arm and dual-arm real-world robotic systems.
+The single-arm setup is centered around a 7-DoF Franka Research 3 robotic arm equipped with a UMI gripper~\citep{chi2024universal} for versatile object manipulation.
+The dual-arm setup uses an AgileX PiperX bimanual robot, where each arm is independently actuated and equipped with a parallel-jaw gripper, enabling coordinated bimanual manipulation.
+
+For visual perception, a RealSense D435 RGB-D camera is statically mounted in a third-person viewpoint overlooking the workspace, capturing images at a resolution of $640\times480$.
+For the single-arm system, expert demonstrations are collected via teleoperation using a 6-DoF 3D mouse, adapted from a publicly available implementation\footnote[1]{https://github.com/UT-Austin-RPL/deoxys\_control}
+.
+For the dual-arm system, demonstrations are collected using a Pico-based teleoperation interface, which allows an operator to simultaneously control both arms in Cartesian space.
+
+The robot control loop runs at 20~Hz, obtained by down-sampling from the native 100~Hz controller to balance temporal smoothness and data efficiency.
+The action space is defined in SE(3), where each action is a 7-dimensional vector specifying an absolute target end-effector pose, consisting of a 3D Cartesian position and a 4D quaternion orientation.
+
+To rigorously evaluate our method, we design a benchmark suite comprising ten manipulation tasks spanning both single-arm and dual-arm settings.
+The single-arm benchmark includes six tasks, covering short-, middle-, and long-horizon manipulation.
+The dual-arm benchmark contains four tasks that emphasize bimanual coordination and contact-rich interactions.
+Across both settings, tasks are further categorized into short-horizon, middle-horizon, and long-horizon groups, enabling systematic evaluation of fine-grained visuomotor control, multi-stage reasoning, and long-horizon sequential planning.
+
+For each task, we adopt a unified data collection and evaluation protocol.
+We collect 20 expert demonstration trajectories per task for training.
+During evaluation, each trained policy is tested for 20 independent trials with randomized initial conditions, providing a robust estimate of task success and generalization.
+The detailed task definitions and objectives are described below.
+
+\textbf{1) pick up toy:} The robot must grasp a specific target toy from the tabletop. This task tests basic object identification and manipulation.
+
+\textbf{2) open drawer:} The robot is required to interact with an articulated object by approaching a closed drawer and pulling its handle to open it.
+
+\textbf{3) stack cubes:} The robot needs to precisely pick up a cube and place it on top of one another.
+
+\textbf{4) put toy into basket:} This is a pick-and-place task where the robot must first pick up a specified toy and then deposit it into a nearby basket.
+
+\textbf{5) rank cubes:} The robot must perceive a specific attribute of several cubes, such as size or color, and arrange them in a designated sequence.
+
+\textbf{6) stack cups:} The robot's objective is to stack several cups of varying sizes in descending order, requiring it to place the largest cup first and nest the smaller ones inside it.
+
+\textbf{7) stack the yellow bowl on the green bowl:}
+The robot's objective is to grasp the yellow bowl and place it stably on top of the green bowl, forming a correct stacked configuration.
+
+\textbf{8) erase the triangle symbol on the whiteboard:}
+The robot's objective is to use the eraser to remove a triangle symbol from the whiteboard, requiring accurate positioning and surface contact.
+
+\textbf{9) fold the towel twice with dual arms:}
+The robot's objective is to collaboratively manipulate a towel with both arms and fold it twice into a compact configuration.
+
+\textbf{10) insert the flower into the vase:}
+The robot's objective is to grasp the flower and insert its stem into the opening of the vase without collision.
+
+\textbf{Out-of-Distribution (OOD) Setup.}
+
+\begin{figure}
+\caption{We discretize the tabletop workspace into a $7\times10$ grid using a localization light projector, where each illuminated grid cell corresponds to a unique object placement position}
+\end{figure}
+
+As shown in Figure~\ref{fig:ood}, to systematically evaluate position generalization, we discretize the tabletop workspace into a $7\times10$ grid using a localization light projector, where each illuminated grid cell corresponds to a unique object placement position.
+A subset of grid locations is used to define the In-Distribution (ID) positions during training, while OOD positions are selected from the remaining grid cells that never appear in the training set.
+For each task, we choose five unseen OOD positions and evaluate the policy four times at each position.
+This grid-based protocol enables precise control of object placement and provides a clear separation between ID and OOD spatial configurations.
+
+\section{Training Details}
+\label{app:train}
+The Vision-Language Model (VLM) is fine-tuned for 1,000 steps with a batch size of 32 on eight 80GB [REDACTED]. The Generalizable Action Expert (GAE) is trained on the same hardware configuration using our two-stage training paradigm. Specifically, the action pre-training stage runs for [REDACTED] with a batch size of 32,768 using trajectory-only data, enabling efficient large-scale learning of basic motion skills. This is followed by a point cloud fine-tuning stage that runs for [REDACTED] with a batch size of 256, where high-quality point cloud observations are introduced to learn geometry-aware refinement. Adam optimizer is used for both stages with the learning rate and other hyperparameters detailed in Table~\ref{tab:gae_training_hyperparams}.
+
+\begin{table}[t]
+\caption{\textbf{Training Hyperparameters for the Generalizable Action Expert (GAE).}}
+\label{tab:gae_training_hyperparams}
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lc}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\
+\midrule
+Backbone & Conv-based Diffusion Policy \\
+Optimizer & AdamW \\
+Learning Rate & 1e-4 \\
+Weight Decay & 1e-6 \\
+Batch Size (Pre-training) & 32,768 \\
+Batch Size (Pointcloud Finetuning) & 256 \\
+Training Time & [REDACTED] \\
+Input Modality & Trajectory / Point Cloud \\
+Point Cloud Size & 512 points \\
+Action Representation & End-effector Pose \\
+Noise Steps (Train / Inference) & 500 / 10 \\
+Task-specific Finetuning & None \\
+Hardware & [REDACTED] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Simulation Robot Results}
+
+ Our model exhibits strong robustness under varying lighting conditions, different scene configurations, and previously unseen objects.
+
+\section{More Ablation Study}
+
+\subsection{Comparision of Trajectory Planning Quality}
+The comparison in Table~\ref{tab:performance_metrics_comparison} evaluates the performance of our VLM model’s planning trajectory in 2D against three representative baselines: Magma~\citep{yang2025magma}, HAMSTER~\citep{li2024hamster}, and LLARVA~\citep{niu2024llarva}. The evaluation covers 11 metrics that collectively measure coverage accuracy, geometric similarity, and fine-grained spatial alignment. As indicated by the notation in the table, higher values correspond to better performance for cover F1, cover precision, cover recall, and LCSS similarity. Lower values correspond to better performance for all distance-based metrics such as DTW, endpoint error, and Frechet distance, since these metrics quantify deviations from the target trajectory and smaller values indicate closer alignment with the ground truth.
+
+Across all metrics, our VLM achieves the strongest performance among the four methods.
+For the coverage metrics, our method obtains the highest values, including a cover F1 of 0.9546, which surpasses Magma at 0.9282, HAMSTER at 0.9451, and LLARVA at 0.9189. Our cover precision is likewise the highest at 0.9558, and our cover recall reaches 0.9550, indicating that our method captures more of the target shape and does so with fewer errors compared to the baselines.
+
+For distance-based and discrepancy metrics, our VLM again performs best. The DTW score of 0.4564 is substantially lower than the corresponding values for Magma (0.8353), HAMSTER (0.7945), and LLARVA (0.4894). Endpoint error shows a similar improvement, with our value of 0.0739 clearly below Magma (0.1784), HAMSTER (0.1181), and LLARVA (0.0771). Frechet distance follows the same trend, and our score of 0.1035 remains the lowest among all methods.
+
+For fine-grained spatial metrics such as max, mean, and median orthogonal distances, our results consistently show the smallest deviations from the target trajectory. Although LLARVA performs relatively well in some endpoint-related metrics, its orthogonal distances, for example a mean orthogonal distance of 0.0677, remain noticeably higher than the value obtained by our VLM, which is 0.0322. The same pattern appears for startpoint error and LCSS similarity, where our method demonstrates the closest overall alignment and the most consistent trajectory reconstruction.
+
+\begin{table}[h]
+\centering
+
+\footnotesize
+\caption{Comparison of performance metrics across different methods.}
+
+\label{tab:performance_metrics_comparison}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Metric} & \textbf{Ours} & \textbf{Magma~\citep{yang2025magma}} & \textbf{HAMSTER~\citep{li2024hamster}} & \textbf{LLARVA~\citep{niu2024llarva}} \\
+\midrule
+cover f1 (↑) & \textbf{0.9546} & 0.9282 & 0.9451 & 0.9189 \\
+cover precision (↑) & \textbf{0.9558} & 0.9484 & 0.9504 & 0.9201 \\
+cover recall (↑) & \textbf{0.9550} & 0.9534 & 0.9440 & 0.9415 \\
+
+dtw (↓) & \textbf{0.4564} & 0.8353 & 0.7945 & 0.4894 \\
+endpoint err (↓) & \textbf{0.0739} & 0.1784 & 0.1181 & 0.0771 \\
+frechet (↓) & \textbf{0.1035} & 0.2296 & 0.1311 & 0.1673 \\
+hausdorff (↓) & \textbf{0.0809} & 0.1282 & 0.0822 & 0.0903 \\
+
+max orth dist (↓) & \textbf{0.0744} & 0.1106 & 0.1232 & 0.0923 \\
+mean orth dist (↓) & \textbf{0.0322} & 0.0476 & 0.0356 & 0.0677 \\
+median orth dist (↓) & \textbf{0.0286} & 0.0439 & 0.0410 & 0.0532 \\
+startpoint err (↓) & \textbf{0.0778} & 0.1449 & 0.1411 & 0.1743\\
+
+lcss sim (↑) & \textbf{0.9660} & 0.9562 & 0.9496 & 0.9447 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{Inference Speed.}
+While conventional VLAs require a full backbone pass for each inference step, our architecture allows the VLM to reason an entire trajectory segment at once. This is then refined in real-time by the GAE into executable trajectories at a significantly higher frequency. Numerically, while OpenVLA runs at 4.63 Hz on [REDACTED], our system achieves a rate of 11.43 Hz.
+
+\subsection{Ablation on Different Depth Noise Levels}
+
+We evaluate the model’s robustness to depth noise by running each task 20 times under different noise levels and reporting the percentage success rate, results are shown in Table~\ref{tab:noise_level_performance}. The results reveal three clear trends. \textbf{(1) Robustness under low noise}: When the injected depth noise is small (approximately 1 cm), performance remains close to the noise-free baseline. \textbf{(2) Degradation under moderate noise}: At around 10 cm noise, most tasks exhibit a noticeable decline in success rates. \textbf{(3) Failure under high noise}: With extreme noise levels (around 1 m), the system almost completely fails.
+
+Overall, although depth noise inevitably affects performance, the model remains stable within the typical error range of commodity depth sensors (1–10 cm). Interestingly, for tasks resembling the training distribution, the model can still function under significant noise, implying that it has implicitly learned coarse depth-estimation priors. However, complex scenes still require more accurate depth inputs due to the ill-posed nature of depth estimation.
+
+Compared with 3D-dense approaches that depend on full point clouds, our method only requires one or two sparse depth anchors to calibrate the VLM’s spatial reasoning. Modern single-point ranging modules (e.g., SK60, ±2 mm accuracy) make this requirement lightweight and practical for hardware deployment.
+
+\begin{table}[h]
+\centering
+
+\footnotesize
+\caption{Task performance under different noise levels.}
+
+\label{tab:noise_level_performance}
+\scalebox{1.2}{
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Task / Noise Level} & \textbf{0.00} & \textbf{1.00} & \textbf{10.00} & \textbf{100.00} \\
+\midrule
+place\_a2b\_left      & 0.40 & 0.35 & 0.20 & 0.10 \\
+place\_a2b\_right     & 0.30 & 0.25 & 0.15 & 0.05 \\
+place\_object\_scale  & 0.45 & 0.25 & 0.25 & 0.15 \\
+stack\_blocks\_three  & 0.40 & 0.30 & 0.00 & 0.00 \\
+stack\_bowl\_three    & 0.80 & 0.40 & 0.10 & 0.10 \\
+blocks\_ranking\_size & 0.55 & 0.20 & 0.00 & 0.00 \\
+blocks\_ranking\_rgb  & 0.65 & 0.35 & 0.05 & 0.10 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Ablation on Different Density of Waypoints}
+
+To investigate the effect of waypoint density on model performance, an ablation study was conducted using different training settings: 5 points (ours), 15 points, and 30 points, with results summarized in the Table~\ref{tab:ablation_waypoints}. This analysis highlights a critical trade-off where increasing control fidelity via denser waypoints significantly undermines the model's pre-trained general capabilities. A clear trend emerges when examining the Logic performance metrics: as the waypoint density increases, the model's general knowledge exhibits continuous deterioration, a classic symptom of catastrophic forgetting. The baseline Qwen 2.5VL 7B model starts with high scores (C-eval: $76.15$), but scores progressively drop to $63.45$ (5 points), $61.16$ (15 points), and $58.45$ (30 points). This strong, inverse correlation suggests that introducing a higher frequency of action control signals conflicts severely with the model's foundational language representations.
+
+Crucially, while the model's general ability declines, the Task performance (success rate) does not exhibit a corresponding upward trend. Comparing the sparse 5 points setting with the denser 30 points setting, performance is often comparable or even slightly worse at the higher density. For instance, the success rate for place\_a2b\_right drops from $0.30$ to $0.25$, and blocks\_ranking\_size drops from $0.55$ to $0.35$. This imbalance suggests that the current approach adopted by Vision-Language-Action (VLA) models, which often relies on dense trajectory prediction, contains substantial room for compression and optimization.
+
+These findings imply that much of the information within the dense action sequences is either redundant for achieving key task goals or introduces detrimental noise that degrades the model's ability to generalize and reason. Therefore, focusing on sparse, kinematics-based keyframes, such as those used in the 5 points setting, provides sufficient, high-value control information to successfully execute tasks while effectively protecting the foundational pre-trained knowledge.
+
+\begin{table}[h]
+    \centering
+    \caption{Ablation on Different Density of Waypoints}
+    \label{tab:ablation_waypoints}
+    \scalebox{0.65}{
+    \begin{tabular}{l c c c c}
+        \toprule
+        \textbf{Metric} & \textbf{Qwen 2.5VL 7B} & \textbf{5 points (ours)} & \textbf{15 points} & \textbf{30 points} \\
+        \midrule
+        \multicolumn{5}{l}{\textbf{Logic performance}} \\
+        \midrule
+        ceval avg. & 76.15 & 63.45 & 61.16 & 58.45 \\
+        cmmlu avg. & 75.11 & 63.88 & 61.41 & 59.36 \\
+        mmlu avg. & 70.08 & 61.69 & 60.63 & 60.11 \\
+        \midrule
+        \multicolumn{5}{l}{\textbf{Task performance}} \\
+        \midrule
+        place\_a2b\_left & - & 0.40 & 0.35 & 0.40 \\
+        place\_a2b\_right & - & 0.30 & 0.20 & 0.25 \\
+        place\_object\_scale & - & 0.45 & 0.50 & 0.40 \\
+        stack\_blocks\_three & - & 0.40 & 0.45 & 0.35 \\
+        stack\_bowl\_three & - & 0.80 & 0.70 & 0.80 \\
+        blocks\_ranking\_size & - & 0.55 & 0.30 & 0.35 \\
+        blocks\_ranking\_rgb & - & 0.65 & 0.55 & 0.55 \\
+        \bottomrule
+    \end{tabular}}
+\end{table}
+
+\subsection{Ablation on Different Models and Different Model Sizes}
+\label{app:model}
+In the paper, we utilized Qwen 2.5VL 7B~\citep{bai2025qwen2} as our base Vision-Language Model (VLM). However, adopting other models is also very convenient, as we adhere to a unified output format. This format allows other models to be easily fine-tuned under frameworks like LlamaFactory~\citep{zheng2024llamafactory}, enabling them to acquire the capability for physical world manipulation. We compared different sizes of Qwen models~\citep{bai2025qwen2} as well as the InternVL~\citep{chen2024internvl} model, and the results are presented in the Table~\ref{tab:ablation_model}.
+
+\begin{table}[H]
+
+\caption{Ablation study of different training strategy.}
+
+\centering
+\footnotesize
+\scalebox{1}
+{
+
+\scalebox{0.9}{
+\begin{tabular}{lccc}
+\toprule
+ & \textbf{Short Horizon} & \textbf{Middle Horizon} & \textbf{Long Horizon}  \\
+\midrule
+\textbf{Qwen2.5VL 7B} & \textbf{0.82} & \textbf{0.76} & \textbf{0.60}  \\
+\textbf{Qwen2.5VL 3B} & 0.76 & 0.58 & 0.39  \\
+\textbf{InternVL3 8B} & 0.80 & 0.64 & 0.54  \\
+\textbf{InternVL3 4B} & 0.69 & 0.55 & 0.37  \\
+\bottomrule
+\end{tabular}
+}}
+\label{tab:ablation_model}
+\end{table}

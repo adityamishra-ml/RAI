@@ -1,0 +1,85 @@
+\section{OWA Toolkit Details}
+\label{app:owa_toolkit_details}
+
+\subsection{Format Comparison}
+
+Prior desktop datasets commonly adopt one of two storage strategies.
+The LeRobot dataset~\citep{cadene2024lerobot}, CS:GO dataset~\citep{pearce2022counter}, and the CraftJarvis "minecraft-vla-sft" dataset~\citep{he2025plaicraft} store image-encoded frames directly in a single, monolithic table. While this layout is sufficient for training, it is ill-suited for recording because long-table stores typically do not support efficient real-time appends.
+By contrast, the VPT dataset~\citep{baker2022video} packages each sample as an MP4–JSONL pair. However, JSONL lacks the ability to interleave heterogeneous, typed streams with chunking and indexing. In practice, this limitation results in poor or unavailable topic-wise random seeking and reduced crash-safety, as writes are unreliable under unexpected termination.
+Furthermore, datasets that rely on image encoding are substantially less storage-efficient compared to standard video codecs.
+
+The robotics community has encountered similar multimodal logging challenges. Traditional ROS bags exhibit performance and extensibility limitations~\citep{foxglove2021evaluation}, which motivated the development of the MCAP format~\citep{foxglove2022mcap}: an open-source container format designed with efficient indexing and compression. MCAP has since become the de facto logging standard for ROS 2~\citep{foxglove2022mcap,MCAP}, demonstrating the benefits of specialized data formats for embodied AI research. However, no equivalent standard has been established for desktop datasets, motivating our introduction of the OWAMcap format.
+
+\subsection{Compression Efficiency}
+
+OWAMcap achieves substantial storage savings across multiple datasets, demonstrating its efficiency and scalability.
+For the CS:GO dataset~\citep{pearce2022counter}, replacing the original HDF5 storage with OWAMcap (mkv+mcap) reduces the storage requirement from 689\,GiB to 20\,GiB—a $34.45\times$ reduction.
+Similarly, converting the VPT dataset~\citep{baker2022video} from JSONL to OWAMcap (mcap format) shrinks disk usage from 1.06\,TiB to 7.12\,GiB, achieving a $152\times$ reduction. This significant compression arises from two different aspects: (1) from using video encoding instead of saving raw image buffer on the CS:GO dataset's HDF5 and (2) from mcap's efficiency in representing/storing information on the VPT dataset's jsonl.
+
+\subsection{Video Compression Performance}
+
+Another advantage of OWAMcap is MediaRef, a flexible system supporting storing media on (1) embedded or (2) external media. We support storing media in both external image files and external video files. This flexible design provides the opportunity to acquire significant compression efficiency through video encoding, such as H.265/HEVC. To further evaluate the benefits of video encoding, we benchmarked video compression performance for various encodings.
+Table~\ref{tab:compression_performance} shows that video encoding provides superior compression rates while maintaining visual quality, enabling large-scale storage without compromising data fidelity. \texttt{ocap} is storing all media in H.265 by default and we observed similar compression ratio for recorded files.
+
+\input{table_latex/appendix/compression_performance}
+
+\subsection{\texttt{ocap} Architecture}
+
+The implementation of \texttt{ocap} is designed to maximize recording performance and reliability.
+\texttt{ocap} leverages Windows APIs, including DXGI~\citep{microsoft2024dxgi} for hardware-accelerated screen capture, WASAPI for low-latency audio recording, and direct input event capture for precise keyboard and mouse logging.
+The media pipeline is built on GStreamer~\citep{gstreamer2024framework} and employs H.265/HEVC encoding~\citep{itu2024h265,sullivan2012overview} to achieve high compression efficiency while maintaining visual quality.
+The overall architecture, shown in Figure ~\ref{fig:ocap_architecture}, integrates video, audio, and interaction streams within the OWAMcap format while ensuring synchronized, crash-safe recording.
+
+\input{fig_latex/appendix/ocap_architecture}
+
+\subsection{Screen Capture Performance Benchmarks}
+
+\texttt{ocap} employs H.265/HEVC encoding for video content and AAC encoding for audio streams, enabling real-time recording with minimal system overhead.
+Table~\ref{tab:capture_performance} compares the capture performance of \texttt{ocap} against existing alternatives, showing that our implementation consistently achieves higher frame rates and lower CPU utilization while preserving recording fidelity.
+
+\input{table_latex/appendix/capture_performance}
+
+\subsection{Comparison with Existing Recorders}
+
+To assess feature coverage and efficiency, we compared \texttt{ocap} against commonly used desktop recording frameworks.
+As shown in Figure~\ref{fig:comparison_ocap}, \texttt{ocap} is the only system that provides synchronized multimodal recording, robust crash-safety guarantees, and efficient compression in a single framework.
+These advantages make \texttt{ocap} a uniquely comprehensive solution for large-scale desktop interaction logging.
+
+\input{fig_latex/appendix/comparison_ocap}
+
+\subsection{Data Pipeline Optimizations}
+\label{app:data_pipeline_optimizations}
+
+Our data pipeline incorporates several key optimizations to address the limitations of conventional video processing approaches for foundation model training.
+
+\paragraph{Baseline Video Properties}
+To understand the limitations of default video encoding, we analyzed a representative sample from our dataset. The baseline configuration uses default x264 parameters, resulting in variable GOP structure that impacts random access performance. Frame type distribution shows: I-frames 57 (0.9\%), B-frames 3847 (64.1\%), P-frames 2096 (34.9\%). I-frame interval analysis reveals significant variability: minimum 1.35s, maximum 12.50s, average 5.32s, median 4.83s. This variable GOP size creates inconsistent seeking performance, motivating our optimized x264 parameters.
+
+\paragraph{Optimized x264 Parameters}
+Default video encoding with x264 creates variable GOP structures with unpredictable keyframe intervals, causing inconsistent random access performance during training. Our optimization fixes keyframe intervals to 30 frames (1.5 seconds at 20 Hz) and disables B-frames entirely. This creates predictable GOP structure: I-P-P-P-...-P-I, enabling consistent random access performance. The elimination of B-frames reduces decoding complexity during seeking operations, while fixed keyframe intervals ensure uniform seeking distances.
+
+\paragraph{FSLDataset Construction}
+FSLDataset preserves episode temporal structure during sequence packing. For each episode, we sequentially list all events (screen, keyboard, mouse) in chronological order, then concatenate episodes sequentially until reaching the maximum sequence length (e.g., 4096 tokens). When an episode completes before reaching the maximum length, packing terminates immediately and remaining positions are padded. This approach maintains episode coherence while enabling uniform sequence lengths for efficient batch processing.
+
+\paragraph{Adaptive Batch Decoding Strategy}
+The baseline configuration uses single-frame decoding where each frame within an FSLDataset sample requires individual video seek and decode operations. For an FSLDataset sample containing $n$ frames, the baseline performs $n$ separate video decoder calls, each involving: (1) seeking to the target frame position, (2) decoding from the nearest keyframe to the target frame, and (3) extracting the single target frame. This approach results in significant redundant I/O operations when multiple frames from the same video segment are needed.
+
+Our adaptive batch decoding strategy processes all $n$ frames within each FSLDataset sample through a single batched operation, eliminating redundant seeking and keyframe decoding overhead. Both TorchCodec~\citep{torchcodec2024} v0.6.0 and our implementation use this per-sample batching approach: for each FSLDataset sample, we issue a single batched query that requests all images within the sample at once (no cross-sample batching or parallel workers).
+
+\subsection{Benchmark Configuration}
+\label{app:benchmark_configuration}
+
+To quantify the effect of our optimized pipeline, we conduct comprehensive benchmarks across different configurations and training scenarios.
+
+\paragraph{Media Decoding Benchmark Setup}
+The media decoding benchmark uses a representative FSLDataset containing 64 episodes of 5-minute Minecraft gameplay recorded at 640×360 resolution and 20 Hz frame rate. The FSLDataset is configured with fixed sequence length of 4096 tokens, where all sequences are tokenized and packed to this uniform length.
+
+We measure performance using single-worker random-access iteration and report: (i) image throughput (img/s) calculated by dividing the total number of images by the time required to process all images during decoding, and (ii) average disk bytes read per image (KB/img) obtained by monitoring total bytes read during iteration divided by the number of images, capturing seeking and GOP decode overhead.
+
+For I/O efficiency measurement, we create an isolated temporary filesystem and store all media data referenced by the FSLDataset in this dedicated path. During benchmarking, we monitor the total amount of data read from this filesystem to obtain precise I/O measurements.
+
+Progressive configurations test: (1) baseline with default x264 parameters and single-frame decoding, (2) baseline + optimized x264 parameters, (3) optimized x264 + TorchCodec v0.6.0 batch decoding, and (4) optimized x264 + our adaptive batch decoding strategy. All benchmark experiments were conducted three times to ensure result stability, with all runs showing consistent performance within measurement variance. The reported results represent the final experimental run.
+
+\paragraph{InternVL3-1B Training Configuration}
+Model training benchmarks use single H100 GPU with batch size 1, DeepSpeed Zero1 for memory optimization, FlashAttention 3 for efficient attention computation, and context length 4096 tokens. The baseline configuration uses default x264 parameters without batch decoding, while our optimized pipeline combines optimized x264 parameters with adaptive batch decoding API. We measure training throughput (iterations per second) across different numbers of dataloader workers to evaluate scalability and efficiency gains.
+

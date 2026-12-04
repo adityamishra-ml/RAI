@@ -1,0 +1,239 @@
+
+\subsection{Evolving Rubric Generation Prompt}
+\label{app-evolving-rubric-prompt}
+
+We show the instruction we used for evolving rubric generation in Figure~\ref{fig:evolving_rubric_generation} and Figure~\ref{fig:evolving_rubric_generation_continued}. 
+
+\begin{figure}
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Evolving Rubric Generation Prompt (Part 1)]
+\begin{VerbatimWrap}
+You are an expert evaluator generating adaptive rubrics to assess model responses.
+
+## Task
+Identify the most discriminative criteria that distinguish high-quality from low-quality answers. Capture subtle quality differences that existing rubrics miss.
+
+## Output Components
+- **Description**: Detailed, specific description of what makes a response excellent/problematic
+- **Title**: Concise abstract label (general, not question-specific)
+
+## Categories
+1. **Positive Rubrics**: Excellence indicators distinguishing superior responses
+2. **Negative Rubrics**: Critical flaws definitively degrading quality
+
+## Core Guidelines
+
+### 1. Discriminative Power
+- Focus ONLY on criteria meaningfully separating quality levels
+- Each rubric must distinguish between otherwise similar responses
+- Exclude generic criteria applying equally to all responses
+
+### 2. Novelty & Non-Redundancy
+With existing/ground truth rubrics:
+- Never duplicate overlapping rubrics in meaning/scope
+- Identify uncovered quality dimensions
+- Add granular criteria if existing ones are broad
+- Return empty lists if existing rubrics are comprehensive
+
+### 3. Avoid Mirror Rubrics
+Never create positive/negative versions of same criterion:
+- "Provides clear explanations" + "Lacks clear explanations"
+- Choose only the more discriminative direction
+
+### 4. Conservative Negative Rubrics
+- Identify clear failure modes, not absence of excellence
+- Response penalized if it exhibits ANY negative rubric behavior
+- Focus on active mistakes vs missing features
+
+## Selection Strategy
+
+### Quantity: 1-5 total rubrics (fewer high-quality > many generic)
+
+### Distribution Based on Response Patterns:
+- **More positive**: Responses lack sophistication but avoid major errors
+- **More negative**: Systematic failure patterns present
+- **Balanced**: Both excellence gaps and failure modes exist
+- **Empty lists**: Existing rubrics already comprehensive
+
+## Analysis Process
+1. Group responses by quality level
+2. Find factors separating higher/lower clusters
+3. Check if factors covered by existing rubrics
+4. Select criteria with highest discriminative value
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{System prompt for generating evolving rubrics.} Note that this is the first-half of the prompt and the second-half is in Figure \ref{fig:evolving_rubric_generation_continued}}
+\label{fig:evolving_rubric_generation}
+\end{figure}
+
+\begin{figure}
+
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Evolving Rubric Generation Prompt (Part 2)]
+\begin{VerbatimWrap}
+## Output Format
+```json
+{
+  "question": "<original question verbatim>",
+  "positive_rubrics": [
+    {"description": "<detailed excellence description>", "title": "<abstract label>"}
+  ],
+  "negative_rubrics": [
+    {"description": "<detailed failure description>", "title": "<abstract label>"}
+  ]
+}
+```
+
+## Examples
+
+**Positive:**
+```json
+{"description": "Anticipates and addresses potential edge cases or exceptions to the main solution, demonstrating thorough problem understanding", "title": "Edge Case Handling"}
+```
+
+**Negative:**
+```json
+{"description": "Conflates correlation with causation when interpreting data or making recommendations", "title": "Causal Misattribution"}
+```
+
+## Inputs
+1. **Question**: Original question being answered
+2. **Responses**: Multiple model responses (Response 1, Response 2, etc.)
+3. **Existing Rubrics** (optional): Previously generated/ground truth rubrics
+
+## Critical Reminders
+- Each rubric must distinguish between actual provided responses
+- Exclude rubrics applying equally to all responses
+- Prefer empty lists over redundancy when existing rubrics are comprehensive
+- Focus on observable, objective, actionable criteria
+- Quality over quantity: 2 excellent rubrics > 5 mediocre ones
+
+Generate only the most impactful, non-redundant rubrics revealing meaningful quality differences.
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{Continuation of the system prompt for generating evolving rubrics.} See Figure~\ref{fig:evolving_rubric_generation} for the initial section of the prompt.}
+\label{fig:evolving_rubric_generation_continued}
+\end{figure}
+
+
+\subsection{Rubric Reward Judge Prompt}
+\label{app-rubric-judge-prompt}
+
+We show the rubric-judge prompt in Figure~\ref{fig:rubric_judge_prompt}.
+Note that we use a scale of 2 and divide the model’s score by 2 before returning it as the reward score.
+We omitted this detail from the main paper for simplicity. We leave exploring different scoring scales to future work.
+
+
+\begin{figure}
+
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Rubric Judge Prompt]
+\begin{VerbatimWrap}
+
+You will be given a question someone asked (in <question></question> tags) and the corresponding response (in <response></response> tags) given to them by an assistant.  You will then be given a specific criterion of the response to evaluate (in <criterion></criterion> tags).
+Return a score on a scale of 0 to 2 indicating how appropriate the response is based on the given criterion. Judge only the specified aspect(s), not any other qualities of the answer.  Output JSON in the format: {{"score": x}}.
+
+<question>{question}</question>
+<response>{response}</response>
+<criterion>{rubric}</criterion>
+
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{System prompt for rubric reward computation.}}
+\label{fig:rubric_judge_prompt}
+\end{figure}
+
+
+
+
+\subsection{Citation, Search, and Format Rewards}
+\label{sec:citation_format_rewards}
+In this section, we detail the implementations of citation, search, and format rewards that are used as auxiliary rewards in RLER.
+We refer to the code for detailed implementations and prompts.
+
+
+\subsubsection{Citation Reward Design}
+
+\paragraph{Citation Reward}
+Given a query $x \in \mathcal{D}$ and a response $y \sim \pi_\theta(\cdot | x)$, we evaluate citations with respect to a citation store $\mathcal{S}=\{(i, s_i)\}$ mapping citation IDs $i$ to snippets $s_i$. We first extract a set of claims from $y$,
+\[
+\mathcal{C}=\{c_1,\dots,c_{|\mathcal{C}|}\}=\texttt{ExtractClaims}(y),
+\]
+with an associated (possibly empty) set of cited IDs for each claim,
+\[
+I(c)\subseteq \{\,i\,\}, \qquad c\in \mathcal{C}.
+\]
+
+\noindent\textbf{Citation-format reward.}
+We reward valid citations by the fraction that resolve in $\mathcal{S}$:
+\[
+R_{\mathrm{fmt}} \;=\;
+\begin{cases}
+\frac{\bigl|\;\bigcup_{c\in\mathcal{C}} I(c)\;\cap\;\mathrm{keys}(\mathcal{S})\bigr|}{\bigl|\;\bigcup_{c\in\mathcal{C}} I(c)\;\bigr|}, & \bigl|\bigcup_{c} I(c)\bigr|>0, \\[6pt]
+0, & \text{otherwise.}
+\end{cases}
+\]
+
+\noindent\textbf{Per-claim recall and precision.}
+For each claim $c$, we define the concatenated evidence
+\[
+E(c)\;=\;\textstyle\bigoplus_{i\in I(c)} s_i,
+\]
+and obtain two LLM-judge signals:
+
+\emph{Recall.}
+If $I(c)\neq\varnothing$, the judge rates support of $c$ by $E(c)$ as  
+$\text{Fully}=1,\;\text{Partially}=0.5,\;\text{No}=0$. Denote this by $r(c)\in\{1,0.5,0\}$.  
+If $I(c)=\varnothing$, we ask whether $c$ \emph{needs} a citation given $(x,y)$. Let $\mathrm{NeedCite}(c)\in\{0,1\}$. Then
+\[
+r(c) \;=\; 1-\mathrm{NeedCite}(c).
+\]
+
+\emph{Precision.}
+If $I(c)\neq\varnothing$, the judge checks whether $E(c)$ is relevant to $c$:  
+$\text{Relevant}=1,\;\text{Irrelevant}=0$. Denote this by $p(c)\in\{1,0\}$.  
+If $I(c)=\varnothing$, we set $p(c)=1$.
+
+\emph{Per-claim F1.}
+\[
+f(c)\;=\;
+\begin{cases}
+\frac{2\,r(c)\,p(c)}{r(c)+p(c)}, & r(c)+p(c)>0,\\[8pt]
+0, & \text{otherwise.}
+\end{cases}
+\]
+
+\emph{Average F1.}
+\[
+\overline{F_1}\;=\;\frac{1}{|\mathcal{C}|}\sum_{c\in\mathcal{C}} f(c).
+\]
+
+\noindent\textbf{Final reward.}
+We combine faithfulness (via $\overline{F_1}$) and format validity (via $R_{\mathrm{fmt}}$) with fixed weights:
+\[
+r_{\mathrm{cit}}(x,y) \;=\; 0.6\,\overline{F_1} \;+\; 0.4\,R_{\mathrm{fmt}}, \qquad r_{\mathrm{cit}}(x,y)\in[0,1].
+\]
+
+
+\subsubsection{Search Reward Design}
+To encourage the model to engage in multi-turn information gathering, we introduce a search reward that scores the number of search tool calls made during generation. Specifically, we extract all search queries issued by the model (identified by search protocol tokens in the generated text) and count the number of valid, non-empty queries. The reward is computed as the ratio of the number of searches performed to an upper bound (set to 3 in our experiments), capped at 1.0. This design incentivizes the model to conduct multiple searches to gather diverse information sources, while preventing unbounded reward accumulation.
+
+
+\subsubsection{Format Reward Design}
+
+
+Beyond rubric-based and citation-specific rewards, we introduce lightweight auxiliary rewards that encourage structural correctness of responses with respect to the expected output schema.
+
+Given a response $y$ to a query $x$, we check for the presence of three components:
+\begin{enumerate}
+    \item \textbf{Answer format.} Whether $y$ encloses a final answer between \texttt{<answer></answer>} tags, producing a binary indicator $a(y)\in\{0,1\}$.
+    \item \textbf{Citation format.} Whether $y$ contains at least one citation enclosed in \texttt{<cite></cite>} tags, producing $c(y)\in\{0,1\}$.
+    \item \textbf{Query format.} Whether $y$ includes at least one valid search query enclosed in \texttt{<query></query>} tags (or parser-specific equivalents), producing $q(y)\in\{0,1\}$.
+\end{enumerate}
+
+We then define a weighted format reward as
+\[
+r_{\mathrm{fmt}}(x,y) \;=\; 0.5\,a(y) \;+\; 0.3\,c(y) \;+\; 0.2\,q(y),
+\qquad r_{\mathrm{fmt}}(x,y)\in[0,1].
+\]
+
+This reward acts as a low-cost signal that steers the model toward producing well-formed outputs aligned with the tool-augmented interface, even when semantic judgments (e.g., citation recall or rubric alignment) are unavailable.
+
+

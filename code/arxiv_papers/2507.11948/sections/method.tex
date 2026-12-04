@@ -1,0 +1,52 @@
+\section{Multi-Turn Training}
+\label{method:multi-turn}
+In each multi-turn training step:
+\begin{enumerate}
+    \item For each task, we sample $m$ parallel trajectories with $n$ refinement turns. To improve sample efficiency, each refinement turn (CoT + response) in a trajectory becomes a single training sample. The response of the model after the CoT consists of a kernel and a CoT summary.
+    \item We construct the context of a sample by including the history of previous responses, which include generated kernels along with their summarized CoTs, and evaluation feedback. 
+    \item We evaluate the generated kernel and compute its score as shown in Section \ref{baseline:kernel-score}. The reward of each turn (CoT + response) is the discounted sum of current and subsequent scores, which we elaborate in Section \ref{method:reward}. 
+    \item For each task, we normalize the rewards across the $mn$ samples for advantage calculation. Then we compute the GRPO loss over the entire batch.  
+\end{enumerate}
+
+
+\subsection{Managing Context}
+\label{method:context-management}
+Reasoning models generate long CoTs, especially for complex tasks like kernel generation. Including all CoTs causes the context to grow rapidly, reaching 50-100k tokens within a few turns, surpassing the model's context length. To prevent context explosion, we discard CoTs of previous turns; yet to preserve information regarding the reasoning process, we ask the model to summarize the changes applied. This summary, along with the generated kernels and evaluation results, is passed to subsequent turns.
+
+\subsection{Training On Every Refinement Turn}
+\label{method:train-every-step}
+
+In a naive implementation, each $n$-turn trajectory is a single training sample. To improve sample efficiency, we split a $n$-turn trajectory into $n$ training samples, each corresponding to the kernel + CoT summary of a refinement turn with the context containing the history. Hence, the kernel and CoT summary receives the reward of that particular turn.
+
+
+\subsection{Reward Aggregation and Discounting}
+\label{method:reward}
+
+We initially explored two naive strategies for multi-turn credit assignment. The greedy approach assigns to each turn its corresponding kernel score, while the outcome-based approach assigns to all turns the best score in the trajectory. The former failed to reward early suboptimal turns that lead to performant  kernels later, while the latter ignores individual contributions and is sample inefficient.
+
+Our method balances both approaches by aggregating the future kernels scores with a discount factor. We conduct ablations on the reward formulation. For score aggregation, we can either take the sum $R_t = \sum_{i=t}^{T} \gamma^{i - t} r_i $ or maximum $R_t = \max_{i = t, \ldots, T} \left\{ \gamma^{i - t} r_i \right\}$ over future scores. Sum favors generating multiple good kernels, while max prioritizes achieving one high-performing kernel. We evaluate both forms with $\gamma = 0.4$ and $\gamma = 0.8$.
+
+Experiments show that sum with $\gamma = 0.4$ scales best over 8 turns, though max performs better with $\gamma = 0.8$ with fewer turns. 
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.8\linewidth]{figures/reward-ablation.png}
+    \label{fig:reward-ablation}
+    \caption{\textbf{Sum with $\gamma=0.4$ is the most effective reward formulation.} Here we evaluate models trained with different reward formulations (Sum vs Max aggregation across turns and discount factor $\gamma = 0.4$ vs $\gamma = 0.8$) with 16 parallel trajectories and 8 refinement turns. We compare how each setup scale with refinement turns. Though Sum with $\gamma = 0.4$ achieves lower performance and correctness in the first turn, it exhibits the best scaling behavior overall.}
+\end{figure}
+
+\subsection{Multi-Turn Training Behavior}
+\label{method:training-behavior}
+
+\begin{wrapfigure}{r}{0.4\textwidth}\vspace{-4em}
+    \centering
+    \includegraphics[width=\linewidth]{figures/multi-turn-reward.png}
+    \label{fig:reward-graph}
+    \vspace{-2em}
+    \caption{\textbf{Reward climbs steadily for multi-turn training. } We train up to 40 steps (80 gradient steps).}
+    \vspace{-4em}
+\end{wrapfigure}
+
+For our final training run for Kevin, we use 16 parallel trajectories and 4 refinement turns per task. Each batch contains 8 tasks. We use the sum reward formulation with discount factor $\gamma = 0.4$.
+
+Unlike single-turn training, reward now steadily increases. We also observe response length behaviors similar to \cite{deepscale-r}: the response length initially decreases, and then it starts increasing again as the model attempts more sophisticated solutions. Following \cite{deepscale-r}, we extend the max response length from 16K to 22K tokens at step 30. 

@@ -1,0 +1,268 @@
+\section{TTT Is Secretly Linear Attention}
+\label{sec:ttt_as_linear}
+If TTT is not functioning as a memorization mechanism, how should its behavior be understood? An important clue comes from prior work, which shows that in the restricted setting of a single linear inner-loop layer with zero initialization, TTT is exactly equivalent to linear attention \cite{sunlearning}. More generally, despite their apparent complexity, existing TTT variants share the defining computational properties of linear attention: linear-time computation and a constant-size state with respect to sequence length.
+
+Motivated by this connection, we re-examine TTT by explicitly unrolling the inner-loop updates. We show analytically that TTT induces a linear attention–like operator in a general form, even when the inner loop consists of multi-layer non-linear mappings (\cref{sec:general_form}). This perspective naturally explains our empirical observations that contradict the storage-and-retrieval interpretation (\cref{sec:explaining_empirical_observations}). Finally, we rewrite two representative variants of TTT, LaCT~\cite{zhang2025test} and ViTTT~\cite{han2025vit}, in their linear attention form (\cref{sec:example_LaCT,sec:example_ViTTT}). Detailed derivations are deferred to the appendix.
+
+
+\subsection{General Form}
+\label{sec:general_form}
+\begin{theorem}[Linearization of Inner-Loop Updates]
+\label{thm:linearization}
+Consider a TTT model whose inner-loop function has a linear, bias-free final layer,
+\[
+f(x) = \phi(x;\Theta)\, W ,
+\]
+where $\phi(x;\Theta) \in \mathbb{R}^{D_{\mathrm{h}}}$ denotes the hidden representation of the inner-loop function with parameters $\Theta$, and
+$W \in \mathbb{R}^{D_{\mathrm{h}} \times D_{\mathrm{out}}}$ is the weight matrix of the final layer.
+Suppose that at step $t$, the inner loop performs one step of gradient descent on an objective $\mathcal{L}$ with learning rate $\eta$, using key input $k$, updating all trainable parameters,
+\[
+(W_{t+1}, \Theta_{t+1})
+=
+(W_t, \Theta_t)
+-
+\eta \nabla_{(W_t,\Theta_t)} \mathcal{L}(f_t(k)),
+\]
+where $\phi_t(\cdot) \triangleq \phi(\cdot;\Theta_t)$ and $f_t(\cdot) \triangleq \phi_t(\cdot) W_t$.
+Then, for any query $q$, the output after the update can be written as
+\[
+o
+=
+\phi_{t+1}(q)
+\left(
+W_t
++
+\phi_t(k)^{\top} g_t(k)
+\right),
+\quad
+g_t(k) \triangleq -\eta\, \frac{\partial \mathcal{L}}{\partial f_t(k)} .
+\]
+
+This expression is a linear attention operator of the form
+\[
+o = \hat q \left( S_0 + \hat k^{\top} \hat v \right),
+\]
+where
+\[
+\hat q = \phi_{t+1}(q), \quad
+\hat k = \phi_t(k), \quad
+\hat v = g_t(k), \quad
+S_0 = W_t .
+\]
+\end{theorem}
+The complete proof is provided in Appendix~\ref{app:proof_linearization}.
+
+
+\begin{theorem}[Unrolling Inner-Loop Updates]
+\label{thm:unrolling_recurrence}
+Given a sequence of query–key pairs
+$\{(q_0,k_0), (q_1,k_1), \ldots, (q_t,k_t)\}$,
+suppose the TTT model performs one gradient descent step per input in sequence.
+By repeated application of Theorem~\ref{thm:linearization}, the parameters after processing token $t$ are
+\[
+(W_{t+1}, \Theta_{t+1})
+=
+(W_0, \Theta_0)
+-
+\eta \sum_{i=0}^{t}
+\nabla_{(W_i,\Theta_i)} \mathcal{L}\!\left(f_i(k_i)\right).
+\]
+
+Evaluating the TTT model on query $q_t$ yields
+\begin{align*}
+o_t
+&= \phi_{t+1}(q_t)\, W_{t+1} \\
+&= \phi_{t+1}(q_t)
+\left(
+W_0
++
+\sum_{i=0}^{t}
+\phi_i(k_i)^{\top} g_i(k_i)
+\right),
+\end{align*}
+where $g_i(k_i)$ is defined as in Theorem~\ref{thm:linearization}.
+This corresponds to the extended linear attention form on sequential inputs.
+\[
+o_t = \hat q_t \left( S_0 + \sum_{i=0}^t \hat k_i^{\top} \hat v_i \right).
+\]
+\end{theorem}
+The complete proof is provided in Appendix~\ref{app:proof_unrolling}.
+
+
+Next, we extend Theorem~\ref{thm:unrolling_recurrence} to the case where the inner-loop employs gradient descent with momentum.
+\begin{theorem}[Gradient Descent with Momentum]
+\label{thm:momentum}
+Given the momentum-augmented gradient accumulator defined as
+\[
+(\Delta W_t, \Delta \Theta_t)
+=
+\nabla_{(W,\Theta)} \mathcal{L}(f_t(k_t))
++
+\alpha_t\,(\Delta W_{t-1}, \Delta \Theta_{t-1}),
+\]
+where $\alpha_t$ denotes the (possibly token-dependent) momentum factor at step $t$.
+The model parameters are then updated according to
+\[
+(W_{t+1}, \Theta_{t+1})
+=
+(W_t, \Theta_t)
+-
+\eta\,(\Delta W_t, \Delta \Theta_t).
+\]
+
+Define the cumulative momentum coefficient as
+\[
+\beta_i^j \triangleq 
+\begin{cases}
+\prod_{s=i+1}^{j} \alpha_s & \text{if } i < j, \\
+1 & \text{if } i = j.
+\end{cases}
+\]
+Unrolling this recurrence and evaluating the TTT model on query $q_t$ yields
+\begin{align*}
+o_t
+&= \phi_{t+1}(q_t)\, W_{t+1} \\
+&= \phi_{t+1}(q_t)
+\left(
+W_0
++
+\sum_{i=0}^{t}
+\phi_i(k_i)^{\top} m_i(k_i)
+\right),
+\end{align*}
+which induces a linear-attention–like form identical to that of Theorem~\ref{thm:unrolling_recurrence}, with the effective value vector being a momentum-weighted sum:
+\[
+\hat v_i =
+m_i(k_i)
+\;\triangleq\;
+g_i(k_i) \cdot \sum_{j=i}^{t} \beta_i^j.
+\]
+\end{theorem}
+The complete proof is provided in Appendix~\ref{app:proof_momentum}.
+
+
+
+
+
+
+
+% Consider the same setting as Theorem~\ref{thm:unrolling_recurrence}, but with momentum coefficient $m_t$ in the update rule:
+
+
+
+
+
+
+\subsection{Explanation of TTT Empirical Behaviors}
+\label{sec:explaining_empirical_observations}
+Having shown that TTT can be rewritten as a linear attention operator (Theorem~\ref{thm:linearization} - \ref{thm:momentum}), we can now revisit the empirical behaviors that appeared contradictory under the memorization-based interpretation. The linear-attention perspective provides a unified and mechanistic explanation.
+%
+\PAR{More Inner-Loop Steps.}
+According to Theorem~\ref{thm:linearization}, the inner loop does not perform storage of key--value information, but instead defines a learnable mapping that transforms the original inputs into the effective query, key, and value representations. This mapping depends on inner-loop hyperparameters, including the number of optimization steps. Increasing the number of inner-loop iterations at inference time therefore induces an attention operator different to the one used during training, naturally leading to degraded performance due to train--test mismatch rather than improved memorization.
+
+\PAR{Gradient Ascent in the Inner Loop.}
+Under the same formulation, replacing gradient descent with gradient ascent simply flips the sign of the effective value vector $g_t$. Since this sign is absorbed into the learned attention operator and the mapping itself is optimized under the downstream objective, the model adapts to this change. This explains why TTT remains effective under gradient ascent, despite the absence of a meaningful memorization objective.
+
+\PAR{Distributional Asymmetry Between $Q$ and $K$.}
+The linear-attention view clarifies why similarity between $q$ and $k$ is not required. In TTT, $q$ and $k$ influence different components of the attention operator: $q$ determines the effective query via $\phi_{t+1}(q)$, while $k$ determines the effective key and value via $\phi_t(k)$ and $g_t(k)$, respectively. They are therefore intermediate features rather than symmetric query--key representations, making distributional mismatch expected rather than pathological.
+
+\PAR{Replacing $Q$ with $K$.}
+Finally, replacing $q$ with $k$ does not collapse the attention mechanism because the effective query and key remain distinct: $\phi_{t+1}(k)$ versus $\phi_t(k)$. Since $\phi$ is learnable and evaluated at different parameter states, the model can map the same input to different representations, preserving attention functionality.
+
+\PAR{Summary.}
+Viewed through the lens of linear attention, the inner loop of TTT parameterizes a structured linear-form attention operator rather than performing test-time storage and retrieval. Under this perspective, the observed empirical behaviors follow naturally from representation learning and train--test consistency considerations.
+
+
+\subsection{Example: LaCT as Linear Attention}
+\label{sec:example_LaCT}
+We now show how a representative instantiation of TTT formula, LaCT~\cite{zhang2025test}, can be rewritten in the form of linear attention.
+
+LaCT adopts a bias-free SwiGLU MLP~\cite{shazeer2020glu} as its inner-loop mapping, parameterized by three learnable weight matrices
+$W_0, W_2 \in \mathbb{R}^{D_h \times D_k}$ and $W_1 \in \mathbb{R}^{D_h \times D_v}$:
+\[
+f(x) = \bigl(\mathrm{silu}(x W_0)\odot(x W_2)\bigr) W_1 .
+\]
+The inner-loop objective is defined via the Frobenius inner product
+\[
+\mathcal{L}(f(k), v) = - \langle f(k), v \rangle .
+\]
+
+At each token, LaCT performs gradient descent with per-token learning rate $\eta_t$, momentum $\alpha_t$, and gradient orthogonalization $\mathcal{M}(\cdot)$ inspired by Muon~\cite{jordan2024muon}:
+\[
+W_{i,t+1} = W_{i,t} - \eta_t\, \mathcal{M}(\Delta W_{i,t}),
+\]
+\[
+\Delta W_{i,t} = \nabla_{W_{i,t}} \mathcal{L}(f_t(k_t), v_t),
+\]
+for $i \in \{0,1,2\}$.
+
+Following Theorem~\ref{thm:momentum}, the inner-loop model at step $t$ can be written as
+\[
+f_t(x) = \phi_t(x)\, W_{1,t}, \quad
+\phi_t(x) = \mathrm{silu}(x W_{0,t})\odot(x W_{2,t}).
+\]
+Evaluating the updated model on query $q_t$ yields
+\begin{align}
+o_t
+&= f_{t+1}(q_t) \notag \\
+&= \phi_{t+1}(q_t)\, W_{1,t+1} \notag \\
+&= \phi_{t+1}(q_t)
+\left(
+W_{1,0}
++
+\sum_{i=0}^{t}
+\mathcal{M}\!\left(
+\phi_i(k_i)^{\top} m_i
+\right)
+\right), \label{eq:lact_update}
+\end{align}
+where
+\[
+m_i(k_i)
+\;\triangleq\;
+v_i \cdot \sum_{j=i}^{t} \eta_j\, \beta_i^j.
+\]
+
+This expression reveals that the inner loop of LaCT is effectively a linear attention–like operator, 
+with $\phi_i(k_i)$ and $m_i(k_i)$ playing the roles of keys and values, 
+and $\phi_{t+1}(q_t)$ acting as the query vector. 
+Note that LaCT also applies weight normalization after each update, which we omit here for simplicity. 
+See Appendix~\ref{app:lact_derivation} for more details.
+
+
+\subsection{Example: ViTTT as Linear Attention}
+\label{sec:example_ViTTT}
+We next show that another instantiation of test-time training, ViTTT~\cite{han2025vit}, can likewise be rewritten in the form of linear attention.
+
+ViTTT employs fast weights consisting of two independent components: (i) a simplified gated linear unit (GLU), and (ii) a depthwise convolution layer. These components are updated independently in the inner loop. We show that each admits a linear-attention interpretation, implying that ViTTT as a whole falls within the same framework.
+
+\PAR{GLU component.}
+The GLU is defined as
+\[
+f(x) = \mathrm{silu}(x W_0)\odot(x W_1),
+\]
+where $W_0$ and $W_1$ are fast weights updated via gradient descent. As in LaCT, the inner-loop loss is defined using a Frobenius inner product. Following a derivation analogous to previous sections (see Appendix~\ref{app:glu_linear_attn}), evaluating the updated GLU on a query $q_t$ yields
+\[
+\phi(x) = \mathrm{silu}(x W_0),
+\]
+\begin{align*}
+o_t
+&= \phi_{t+1}(q_t)\odot
+\Bigl(
+q_t \bigl(
+W_1 + k_t^{\top}(v_t \odot \phi_t(k_t))
+\bigr)
+\Bigr).
+\end{align*}
+This expression takes the form of linear attention, with $\phi_t(k_t)$ acting as a multiplicative gate on values and $\phi_{t+1}(q_t)$ gating the final output.
+
+\PAR{Depthwise convolution component.}
+ViTTT additionally includes a $3\times3$ depthwise convolution layer with fast weights, updated in the inner loop. As convolution is effectively sliding window linear layer, this TTT component is equivalent to a sliding window linear attention. A formal derivation is provided in Appendix~\ref{app:conv_linear_attn}.
+
+\PAR{Discussion.}
+Since both fast-weight components in ViTTT admit linear-attention formulations, their combination also induces a linear-attention--like operator. This establishes ViTTT as another concrete instance of test-time training whose behavior is more naturally understood through the lens of linear attention.
+
+
+
+
+

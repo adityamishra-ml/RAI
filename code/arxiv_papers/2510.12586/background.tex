@@ -1,0 +1,101 @@
+\section{Background}
+\label{sec:background}
+In this section, we introduce necessary backgrounds on diffusion models and consistency models.
+% consistency model. Subsequently, we introduce consistency model, including the core idea and the training details.
+Let $p_{data}(\vx)$ denote the probability density of target data $\vx$, $p_t(\vx)$ the probability density of $\vx(t)$, $\vx(0)\sim p_{data}(\vx)$. 
+% We denote $p_{0t}(\vx(t)|\vx(0))$ the transition kernel from $\vx(0)$ to $\vx(t)$.
+Diffusion models (DM) approximate $p_{data}$ by learning to reverse a pre-defined forward stochastic differential equation (SDE) that gradually transports points $\vx(0)$ from $p_{data}(\vx)$ to a prior distribution. 
+% We typically choose the prior distribution as an isotropic Gaussian distribution.
+The corresponding reverse SDE generate samples by evolving points from the prior distribution back to the data distribution, guided by the score function $\nabla_\vx\log p_t(\vx)$. To estimate the score, diffusion models train a neural network $s_\theta(\vx(t), t)$ using the objective~\citep{karras2022elucidating} % ddpm, denoising score matching,
+% Following the pre-defined forward stochastic differential equation (SDE), diffusion models gradually transports points $\vx(0)$ from $p_{data}(\vx)$ to a prior distribution, which is typically an isotropic Gaussian distribution $\mathcal{N}(0, \sigma^2\mathbf{I})$. Then, it learns to reverse the forward process and approximates the score function $\nabla_{\vx} \log p_t(\vx)$ at different noise levels indicated by $t$. Formally, the training objective of diffusion model is:
+\begin{equation}
+    \label{eq:diffusion_obj}
+    % \E{\biggl [ \frac{\lambda(t)}{c_{out}^2(t)}||(s_\theta(c_{in}(t)\vx(t), c_{noise}(t)) - \frac{1}{c_{out}(t)}(\vx(0) - c_{skip}(t)\vx(t))||^2\biggr] }.
+     \argmin_{\theta} \E{\biggl[ \lambda(t)\norm{s_\theta(\vx(t), t) - \vx(0)}\biggr] }.
+\end{equation}
+Here, $\lambda(t)$ is a scalar weighting function.
+% $c_{out}(t), c_{skip}(t), c_{in}(t)$, and $c_{noise}(t)$ are scalar functions that are introduced to ensure training stability.
+% $p_{0t}(\vx(t)|\vx(0))$ is the transition kernel function at time $t$ and is commonly chosen as a Gaussian distribution $\mathcal{N}(\vx(t); \alpha(t)\vx(0), \beta(t)^2\mathbf{I})$. $\alpha(t)$ and $\beta(t)$ are scalar functions derived from the forward SDE.
+In our work, following EDM~\citep{karras2022elucidating}, we define the forward process as $d\vx= \sqrt{2t}d\vw$, $t\in[0, T], T=80$. $\vw$ is the standard Wiener process.
+% $T$ is chosen to ensure that $p_{0T}(\vx(T)|\vx(0))\approx \mathcal{N}(0, T^2\mathbf{I})$.
+% $p_{0t}(\vx(t)|\vx(0))=\mathcal{N}(\vx(t);\vx(0), t^2\mathbf{I})$.
+The corresponding reverse SDE can be depicted by: $d\vx = -2t\nabla_{\vx} \log p_t(\vx) + \sqrt{2t}d\bar{\vw}$ with $\bar{\vw}$ being a standard Wiener process that flows backwards in time. 
+A key property of the reverse SDE is the existence of the probability flow (PF) ordinary differential equation (ODE) that shares the same marginal distribution $p_t(\vx)$
+% in \eqref{eq:reverse_sde}:
+\begin{equation}
+    \label{eq:reverse_ode}
+    d\vx = -t\nabla_{\vx} \log p_t(\vx).
+\end{equation}
+Let $f(\vx(t), t)$ denote the solution of ~\eqref{eq:reverse_ode} from $t$ to $0$
+\begin{equation}
+    \label{eq:ode_solution_at_t}
+    f(\vx(t), t)= \vx(t) + \int_{t}^{0}{-s\nabla_{\vx} \log p_s(\vx)}ds.
+\end{equation}
+% generate samples by iteratively solving the reverse SDE, 
+Diffusion models generate samples by solving ~\eqref{eq:ode_solution_at_t} numerically over discrete time intervals. As a result, it requires multiple function evaluations, incurring heavy computational cost.
+
+Consistency models (CM)~\citep{song2023consistencymodels} address this sampling inefficiency through directly approximating the trajectory end point $f(\vx(t), t)$ with a neural network $f_\theta(\vx(t), t)$, which is trained by enforcing the self-consistency condition: $f_\theta(\vx(t), t) = f_\theta(\vx(s), s)$, $t,s\in[0, T]$. Note that $\vx(t)$ and $\vx(s)$ lie on the same PF ODE trajectory and $f_\theta$ satisfies the boundary condition: $f_\theta(\vx(0),0)=\vx(0)$. To ensure this, prior works parameterize $f_\theta$ as
+\begin{equation}
+    \label{eq:edm_formulation}
+    f_\theta(\vx(t), t)=c_{skip}(t)\vx(t) + c_{out}(t)F_\theta(\vx(t),t),
+\end{equation}
+where $c_{skip}(t)$ and $c_{out}(t)$ are scalar functions and satisfy $c_{skip}(0)=1, c_{out}(0)=0$. 
+CMs discretize the time horizon into $N-1$ non-overlapping time intervals $\{t_n\}_{n=0}^{N-1}, t_n\in[\sigma_{min}\footnote{The $\sigma_{min}$ is chosen such that $p_{\sigma_{min}}(\vx)\approx p_{data}(\vx)$ and $\vx_{t_0}$ can be approximately seen as samples from the data distribution $p_{data}(\vx)$.}, T]$, and optimize the following \textit{consistency training} objective, which minimizes a metric between adjacent points on the PF ODE sampling trajectory
+\begin{equation}
+    \label{eq:consistency_model_obj}
+    \argmin_\theta \E{\bigl[ \lambda(t)\vd(f_\theta(\vx_{t_n}, t_n), f_{\bm{sg}(\theta)}(\vx_{t_{n-1}}, t_{n-1})) \bigr]},
+\end{equation}
+where $\vd$ is a distance metric, $\bm{sg}$ means stop gradient operation, $\vx_{t_n},\vx_{t_{n-1}}$ are adjacent points on the same PF ODE trajectory. 
+During training, $\vx_{t_{n}}$ is sampled from the forward SDE given clean image $\vx_{t_0}$. $\vx_{t_{n-1}}$ is sampled by following~\eqref{eq:reverse_ode}, yet the score at $\vx_{t_n}$ is necessary but unknown during training. To address this, one can either utilize a pre-trained diffusion model, or leverage the unbiased estimator $-\E{[\frac{\vx_{t}-\vx}{t^2}|\vx_{t}]}$~\citep{song2023consistencymodels} to approximate the score value, meaning that $\nabla_{\vx}\log p_{t}(\vx) \approx -(\vx_t-\vx)/t^2$. As a result, according to ~\eqref{eq:reverse_ode}, $\vx_{t_{n-1}}$ can be approximated by
+\begin{equation}
+    \label{eq:temporal_pair}
+    \vx_{t_{n-1}} = \vx_{t_0} + t_{n-1}\boldsymbol{\epsilon},
+\end{equation}
+where the noise $\boldsymbol{\epsilon}$ is the same perturbation used when creating $\vx_{t_n}$. In our work, we sample $\vx_{t_{n-1}}$ by following \eqref{eq:temporal_pair} without relying on any trained diffusion models.
+To further improve model performance, iCT~\citep{song2023improved} proposes annealing the discretization steps $N$ following a pre-defined discretization schedule, which increases $N$ step-wisely according to training steps. With an initially small $N$, this approach reduces the gradient variance at higher noise levels and accelerate the model convergence speed at small diffusion time steps, providing solid supervising signals for aligning predictions on images of strong noise magnitude.
+% where the noise $\boldsymbol{\epsilon}\sim\mathcal{N}(0, \mathbf{I})$. 
+% is exactly the same perturbation used when creating $x_{t_n}$
+% The estimator can be written as:
+% \begin{equation}
+%     \nabla_{\vx} \log p_t(\vx) = -\E{[\frac{\vx_{t_n}-\vx_{t_0}}{t^2}|\vx_{t_n}]}
+% \end{equation}
+
+ECT~\citep{geng2025consistency} extends the above framework by additionally taking advantage of trained diffusion model weights to initialize $f_{\theta}$, and trains $f_\theta$ on continuous time intervals. To produce paired noisy samples ($\vx(t), \vx(r)$), $r,t\in[\sigma_{min}, T]$,
+% similar to ($\vx_{t_n}, \vx_{t_{n-1}}$). 
+they sample $t$ from a predefined distribution $p(t)$ and derive $r$ with a deterministic mapping function $p(r|t)$. As training proceeds, the ratio $r/t$ gradually increases and approximates $1.0$.
+This reduces early-stage variance of \eqref{eq:consistency_model_obj}, while reducing the bias as $r/t$ becomes larger, ultimately improving model generation quality. 
+% \begin{figure}[t]
+%     \centering
+%     \setlength{\tabcolsep}{15pt} 
+%     \begin{NiceTabular}{c c}
+%         \centering
+%         \Block[borders={right,tikz={densely dashed, thick, shorten <=3mm, shorten >=3mm}}]{1-1}{}%draw the dashed rule only on the right side of the first node
+%         \includegraphics[width=0.7\linewidth]{./figures/method.pdf} & 
+%         \includegraphics[width=0.15\linewidth]{./figures/method_finetune.pdf}
+%     \end{NiceTabular}
+%     \caption{Overview of our method. \textbf{(Left) Pre-training}, where the encoder aligns representations in latent space.
+%     c is a learnable token (short for [CLS]), $t_0, t_n, t_{n-1}$ are time conditions, $(\vy_1, \vy_2)$ are augmented views of clean image $\vx_{t_0}$, $(\vx_{t_n}, \vx_{t_{n-1}})$ are temporally adjacent points from the same PF ODE trajectory with $\vx_{t_0}$ as the initial point. 
+%     $\theta^-$ is the exponential moving average of $\theta$, and $sg$ is the stop gradient operation. 
+%     \textbf{(Right) Fine-tuning}. We discard the projector and train $E_\theta$ along side a randomly initialized decoder $D_\theta$ in an end-to-end manner under specific generative training settings (e.g., denoising or consistency training). The encoder $E_\theta$ maps noisy images into features, which are then mapped back into clean pixels by the decoder $D_\theta$.}
+%     \label{fig:pretraining}
+%     \vspace{-1em}
+% \end{figure}
+
+\begin{figure}
+    \centering
+     \subfloat[\vspace{0pt} Pre-train encoder $E_\theta$.]{\label{fig:pretraining}\begin{minipage}[t]{.63\linewidth}
+        \vspace{0pt}
+        \centering
+        \includegraphics[width=1.\linewidth]{figures/method_v2.pdf}
+    \end{minipage}} %
+    \hfill
+    \subfloat[\vspace{0pt} Simple end-to-end fine-tuning.]{\label{fig:finetune}\begin{minipage}[t]{.36\linewidth}
+        \vspace{0pt}
+        \centering
+        \includegraphics[width=.73\linewidth]{figures/method_finetune_v2.pdf}
+    \end{minipage} %
+    }
+    \caption{Overview of our framework. \textbf{During pre-training}, we train encoder by learning visual semantics {\color{jcblue}(blue branch)} and aligning them along ODE sampling trajectories {\color{jcyellow}(yellow branch)}. $\theta^-$ is the exponential moving average of $\theta$, and $sg$ is the stop gradient operation.
+    \textbf{After pre-training}, we discard the projector and train $E_\theta$ along side a randomly initialized decoder $D_\theta$ in an end-to-end manner under specific generative training settings (e.g., denoising or consistency training). The encoder $E_\theta$ maps noisy images into features, which are then reconstructed into clean pixels by the decoder $D_\theta$. In our work, we choose vision transformer as our backbone. }
+    \vspace{-1em}
+\end{figure}

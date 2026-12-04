@@ -1,0 +1,86 @@
+\label{sec:rler_main_section}
+
+
+\begin{figure*}[t!]
+    \centering
+    \includegraphics[width=\linewidth]{figs/rler-overview-2.png}
+    \caption{\textbf{Training with RLER.} 
+Given an instance, the policy LM $\pi_{\theta_t}$ samples rollouts by interacting with the environment. A rubric LM proposes new rubrics from the rollouts and the current rubric buffer. We score rollouts with these rubrics to update $\pi_{\theta_t}$, then add and prune rubrics to keep a fixed-size buffer with the highest rollout-score variance.
+    }
+    \label{fig:main_workflow} 
+\end{figure*}
+
+
+
+Despite the recent adoption of rubrics for evaluation, these approaches typically rely on human experts to write and iteratively refine the rubrics~\citep{arora2025healthbench,du2025deepresearch,sharma2025researchrubrics}, or assume the availability of reference answers~\citep{gunjal2025rubrics}.
+% 
+Automating and scaling rubric generation for training remains challenging:
+Long-form questions are often under-specified and admit many plausible notions of quality, making a small set of fixed criteria inadequate for training. Deep research tasks are also knowledge-intensive and require grounding claims in a broad, evolving body of external knowledge beyond an LM’s parametric knowledge. As a result, closed-book static LM-generated rubrics risk missing evidence, subtle errors, and are vulnerable to reward hacking.
+
+% \begin{quote}
+% \itshape
+% ``When a measure becomes a target, it ceases to be a good measure.'' 
+% \hfill --- Goodhart's law
+% \end{quote}
+
+To address these challenges, we 
+% propose to co-evolve the measure itself.
+% We 
+introduce \textit{Reinforcement Learning with Evolving Rubrics (RLER)} for long-form deep research, using rubrics that are \textit{instance-specific}, \textit{grounded in external knowledge}, and \textit{co-evolve with the policy model}. 
+
+
+\subsection{Search-Augmented Evolving Rubrics}
+\label{sec:rlar-rubrics}
+
+% We address these challenges by constructing rubrics that \emph{co-evolve} with the policy model and are grounded on searched knowledge from the internet (sketched in Figure~\ref{fig:main_workflow}).
+% As shown in Figure~\ref{fig:main_workflow}, instead of exhaustively enumerating all possible desiderata offline, it generates new rubrics tailored to the behavior of the current policy model, providing on-policy feedback that the model can effectively learn from.
+% Furthermore, the rubrics are generated with retrieval, ensuring it can cover the needed knowledge to assess the generation. 
+The key intuition behind RLER is to improve rubric quality by providing the rubric generator with \textit{privileged information} that is unavailable to the policy during generation, thereby creating a generation–verification gap. 
+% Rather than relying solely on longer reasoning traces over limited information, we scale the information available to the verifier to enable more reliable and fine-grained evaluation. 
+Concretely, our design leverages two forms of privileged information:
+(1) external knowledge retrieved from multiple search rollouts, which supports fact verification; and
+(2) multiple independently sampled model responses, which provide contrastive signals for assessing relative quality.
+
+We next detail our RLER framework, covering rubric initialization, online rubric evolution with buffer management, and auxiliary format and citation rewards (Figure~\ref{fig:main_workflow}; Algorithm~\ref{alg:rubric-training}).
+
+
+
+\textbf{Initial search-based rubrics.}
+For each training prompt $x$, we build a customized rubric buffer to store evolving rubrics that are dynamically updated during training.
+Before training, we initialize the rubric buffer with search-based rubrics. 
+Specifically, for each $x$, we first perform $ \textsc{Search}(x)$ to fetch relevant documents via web search API using the original question. 
+We then concatenate the retrieved documents with the question $x$ and feed them into an LM, $\mathcal{G}_{\text{rubric}}$, to produce a set of initial rubrics that will be persistently used throughout RL training:
+$\mathcal{R}^{\text{persist}}_x = \{R_1, R_2, \dots, R_{K_s}\}$,
+where $K_s$ denotes the number of persistent rubrics.
+
+
+
+\textbf{Evolving rubrics during training.}
+During training, we add a new set of evolving 
+rubrics to the active rubric buffer, $\mathcal{R}^{\text{active}}_x$, which are used for scoring.
+In each step, for every prompt $x$ and its corresponding set of responses $\{y_i\}_{i=1}^G$, where $G$ denotes the number of rollouts, 
+we concatenate the prompt $x$, all sampled responses $\{y_i\}_{i=1}^G$ (including the search context and final answers), and the existing rubric pool 
+$\mathcal{R}_x = \mathcal{R}^{\text{persist}}_x \cup \mathcal{R}^{\text{active}}_x$
+ as input to $\mathcal{G}_{\text{rubric}}$, obtaining a set of \textit{evolving rubrics} 
+$\mathcal{R}^{\text{new}}_x = \mathcal{G}_{\text{rubric}}\!\left(x, \{y_i\}_{i=1}^G, \mathcal{R}_x\right)$.
+Specifically, we instruct the LM to generate two types of evolving rubrics:
+(1) \textit{positive rubrics}, which capture strengths or new, relevant knowledge explored by the current policy but not yet reflected in $\mathcal{R}_x$, and
+(2) \textit{negative rubrics}, which summarize common undesirable behaviors, such as reward hacking observed across responses. For example, verbatim copying of retrieved content to maximize citation precision can be identified and suppressed by negative rubrics.
+Appendix~\ref{app-evolving-rubric-prompt} presents rubric generation prompts. 
+
+
+\textbf{Rubric buffer management.}
+\label{sec:rubric_buffer_management}
+Without appropriate management, the number of rubrics would grow linearly during training as new rubrics are continuously generated. 
+To maintain a compact yet informative set, we developed a rubric buffer management strategy that filters, merges, and ranks rubrics based on their \textit{discriminative} power.
+After every GRPO rollout, we score all responses $\{y_i\}_{i=1}^G$ using the current active rubrics and obtain rubric-level scores.
+Rubrics with zero variance in their corresponding rewards are removed as they offer no discriminative value. 
+We then compute the standard deviation 
+for each remaining rubric and rank them by the standard deviation in descending order.  
+To limit evaluation cost, we retain only the top $K_{\max}$ rubrics with the highest standard deviation values.
+
+% \textbf{Format, search, and citation rewards.}
+In addition to evolving rubrics, we introduce three auxiliary rewards---format, search, and citation rewards---to encourage correct formatting, effective use of search and high-quality citations that support relevant claims. 
+We detail these auxiliary rewards in Appendix~\ref{sec:citation_format_rewards}.
+% We combine the auxiliary rewards with the rubric rewards to form the final training reward, assigning small weights to the auxiliary components.
+% In Appendix~\ref{sec:rlar-analysis}, we show that evolving rubrics, grounded in searched information, make verification criteria more concrete and factual than static rubrics generated by a closed-book LM. In addition, we use a toy case to show that evolving rubrics can adjust the evaluation criteria as the policy model evolves, automatically fixing reward-hacking behavior.

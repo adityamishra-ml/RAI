@@ -1,0 +1,138 @@
+\section{Method}
+
+%Section~\ref{sec:kv-recache} presents KV recaching for smooth, semantic-adherent switching. Section~\ref{sec:efficient-ft} introduces streaming long tuning, which enables the use of long videos during training to improve long-video quality. Section~\ref{sec:efficient-inference} then introduce short-window attention and the frame-attention sink to speed up inference.
+% 类似rl的多次rollout一次step要在这里写还是实验部分写？
+
+% learn to interact
+\subsection{KV Recache}\label{sec:kv-recache}
+% causal AR model naturally have the ablity to switch prompt during inference. however, this ablity is limited
+Causal AR models naturally support interactive prompt switching, but this ability is limited. 
+% if keeping all preious kv cache after prompt switch, 那么会存在视频不follow next prompt的情况（或者直到后期才follow next prompt），如图3（a)
+Discarding all prior KV cache at the switch improves adherence to the new prompt, yet it introduces abrupt visual changes and temporal discontinuities, as shown in Figure~\ref{fig:method}~(a).
+Conversely, retaining the entire KV cache often prevents the model from following new prompts, or adapting to new prompts after a delay, because the cache is saturated with information from the previous prompt, as shown in Figure~\ref{fig:method}~(b).
+% 关于问题的分析
+% this motivate us to find a way to keep both video smoothness and next prompt semantics coherence.
+% motivates a method that preserves both smoothness and semantic coherence.
+% 我们发现preious kv cache中的信息能够有效的帮助模型生成视觉一致的视频 
+% 然而，由于DiT网络中cross_attention和self-attention交替进行的结构，大量的previous prompt信息通过cross_attention注入到了kv_cache中。这阻碍了模型在prompt switch时有效follow next prompt. 
+Based on this observation, we first diagnose why prompt switching is hard for streaming video generators. 
+In DiT~\citep{dit} architectures, cross-attention and self-attention layers alternate. During generation, large amounts of information from the previous prompt are repeatedly injected through cross-attention layers and then propagated forward by self-attention, so that this prompt signal is written into the running KV cache. 
+Consequently, when the prompt is switched, the model still carries residual semantics of the old prompt in the cache. And in certain instances, this results in inconsistent adherence to the new prompt.
+% although visual dynamics remain continuous
+
+% 我们的解决方案
+% 所以，为了清洗这些previous prompt信息，我们提出，在prompt switch时会用已经生成的视频+next prompt重新计算一次kv cache，称之为kv re-caching。
+To address this issue, we introduce KV recache. At a prompt switch boundary, we recompute the KV cache using \textbf{the already generated frames} together with \textbf{the new prompt}, effectively erasing residual information from the previous prompt while keeping the motion and visual cues that guarantee temporal continuity. 
+% 经过kv recache后，视频的画面信息仍然被保留在了kv cache中，但previous prompt的信息残留被清洗了，这样既消除了kv cache中previous prompt的信息，又保证了和前面视频的连贯性。 
+Concretely, at the first post-switch frame, we encode the generated video prefix as the visual context and pair it with the next prompt to rebuild the cache; subsequent steps then proceed normally using this refreshed cache. 
+In this way, the cache retains the visual state of the ongoing video, but the prompt semantics now cleanly correspond to the active prompt, enabling improved semantic alignment without visual discontinuities.
+
+\begin{figure*}[t]
+\begin{center}
+\includegraphics[width=\linewidth]{figures/method.png}
+\end{center}
+\caption{Prompt switching under different KV-cache strategies. \textbf{(a) w/o KV cache:} New prompt takes effect, but transitions are abrupt and visuals are inconsistent. \textbf{(b) w/ KV cache:} Smooth continuity, but the new prompt is not followed (lag or ignore). \textbf{(c) KV re-cache:} Smooth, visually consistent transitions with full new-prompt compliance.}
+\label{fig:method}
+\end{figure*}
+% 我们进一步把recache融入训练
+% 同时 为保持训练推理一致，我们把recache的操作引入到训练中，as shown in algo1. % 在需要切换prompt的iter，我们会做一次recache，然后利用更新后的kv cache继续生成。 % 在利用distill监督切换prompt后的训练时，teacher model也会使用新的prompt.
+To ensure train–inference alignment, we integrate the recaching operation into our training loop (Figure~\ref{fig:streaming-long-tuning}). When a training iteration contains a prompt switch, we (i) perform recache once, (ii) continue rollout with the updated cache, and (iii) in distillation, feed the teacher model with the new prompt as well, so the student is supervised under the exact post-switch condition it will face at inference.
+This training scheme further removes the train-inference mismatch. % where the student would otherwise be trained on stale-cache states that never occur at test time.
+Models trained with recache therefore exhibit both strong temporal smoothness and fast semantic convergence to the next prompt at inference, as illustrated in Figure~\ref{fig:method}~(c). 
+%【具体解释case中场景】
+In terms of efficiency, recaching is invoked only once per training sample. The added cost is thus minimal; for a 10s video with a single switch, recaching introduces only about 6\% extra time cost compared to no recaching usage.
+
+% 推理时的泛化能力
+% 虽然训练时，longlive每个长视频只会一次prompt switch,但这个能力在推理时展现了很好的泛化性。
+% 而推理时，模型可以支持在多次切换。只需要在每次切换时进行一次recache
+Moreover, although training includes only one prompt switch per long sequence, this mechanism generalizes well during inference. 
+The model supports interactive inference with multiple prompt switches by performing a single recaching step at each boundary.
+% algo2展示了interactive long inference的流程，given n+1 个连续的 prompts和n个switch point，our model adaptively switch to user's input and generate long video.
+Given $n + 1$ prompts and $n$ switch points, the generator rolls out causally, applies KV recaching at each switch, and continues producing frames semantically aligned with the active prompt while maintaining smooth transitions. 
+A detailed illustration of this procedure is outlined in Appendix Algorithm~\ref{alg:inference}.
+% self-forcing report的17fps，按理说我们速度一模一样，但我自己测的慢一些，我猜可能是一些其他操作的耗时？
+% Enabled by the few-step Distribution Matching Distillation (DMD) introduced in Section~\ref{sec:efficient-ft} and KV cache, LongLive generates videos in real time at 17 FPS.
+
+
+\begin{figure*}[t]
+\begin{center}
+\includegraphics[width=\linewidth]{figures/streaming_long.pdf}
+\end{center}
+\caption{The streaming long tuning pipeline. (a) \textbf{Short tuning}: only 5s clips are supervised, like Self-Forcing~\citep{self-forcing}, leading to quality loss on long videos. (b) \textbf{Naive long tuning}: naively scaling to long sequences causes incorrect teacher supervision and OOM. 
+(c) \textbf{Streaming long tuning}: our approach trains on long sequences by reusing the historical KV cache each iteration to generate the next 5s clip, then supervising it with the teacher.
+}
+\label{fig:streaming-long-tuning}
+\end{figure*}
+
+\subsection{Streaming Long Tuning}\label{sec:efficient-ft}
+% train short test long 问题
+LongLive builds upon causal frame-level AR video generators. 
+These models are trained only on short clips. 
+At inference, they produce long videos via a rolling, fixed-length context window that repeatedly feeds the model its own outputs. As the rollout continues, small prediction errors accumulate and the context inside the window becomes progressively noisier, so the model conditions on a more degraded self-generated history. 
+Since such long-range, self-generated contexts were absent in training, this {\em train-\underline{short}–test-\underline{long}} regime induces content drift and breaks consistency over long horizons.
+% 基于这个原因，我们提出使用train-long，而不是train-short-test-long。
+To address this mismatch, we propose a {\em train-\underline{long}–test-\underline{long}} strategy. 
+% 模型在训练阶段就根据自己生成的imperfect结果不断rollout长序列，然后我们在长序列上做监督
+During training, the model synthesizes \underline{long} sequences by conditioning on its own imperfect predictions, with supervision applied throughout the entire rollout.
+This exposes the model to extended, self-generated, and progressively degraded frames already in training, aligning training with inference, mitigating error accumulation to improve fidelity and consistency.
+
+% 我们具体做法
+Self-supervision~\citep{self-forcing} methods are able to avoid collecting a large long-video dataset. It requires no real video data: a pretrained teacher provides synthetic supervision that guides the student to match the teacher’s output distribution.
+However, two practical challenges arise in this method. 
+First, the teacher itself is typically trained for short clips and thus cannot reliably supervise an entire long sequence end-to-end. 
+Second, naïvely unrolling and backpropagating through long sequences easily triggers out-of-memory (OOM) issues and is computationally wasteful.
+
+To address these two challenges, we introduce a streaming long tuning procedure (Figure~\ref{fig:streaming-long-tuning}) that learns on long videos while keeping memory and supervision local and reliable. 
+In the first iteration, the generator samples a short video clip (e.g., 5s) from scratch, and we apply DMD~\citep{dmd, improved-dmd} on this short clip. 
+In subsequent iterations, the generator extends the short clip from the previous iteration, and produce the next short clip conditioned on the previously stored KV cache, and we again apply DMD only to this newly generated clip.
+We repeat this rolling extension until the video reaches a preset maximum length, then fetch a new batch and restart from scratch.
+This schedule mirrors the inference-time rollout and thus reduces train–test inconsistency.
+% 在这种训练情况下，不需要teacher直接监督长视频，而是teacher model对每个iter新生成的短视频提供监督，因此这个监督是正确，可靠的。而这种acrosss different iter的监督组合起来共同保证了长视频的质量。
+At each iteration, the teacher provides reliable supervision for the current short clip (where it is competent), and the collection of per-clip supervisions provides global guidance for the full sequence.
+% 此外，streaming training splits a long sequence across iterations，avoid OOM
+In practice, we detach the already generated frames so they act as a constant causal context. The gradients are computed only for the current generated clip. Consequently, memory usage is limited by the clip duration, avoiding OOM. A detailed illustration of this process appears in Appendix Algorighm~\ref{alg:streaming_training}.
+
+% Long Tuning 是 Efficient Long Inference 的前提，承上启下
+Our study reveals that tuning on long videos is not only critical for the performance of long video generation, but also a prerequisite for efficient long inference strategies. These strategies include window attention and frame sink, which significantly improve inference speed.
+
+\begin{figure*}[t]
+\begin{center}
+\includegraphics[width=\linewidth]{figures/frame_sink.pdf}
+% \fbox{\rule[-.5cm]{0cm}{6cm} \rule[-.5cm]{12cm}{0cm}}
+\end{center}
+\caption{Comparison in a 20-second generated video of long window attention (Window 21 latent frames), short-window attention (Window 12), and short-window + frame-sink (Window 9 + Sink 3). Shorter windows boost efficiency but weaken long-range consistency; adding a frame-sink restores consistency while keeping the efficiency gains.}
+\label{fig:frame_sink}
+\end{figure*}
+
+\subsection{Efficient Long Inference}\label{sec:efficient-inference}
+
+\paragraph{Short-window Attention}
+% 长视频生成中attention计算随长度平方增长，计算开销巨大
+In long video generation, the cost of dense causal attention grows quadratically with the sequence length, making naive inference prohibitive on long videos.
+% motivated by recent research ...,使用window attn
+Motivated by evidence of temporal locality in video generation: nearby frames contribute more to predicting the next one~\citep{far,framepack}, we adopt local window attention during inference and during streaming tuning. 
+% window attn减少开销
+Limiting attention to a fixed temporal window reduces both computation and memory. Attention complexity becomes proportional to the window size rather than the growing sequence length, and the KV cache needed per layer scales with the window rather than the total video.
+% 然而使用window attn 会导致一致性减弱
+However, window size introduces a quality–efficiency trade-off. We generate 20-second videos using different attention window settings, as shown in the first and second rows in Figure~\ref{fig:frame_sink}. 
+Larger windows retain more temporal context and yield stronger long-range consistency, but incur higher latency and memory.
+Shrinking the window improves efficiency at the cost of consistency, since distant but critical cues disappear from the receptive field.
+
+\paragraph{Frame Sink}
+% Self-forcing曾在视频模型中尝试使用attn sink，但他发现这仍会导致长视频质量崩溃，因此得出attn_sink没用
+Prior work reported that attention-sink tokens alone do not prevent long-rollout collapse in video models~\citep{self-forcing}. 
+% 然而，我们发现attn sink work有用，只是需要based on streaming training,
+In contrast, we empirically find that attention sinks become effective once long-rollout collapse is addressed via streaming long tuning. 
+% 它能提高long-range一致性
+Serving as persistent global anchors, attention sinks markedly improve long-range temporal consistency, thereby mitigating the quality–efficiency trade-off when using short-window attention. As shown in the third row of Figure~\ref{fig:frame_sink}, adding a frame-sink greatly boosts long-range consistency under a short window while maintaining low cost. 
+% 具体做法
+Concretely, we fix the first frame chunk of the video as global sink tokens; these tokens are permanently retained in the KV cache and concatenated to every attention block’s keys and values, making them globally attendable even with local-window attention. The remainder of the KV cache uses a short rolling window and is evicted normally. In experiments, a short-window with a frame-sink preserves high long-video quality while reducing end-to-end compute time by 28\% and peak memory by 17\% on a single H100 GPU.
+
+\paragraph{Consistency between Training and Inference}
+We integrate short-window attention and the frame sink into streaming tuning to align train-test behavior and improve efficiency. 
+% 训练时的kv size大小
+Let the local attention window be \(W\) frames and the supervised clip length (from the teacher) be \(T\) frames. At each training step, we keep (i) the KV cache from the last \(W\) frames of the preceding context \textit{without gradients} and (ii) the full KV cache of \(T\) frames for the current supervised clip \textit{with gradients}. We also maintain \(S\) sink tokens (the first two frames) that are never evicted and are concatenated to every layer's KV so they remain globally attendable. Consequently, the resident KV size per step is \(O(W + T + S)\) and does \emph{not} grow with total video length, preventing OOM on very long rollouts. 
+% 训练加速
+The sinks stabilize identity and scene semantics, allowing us to train with the same shortened window used at inference. 
+% kv recache加速
+For KV re-caching, we rebuild the cache from only the most recent \(W\) generated frames, which refreshes semantics while preserving local continuity and saves the re-caching cost.

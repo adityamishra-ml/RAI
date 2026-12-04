@@ -1,0 +1,143 @@
+\section{Inference Setup}
+Our prompt is similar to the prompt used in KernelBench \cite{kernelbench}. We use this during training and test-time inference. In the first refinement turn, we add an example of the inline CUDA format to the prompt but remove it afterwards. 
+
+Below we show how we construct the context in the simplest case (of one turn, or the base prompt). In the context, we present model the KernelBench task, instructions, and a simple 1-shot example of a CUDA add kernel (to inform model the desired format for response):
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,      % no character squishing
+  keepspaces=true,           % preserve all spaces
+  breaklines=true,           % allow line wraps
+  breakatwhitespace=true,    % only wrap at whitespace
+  % tell it not to treat _ or ^ specially:
+  literate=
+    {_}{{\_}}1
+    {^}{{\^}}1
+    {~}{{\textasciitilde}}1
+}
+
+\begin{lstlisting}
+You are given the following architecture:
+import torch
+import torch.nn as nn
+
+class Model(nn.Module):
+    """
+    Simple model that performs Layer Normalization.
+    """
+    def __init__(self, normalized_shape: tuple):
+        """
+        Initializes the LayerNorm layer.
+
+        Args:
+            normalized_shape (tuple): Shape of the input tensor to be normalized.
+        """
+        super(Model, self).__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies Layer Normalization to the input tensor.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (*, normalized_shape).
+
+        Returns:
+            torch.Tensor: Output tensor with Layer Normalization applied, same shape as input.
+        """
+        return self.ln(x)
+
+Replace pytorch operators in the given architecture with raw CUDA kernels, optimizing for performance on NVIDIA H100 (e.g. shared memory, kernel fusion, warp primitives, vectorization,...). Use torch.utils.cpp_extension.load_inline and name your optimized output architecture ModelNew. You are not allowed to use torch.nn (except for Parameter, containers, and init). The input and output have to be on CUDA device. Your answer must be the complete new architecture (no testing code, no other code): it will be evaluated and you will be given feedback on its correctness and speedup so you can keep iterating, trying to maximize the speedup. After your answer, summarize your changes in a few sentences.Here is an example:
+
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+\end{lstlisting}
+
+
+For our multi-turn RL training (Section \ref{method:multi-turn}) and inference (Section \ref{results}), we provide model with the kernels, CoTs (summarized), and evaluation results of all previous turns in chronological order. We truncate the turns that do not fit inside the context window, starting from the earliest ones. 
+
+
+\begin{lstlisting}
+<Base prompt containing pytorch architecture and instruction>
+
+Here are your previous attempts: 
+
+< for each (i) previously generated kernel >
+    <Previously generated kernel G[i]>
+    
+    <Summary of CoT[i]>
+
+    <if parsing error>
+
+        Your previous answer failed to be parsed due to not adhering to the desired formatting. Here is the error message: <error_message>
+
+    <elif compilation error>
+
+        Your previous answer failed to compile. Here is the error message: <error_message>
+
+    <elif run error>
+
+        Your previous answer compiled successfully but had runtime errors. Here is the error message: <error_message>
+
+    <elif correctness error>
+
+        Your previous answer was incorrect. Here is the error message: <error_message>
+
+    <elif correct>
+
+        Your previous answer was correct but can be made faster. Here is the speedup you achieved relative to the baseline: <speedup>
+
+Restart your reasoning process and generate new, complete code.
+    
+\end{lstlisting}
+

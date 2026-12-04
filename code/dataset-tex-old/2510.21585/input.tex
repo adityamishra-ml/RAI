@@ -1,0 +1,616 @@
+% paper_id: 2510.21585
+% compute information is masked as [REDACTED]
+\title{REVE: A Foundation Model for EEG \\ Adapting to Any Setup with \\ Large-Scale Pretraining on 25,000 Subjects}
+
+\begin{abstract}
+Foundation models have transformed AI by reducing reliance on task-specific data through large-scale pretraining. While successful in language and vision, their adoption in EEG has lagged due to the heterogeneity of public datasets, which are collected under varying protocols, devices, and electrode configurations. Existing EEG foundation models struggle to generalize across these variations, often restricting pretraining to a single setup, resulting in suboptimal performance, in particular under linear probing.
+We present REVE (Representation for EEG with Versatile Embeddings), a pretrained model explicitly designed to generalize across diverse EEG signals.  Using a masked autoencoding objective, we pretrain REVE on over 60,[REDACTED] of EEG data from 92 datasets spanning 25,000 subjects, representing the largest EEG pretraining effort to date.
+ With little to no fine-tuning, it demonstrates strong generalization, and nuanced spatio-temporal modeling. We release code, pretrained weights, and tutorials\footnote{ Project page: \url{https://brain-bzh.github.io/reve/}} to support standardized EEG research and accelerate progress in clinical neuroscience.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:introduction}
+
+This heterogeneity has led to a fragmented ecosystem of datasets and task-specific models, many of which struggle to generalize across settings.
+
+Foundation models have transformed natural language processing~\citep{achiam2023gpt4, dubey2024llama3, warner2024modernbert} and computer vision~\citep{radford2021learning, caron2021emerging, kirillov2023segment} by leveraging large-scale pretraining to enable transfer with minimal supervision.  Yet, EEG poses unique challenges including data heterogeneity, low signal-to-noise ratio, and the lack of standardized positional encoding to accommodate varying electrode configurations.
+
+Recent EEG foundation models such as BIOT~\citep{yang2024biot}, Labram~\citep{jiang2024labram}, CBraMod~\citep{wang2024cbramod}, and NeuroGPT~\citep{cui2024neuro} adopt self-supervised learning (SSL) techniques for pretraining.  As a result, they often fail to generalize to datasets with different electrode layouts or recording setups. Furthermore, existing positional encoding schemes, whether absolute~\citep{yang2024biot, jiang2024labram} or convolutional~\citep{wang2024cbramod}, lack the flexibility to accommodate spatial diversity, often necessitating full fine-tuning for transfer.
+
+To address the limitations in current EEG foundation models, we consider three core contributions that enable scalable, generalizable representation learning across diverse, large-scale EEG datasets.
+
+First, we propose a novel 4D positional encoding scheme that enables flexible modeling of EEG signals with varying temporal lengths and electrode configurations. Unlike existing absolute or convolutional encodings, our formulation naturally supports spatial and temporal variability, eliminating the need for fixed montages or fine-tuning of positional priors.
+
+Thanks to this flexible positional encoding method, we are able to train with a wider range of EEG configurations, allowing to scale to larger and more heterogeneous datasets. To this end, we curate the largest and most diverse EEG corpus to date, comprising over 60,000 hours of data from 92 datasets and 25,000 subjects. This diverse collection spans clinical, BCI, and research domains, providing the scale and diversity necessary for robust pretraining.
+
+Combining architectural flexibility with large-scale data results in REVE (Representation for EEG with Versatile Embeddings), a spatio-temporal transformer model trained with a modified masked autoencoder (MAE)~\citep{he2022masked} objective that promotes learning better representations in the model.
+
+REVE achieves state-of-the-art performance across numerous benchmarks, including BCI and clinical datasets, outperforming prior EEG foundation models. Our scaling studies further show improved generalization with larger model sizes, reinforcing the benefits of large-scale pretraining. To support adoption, we release open-source code, pretrained models of multiple sizes, and detailed tutorials for applying REVE to various EEG tasks. By addressing the unique challenges of EEG with scalable architectures and flexible spatial encoding, REVE establishes a unified foundation for EEG analysis and paves the way for new advances in neuroscience and clinical applications.
+
+\section{Methods}
+\label{sec:method}
+
+\begin{figure}
+\caption{Overview of the \textbf{REVE} pretraining framework. The model processes multi-channel EEG data through a linear \textbf{Patch Embedding} where signals are divided into overlapping temporal patches for each channel and embedded with a linear layer. \textbf{4D Spatio-Temporal Position Encoding} combines spatial coordinates of electrodes with temporal patch indices, augmented with noise for robust generalization. A \textbf{Block Masking Strategy} masks contiguous regions across spatial and temporal dimensions to simulate realistic disruptions. The transformer encoder processes unmasked embeddings. Updated embeddings are joined with learnable placeholders for the masked tokens, from which raw EEG is reconstructed using the decoder. The \textbf{Primary Task} predicts raw EEG signals directly, while the \textbf{Secondary Task} trains a single global token via attention pooling to summarize the input. Both tasks minimize an $\text{L}_1$    reconstruction loss.}
+\end{figure}
+
+We pretrain our encoder using a masked autoencoder objective. The REVE encoder consists of a patch embedding module, a 4D position encoding module, and a transformer backbone. During pretraining, we apply spatio-temporal contiguous masking to the patch embeddings and jointly train the encoder and decoder to reconstruct the missing segments of EEG, enabling the encoder to learn robust feature representations. Subsequent hyperparameter values are listed in Table~\ref{tab:summary} in the Appendix.
+
+\subsection{EEG Representation and Block Masking strategy}
+
+\label{subsec:patching}
+\label{subsec:mask-strat}
+
+We represent multi-channel EEG data as $\mathbf{X} \in \mathbb{R}^{C \times T}$, where $C$ is the number of electrodes and $T$ the number of time samples, electrode positions are given by $\mathbf{P} \in \mathbb{R}^{C \times 3}$, corresponding to their 3D coordinates. To process the data, we segment each channel into patches of size $w$ with overlap $o$, following BIOT~\citep{yang2024biot}. This yields $p = \left\lceil \frac{T - w}{w - o} \right\rceil + \mathbbold{1} \left[ (T - w) \bmod (w - o) \neq 0 \right]$ non-overlapping patches (discarding any incomplete ones), and reshapes $\mathbf{X}$ into $\mathbf{Xp} \in \mathbb{R}^{C \times p \times w}$. Each patch is linearly embedded, resulting in $\mathbf{E} \in \mathbb{R}^{C \times p \times D_E}$, where $D_E$ is the embedding dimension.
+
+To enhance learning during pretraining, we apply a joint spatio-temporal block masking strategy that masks structured regions across both spatial and temporal dimensions. Random masking, proposed for EEG by~\citet{chien2022maeeg}, was later improved through spatial masking~\citep{mohammadi2024eeg2rep, guetschel2024s}.  In this work, we extend the masking strategy to the temporal domain. This builds on insights from image modeling, where structured masking outperforms random masking~\citep{xie2022simmim}, a trend also supported by our ablation results (Table~\ref{tab:rmask_results}, Appendix). As neighboring segments of EEG, in both spatial and temporal domain, are typically similar, naive random masking could leave redundant information exposed, reducing the difficulty of reconstruction. In contrast, block masking better disrupts these patterns, encouraging more effective learning.
+
+Our block masking strategy is governed by the following parameters: The masking Ratio $M_r$ controls the overall proportion of masked tokens. The spatial Masking Radius $R_s$ and Temporal Masking Radius $R_t$ respectively define the spatial extent (around a selected channel) and the time window (around a selected token) to be masked. Similarly, the Dropout Ratio $D_r$ sets the fraction of masked tokens for which the entire time series of the corresponding channel is dropped, while the dropout Radius $R_d$ determines the spatial neighborhood affected by dropout. For tokens not dropped, temporal masking is applied within radius $R_t$. This process yields a binary mask $\mathbf{B} \in \mathbb{R}^{C \times p}$, containing $N_{\text{m}} = \lfloor (1 - M_r) \cdot C \cdot p \rfloor$ masked entries (zeros) and $N_{\bar{\text{m}}} = C \cdot p - N_{\text{m}}$ unmasked entries (ones).
+
+\subsection{4D Position Encoding Strategy}
+\label{subsec:fourier}
+
+Unlike prior works that rely on learned embedding tables for spatial encoding vectors~\citep{jiang2024labram, wang2024cbramod}, we directly generate position encodings from the spatio-temporal coordinates of the tokens, allowing the processing of signals of any length or EEG layout and enabling better generalization to unseen setups. More specifically, our method uses a transformation applicable to each position, utilizing the actual 3D coordinates and timestep of each EEG patch, enabling the model to handle arbitrary electrode configurations and sequence lengths without relying on learned embeddings.
+
+\paragraph{4D Positional Encoding and Spatial Augmentation.}
+
+We start with the spatial positions of the EEG electrodes $\mathbf{P} \in \mathbb{R}^{C \times 3}$, where each row of \(\mathbf{P}\) contains the \((x, y, z)\) coordinates of a channel, to which we add Gaussian noise with standard deviation \(\sigma_{\text{noise}}\). This improves generalization to diverse electrode positions and ensures robustness to variability in head size or electrode placement. We extend $\mathbf{P}$ with a temporal component, resulting in $\mathbf{P}_{\text{ext}} \in \mathbb{R}^{C \times p \times 4}$,
+where $p$ is the number of patches obtained from segmenting EEG signal, as defined in Section~\ref{subsec:patching}. The temporal dimension is represented as discrete values from \(1\) to \(p\), scaled by a factor $s_{\text{t}}$ to ensure a scale similar to the spatial dimensions.
+
+\paragraph{4D Fourier-Based Position Encoding.}
+
+Building on the 2D approach proposed by~\citet{defossez2023decoding}, we extend the Fourier positional encoding method to 4D in our encoding strategy, as follows. Each positional component $(x,y,z,t)$ of $\mathbf{P}_{\text{ext}}$ is projected into a multi-frequency space, using $n_{\text{freq}}$ frequencies per dimension. The frequency assignment follows a Cartesian product structure, \emph{i.e.}, all combinations of frequencies across the four dimensions contribute to the encoding, resulting in a flattened vector of dimension $n_{\text{freq}}^4$.
+A hierarchical periodicity emerges: the period of $x$ is $n_{\text{freq}}^1$, of $y$ is $n_{\text{freq}}^2$, of $z$ is $n_{\text{freq}}^3$, and of $t$ is $n_{\text{freq}}^4$. Then, applying sine and cosine transformations doubles the embedding size, producing a positional vector of dimension $2\cdot n_{\text{freq}}^4$. We ensure that the  embedding dimension matches the hidden size required by the 4DPE module, with $n_{\text{freq}} \in \{3, 4, 5\}$ resulting in the final embedding $\mathbf{F}_{\text{pe}} \in \mathbb{R}^{C \times p \times D_E}$. The 4D encoding adds minimal compute overhead, with sinusoidal computations and a small linear layer. Computational cost scales linearly with the number of input tokens (channels $\times$ temporal patches) and is negligible relative to the transformer backbone.
+
+\paragraph{Final Adjusted Position Encoding.}
+To complement the fixed Fourier features, we also process $\mathbf{P}_{\text{ext}}$ through a linear layer followed by GELU~\citep{hendrycks2016gaussian} and LayerNorm~\citep{lei2016layernorm}, producing a learnable representation $\mathbf{F}_{\text{lin}} \in \mathbb{R}^{C \times p \times D_E}$. This component adapts the positional encoding to the specific dataset and task, and can compensate for any truncation in the Fourier basis. The final positional encoding is given by $\mathbf{P}_{\text{enc}} = \text{LayerNorm}(\mathbf{F}_{\text{pe}} + \mathbf{F}_{\text{lin}})$, combining the structured inductive bias of Fourier features with the flexibility of learned adaptation. This vector is added to the non-masked patch embeddings before being passed to the transformer encoder similarly to MAE~\citep{he2022masked}, and is consistent with standard absolute positional encoding practices~\citep{vaswani2017attention}. The ablation study in Table~\ref{tab:ablation_pe} confirms that this method outperforms both fixed learnable and purely MLP-based positional encoding schemes.
+
+\subsection{Transformer}
+\label{subsec:transfo}
+
+Our model extends the standard Transformer architecture~\citep{vaswani2017attention} with enhancements that improve efficiency and stability.
+We use RMSNorm~\citep{zhang2019root} in lieu of LayerNorm as a \textbf{normalization layer} for better training stability, and choose GEGLU~\citep{shazeer2020glu} as the \textbf{activation} function in the feed-forward network (FFN) layers as it outperforms standard GELU through more expressive gating mechanisms~\citep{geiping2023cramming}. This choice is further supported by the ablation results in Table~\ref{tab:ablation_activation}.
+Our \textbf{FFN layers} follow a two-layer structure with an expansion ratio of \( \frac{8}{3} \), consistent with designs from LLaMA~\citep{touvron2023llama1}, Qwen~\citep{bai2023qwen} or Mistral~\citep{jiang2023mistral}.
+Following~\citet{Dayma_DALLE_Mini_2021}, we \textbf{remove bias terms} from all linear layers except the final decoder layer. This reallocates the parameter budget to linear transformations, improving efficiency. We use \textbf{Flash Attention v2}~\citep{ dao2023flashattention2} for memory and computational efficiency in the attention as it reduces the softmax overhead and ensures scalability to long sequences, while maintaining the core transformer formulation.
+
+\subsection{Masked EEG Reconstruction Methodology}
+
+During pretraining, our model reconstructs EEG signal of masked patches using information from the visible, unmasked patches. The overall pretraining framework is illustrated in Figure~\ref{fig:archi}.
+
+Let $\mathbf{P}_{\text{m}} \in \mathbb{R}^{N_{\text{m}}\times w}$, and $\mathbf{P}_{\bigbar{\text{m}}} \in \mathbb{R}^{N_{\bigbar{\text{m}}} \times w}$ denote the masked and visible patches, respectively, with $N_{\text{m}}$ and $N_{\bigbar{\text{m}}}$ as defined in Section \ref{subsec:mask-strat}. The associated patch embeddings are denoted as $\mathbf{E_m}$ for masked patches and  $\mathbf{E_{\bigbar{m}}}$ for visible patches.
+
+We adopt the MAE structure from~\citet{he2022masked}, with a larger encoder and a lighter decoder each following the architecture described in Section~\ref{subsec:transfo}. Only the embeddings of the visible patches $\mathbf{E}_{\bigbar{\text{m}}}$, enriched with their positional encodings are passed through the encoder, to produce latent representations $\mathbf{F}_{\bigbar{\text{m}}}$.
+Masked patches are represented using a learned embedding, repeated $N_{\text{m}}$ times and also augmented with positional encodings.
+Before entering the decoder, positional encodings are re-added to both visible and masked latent patches. Together, they form the decoder input from which the raw EEG signal of the masked patches is reconstructed.
+
+Unlike the original MAE, which uses a separate set of fixed positional encodings for the decoder, we reuse the same encoding for both the encoder and decoder. This design ensures flexibility for processing EEG signals with varying temporal lengths and electrode configurations.
+
+The output of the decoder transformer, is passed through a linear projection layer that maps latent patches back into the signal space, reconstructing the raw EEG signal of the masked patches. Reconstructed patches minimize the $\text{L}_1$ loss relative to the original raw EEG patches:
+\begin{equation}
+    \mathcal{L} = \frac{1}{|\mathbf{P}_{\text{m}}|} \sum_{i \in \mathbf{P}_{\text{m}}} \left\lVert \mathbf{\hat{P}}_{\text{m}}^{(i)} -\mathbf{P}_{\text{m}}^{(i)} \right\rVert_1
+\end{equation}
+where $\mathbf{\hat{P}}_{\text{m}}^{(i)}$ represents the reconstructed signal for patch $i$, and $\mathbf{P}_{\text{m}}^{(i)}$ is the original signal. We chose $\text{L}_1$ loss over $\text{L}_2$ due to the inherently noisy nature of EEG signals. While $\text{L}_2$ amplifies the influence of noise, $\text{L}_1$ loss offers greater robustness by reducing the impact of outliers.
+
+In addition to the main reconstruction loss, we introduce a secondary task that reconstructs masked patches from a compact global representation. We apply attention pooling over the outputs of all Multi-Head Attention (MHA) layers in the encoder: the output tokens (after FFN) from each MHA block are concatenated and attended by a learned query token. This pooled token is then repeated, enriched with positional encodings, and passed through a 2-layer FFN to reconstruct the masked patches. As with the primary loss, we use $\text{L}_1$ loss for reconstruction. The total loss is a weighted sum: $\text{Loss} = \text{Primary Loss} + \lambda \cdot \text{Secondary Loss}$
+
+This secondary loss encourages the encoder to distribute useful information across all layers, mitigating over-specialization in the final layer and yielding more generalizable representations.
+
+The secondary loss mitigates a limitation of the MAE framework: the final encoder layer can overfit to the reconstruction task, especially with a shallow decoder~\citep{he2022masked}. By pooling features across all transformer layers~\citep{alkin2024mim}, the learned token captures a compact, global EEG representation, encouraging more balanced use of the encoder depth. This leads to stronger, more generalizable features for downstream tasks like linear probing, few-shot learning, and transfer without fine-tuning.
+
+After the pretraining phase, the decoder is discarded, and only the encoder is used. In this case, no embeddings are masked, \emph{i.e.}, \( \mathbf{P}_{\text{m}} = \mathbf{E}_{\text{m}} =  \emptyset \). All patches are processed as usual by retaining their associated positional encoding.
+
+To avoid confusion regarding terminology, we clarify that the terms “encoder” and “decoder” are used here in the context of masked auto-encoders (MAE), not in the autoregressive Transformer sense. All Transformer blocks in REVE are non-causal and operate within a standard encoder-style attention pattern; no autoregressive training is involved. The “decoder” refers solely to the lightweight reconstruction head used to recover masked EEG segments during self-supervised pretraining.
+\section{Experiments}
+\label{sec:exp_results}
+
+\subsection{Pretraining}
+
+This section outlines the data sources and preprocessing steps used for pretraining, followed by our strategy for scalable and effective representation learning across diverse datasets.
+
+\subsubsection{Dataset Collection \& Preprocessing}
+
+To enable large-scale pretraining, we assembled a massive and diverse collection of EEG recordings from open-source or request-accessible datasets. It comprises 19 TB of raw data, spanning 24,274 subjects, 150,833 unique sessions, and 61,415 hours of recordings drawn from 92 different sources, including OpenNeuro~\citep{markiewicz2021openneuro}, MOABB~\citep{Aristimunha_Mother_of_all_2023}, and TUH~\citep{obeid2016temple}. To our knowledge, this is the largest and most diverse EEG dataset assembled for training a foundation model. The most extensive prior effort, by~\citet{yuan2024brainwavebrainsignalfoundation}, comprised approximately 40,000 hours of recordings, but primarily relied on intracranial EEG (iEEG) rather than non-invasive EEG. A summary of the dataset composition and a full list of included sources are provided in Appendix~\ref{app:datasets}. While the majority of the data consists of clinical EEG recordings, we also include a substantial subset of cognitive and BCI-related data which, although smaller in proportion, tend to be cleaner and more diverse.
+We also collected electrode positional information for each recording. When 3D coordinates were available, they were used directly; otherwise, positions were inferred from standard labels. Channels without identifiable names or positional data were excluded. The dataset spans a wide range of EEG systems and formats—including BrainVision, BioSemi, EDF, GDF, and EEGLAB, with most recordings adhering to the 10-5 system~\citep{oostenveld2001five}. In total, the dataset includes 396 unique electrode names.
+
+Our preprocessing pipeline is designed to preserve signal diversity and prioritize robustness when scaling. We only removed recordings shorter than 10 seconds, and those used in downstream tasks. Remaining signals were resampled to 200 Hz, band-pass filtered (0.5–99.5 Hz), and converted to float32, resulting in a 6 TB dataset. To address amplitude variations across recordings, we applied Z-score normalization with statistics computed across the recording sessions to ensure robust statistics. After normalization, values exceeding 15 standard deviations were clipped, as in~\citet{defossez2023decoding}. Unlike CBraMod~\citep{wang2024cbramod}, which excluded signals above 100 $\mu\text{V}$, our approach retains them, resulting in about 60,000 hours of EEG, compared to 9,000 in CBraMod and 2,534 in LaBraM.
+
+\subsubsection{Pretraining Strategy \& Scaling}
+
+\subsection{Training and Scaling Strategy}
+
+We present the training procedure used for pretraining the Small model and detail how it scales to larger architectures under constrained resources.
+
+Our training framework builds upon recent advances in state-of-the-art NLP methodologies~\citep{warner2024modernbert}. We use the StableAdamW~\citep{wortsman2023stable} optimizer, designed for low precision frameworks and improved stability, thanks to the Adafactor-style gradient clipping~\citep{shazeer2018adafactor}. Table~\ref{tab:summary} of the Appendix lists the optimizer hyperparameters.
+\\
+
+The learning rate follows a Warmup Stable Decay (trapezoidal) schedule~\citep{hu2024minicpm}, known for its robustness to learning rate variations~\citep{hagele2024scaling}. We use a linear warmup over 10\% of the first epoch, followed by 80\% at peak LR, and a linear decay to 1\% of the maximum. Unlike one-cycle schedules that reset every epoch, our cyclic trapezoidal variant allows multiple cooldown phases across epochs, particularly beneficial for EEG training where masked token sampling introduces variability.
+
+We apply Megatron-style initialization~\citep{megatron2019} with a standard deviation of $0.02$ for all transformer layers and the mask token, ensuring stable dynamics. Other parameters use PyTorch's default initializations.
+
+A key factor for the success of foundation models is the simultaneous scaling of both training datasets and model architectures~\citep{touvron2023llama1}. We describe our scaling methodology to maximize computational efficiency and accommodate larger models within constrained resources.
+
+To scale model capacity, we adjust depth, width, and number of attention heads while maintaining a fixed FFN ratio. Table~\ref{tab:config_summary} of the Appendix summarizes these configurations. This scaling strategy enables efficient capacity expansion while preserving architectural consistency across model sizes.
+\\
+
+Recent advances in NLP provide strong theoretical and empirical evidence for the existence of scaling laws~\citep{kaplan2020scaling, hoffmann2022training}, which govern the relationship between model size, training dynamics, optimization and initialization hyperparameters. We follow the power law $\eta \propto D^{\alpha_D}$, with $\alpha_D = -0.90$ and $D$ the model dimension, for the learning rate, as derived in~\citet{everett24scaling}. The optimal LR is first swept on the small model and then scaled accordingly.
+\\
+To efficiently train models, we use data parallelism, maintaining a constant batch size by reducing per-[REDACTED] loads for large models. A load-aware data-shuffling strategy groups samples by electrode count, shuffles within and across buckets, and balances batches across [REDACTED] to avoid bottlenecks, for constant optimization steps and maximized throughput.
+\\
+Although scaling laws exist for adjusting AdamW momentum terms~\citep{malladi2022sdes}, our use of a constant effective batch size across models allows us to fix $\beta_1$ and $\beta_2$. Regarding initialization, while~\citet{hagele2024scaling} suggests scaling $\sigma_{\text{init}} \propto D^{-0.5}$, our width increase (from $200$ to $1,216$) leads us to keep $\sigma_{\text{init}} = 0.02$ fixed across scales.
+
+\subsection{Downstream tasks}
+
+\paragraph{Downstream task datasets}
+To evaluate the performance and generalizability of our EEG foundation model, we perform extensive assessments across 10 diverse downstream tasks, selected to ensure comparability with existing models in the field. These tasks span a variety of EEG-based applications, including sleep staging, emotion and event classification, detection of stress and mental disorder , across the following datasets:
+PhysioNet-MI~\citep{goldberger2000physiobank},
+BCIC-IV-2a~\citep{tangermann2012review},
+TUEV~\citep{obeid2016temple},
+TUAB~\citep{obeid2016temple},
+HMC~\citep{alvarez2021inter},
+ISRUC~\citep{khalighi2016isruc},
+FACED~\citep{chen2023large},
+Mumtaz~\citep{mumtaz2016mdd},
+Mental Arithmetic (MAT)~\citep{zyma2019electroencephalograms},
+and BCI2020-IV-3~\citep{jeong20222020}.
+A summary of these datasets is provided in Table~\ref{tab:downstream}, with a more detailed description available in the Appendix.
+\begin{table}[h]
+\caption{Overview of downstream tasks and datasets.}
+\centering
+    \small
+    \begin{tabular}{ccccccc}
+        \toprule
+        \textbf{Task}&\textbf{Dataset}&\textbf{\# Channels}&\textbf{Duration}&\textbf{\# Samples}&\textbf{Rate}&\textbf{\# Classes} \\
+        \midrule
+        Motor Imagery&PhysioNet-MI&64&4s&9,837&160Hz&4 \\
+        &BCIC-IV-2a&22&4s&5,184&250Hz&4 \\
+        Event Type&TUEV&16&5s&112,491&256Hz&6 \\
+        Abnormal detection&TUAB&16&10s&409,455&256Hz&2 \\
+ Sleep staging& HMC& 4& 30s& 137,243&256 Hz&5 \\
+ & ISRUC& 6& 30s& 89,240&200Hz&5 \\
+Emotion recognition& FACED& 32& 10s& 10,332&250Hz&9 \\
+Mental disorder & Mumtaz& 19& 5s& 7,143&256Hz&2 \\
+Mental stress& MAT& 20& 5s& 1,707&500Hz&2 \\
+Imagined speech& BCIC2020-3& 64& 3s& 6,000 &256Hz&5 \\
+    \bottomrule
+    \end{tabular}
+    \label{tab:downstream}
+\end{table}
+
+Our evaluation process maintains strict consistency with prior works by adhering to the same train/val/test splits used in earlier studies, ensuring that our results are directly comparable to baseline models. Specifically, we follow the protocols from CBraMod~\citep{wang2024cbramod}, LaBraM~\citep{jiang2024labram}, and BIOT~\citep{yang2024biot}, guaranteeing fair comparisons across tasks. For fairness in preprocessing, we adopt the same pipeline as the baselines. A notable correction was made for the ISRUC dataset, where we identified and removed a bug in the baseline code involving the inclusion of a chin electrode instead of an EEG electrode. Our results for REVE exclude the chin electrode, aligning with proper electrode placement.
+
+\paragraph{Finetuning}
+Fine-tuning EEG-based models presents unique challenges due to the small size of available datasets and the high noise levels in EEG recordings. Unlike large-scale vision datasets, EEG datasets are often limited in size, subject-dependent, and prone to distribution shifts across different recording setups. Effective fine-tuning must therefore maximize generalization while mitigating the risk of overfitting. To address this, we adopt a two-step fine-tuning strategy, incorporating techniques specifically designed to enhance stability and adaptability. This includes the use of parameter-efficient fine-tuning techniques~\citep{suzumura2024graph} tailored to this domain.
+
+For downstream classification tasks, the two-step strategy, inspired by~\citet{kumar2022finetuning}, goes as follow: We first train a linear probe while keeping the encoder frozen, aligning the classifier with the pretrained feature space. Next, we unfreeze the encoder and fine-tune the entire network for task-specific adaptation, preserving the robustness of the pretrained model. Importantly, this two-step strategy is implemented as a single continuous training run,  where the backbone is initially frozen (i.e., only the head is trained) and later unfrozen. This approach is well-suited for EEG data, where distributions can shift significantly across datasets. We employ dropout and Mixup~\citep{zhang2018mixup} as data augmentation for improved robustness.
+To further mitigate catastrophic forgetting and improve efficiency, we integrate Low-Rank Adaptation (LoRA) into the attention blocks, within the query, key, value, and output (QKVO) projection layers. Instead of fine-tuning the entire model, LoRA introduces trainable low-rank matrices that enable effective adaptation while preserving the integrity of the pretrained model’s knowledge~\citep{hu2022lora}.
+
+Each training step includes a warmup phase~\citep{kalra2024warmup} followed by a cooldown phase. The cooldown phase employs a Reduce-on-Plateau learning rate scheduler, which dynamically lowers the learning rate when training convergence slows to preventing overfitting.
+
+To further enhance robustness, we explore model souping~\citep{wortsman2022soup}, which averages the weights of multiple fine-tuning runs to improve accuracy. Given the stochasticity and noise inherent in EEG datasets, souping smooths gradients and reduces variance across different fine-tuning trajectories. Our experiments confirm that this approach enhances generalization and produces more stable performance across diverse EEG tasks.
+
+By integrating structured fine-tuning with data augmentation, LoRA and model souping, our approach effectively addresses the small-scale and noisy nature of EEG datasets. These techniques effectively ensure robust and generalized adaptation to downstream tasks.
+
+\section{Results and Discussion}
+
+We evaluate REVE against non-foundation and foundation model baselines on the previously discussed datasets.
+
+\textbf{Non-Foundation Models:} We compare to EEGNet~\citep{lawhern2018eegnet}, EEGConformer~\citep{song2022eeg}, SPaRCNet~\citep{jing2023development}, ContraWR~\citep{yang2021self}, CNN-Transformer~\citep{peh2022transformer}, FFCL~\citep{li2022motor}, and ST-Transformer~\citep{song2021transformer}.
+
+We report the balanced accuracy for each dataset and provide additional evaluation metrics in the appendix.
+
+\begin{table}[ht]
+\centering
+\caption{\textbf{Linear probing} results on downstream tasks for REVE and CBraMod models with (Pool) and without pooling across multiple EEG downstream tasks. Best results are highlighted in bold.  To ensure a fair comparison, we reproduced CBraMod~\citep{wang2024cbramod} using their official code and pretrained checkpoint, carefully following their classification pipeline (notably, no pooling) and matched architectural details to avoid any bias.}
+  \resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Dataset} & \textbf{REVE-B (Pool)} & \textbf{REVE-B} & \textbf{REVE-L (Pool)} & \textbf{REVE-L} & \textbf{CBraMod (Pool)} & \textbf{CBraMod} \\
+\midrule
+Mumtaz & 0.962 ± 0.003 & 0.931 ± 0.021 & \textbf{0.985 ± 0.006} & 0.980 ± 0.009 & 0.859 ± 0.009 & 0.907 ± 0.027 \\
+M. Arithmetic & 0.725 ± 0.010 & \textbf{0.740 ± 0.073} & 0.712 ± 0.008 & 0.665 ± 0.103 & 0.500 ± 0.000 & 0.605 ± 0.020 \\
+TUAB & 0.810 ± 0.007 & 0.809 ± 0.004 & \textbf{0.821 ± 0.004} & 0.809 ± 0.004 & 0.500 ± 0.000 & 0.500 ± 0.000 \\
+PhysioNetMI & 0.537 ± 0.005 & 0.510 ± 0.012 & 0.551 ± 0.001 & \textbf{0.617 ± 0.000} & 0.256 ± 0.002 & 0.531 ± 0.015 \\
+BCIC-IV-2a & 0.432 ± 0.004 & 0.517 ± 0.015 & 0.534 ± 0.001 & \textbf{0.603 ± 0.011} & 0.287 ± 0.023 & 0.376 ± 0.006 \\
+ISRUC & 0.697 ± 0.011 & 0.662 ± 0.030 & 0.743 ± 0.004 & \textbf{0.758 ± 0.001} & 0.407 ± 0.049 & 0.430 ± 0.043 \\
+HMC & 0.647 ± 0.008 & 0.604 ± 0.008 & 0.703 ± 0.003 & \textbf{0.710 ± 0.007} & 0.368 ± 0.001 & 0.538 ± 0.009 \\
+BCIC2020-3 & 0.234 ± 0.009 & \textbf{0.390 ± 0.017} & 0.274 ± 0.001 & 0.378 ± 0.021 & 0.214 ± 0.003 & 0.374 ± 0.007 \\
+TUEV & 0.592 ± 0.008 & 0.508 ± 0.073 & \textbf{0.630 ± 0.003} & 0.550 ± 0.014 & 0.219 ± 0.009 & 0.482 ± 0.037 \\
+Faced & 0.240 ± 0.010 & 0.422 ± 0.028 & 0.283 ± 0.003 & \textbf{0.469 ± 0.007} & 0.117 ± 0.005 & 0.261 ± 0.013 \\
+\midrule
+\textbf{Avg.} & 0.586 & 0.609 & 0.623 & \textbf{0.654} & 0.373 & 0.501 \\
+\bottomrule
+\end{tabular}}
+\label{tab:reve_LP_results}
+\end{table}
+
+The results on ISRUC and HMC (Appendix~\ref{app:sleep}) show that the model effectively generalizes beyond the 10-second segments it was pretrained on, performing well on tasks with 30-second inputs, which highlights the strength of our positional encoding method.
+
+ We observe that the Large model consistently produces richer embeddings, leading to improved linear probing performance compared to the Base model.
+
+Table~\ref{tab:result_FT} highlights the importance of REVE’s pretraining phase. Without pretraining, CBraMod outperforms REVE by at least 8\%. However, pretraining improves REVE-Base by 11\%, while CBraMod gains only 2\%, a trend also observed in the LaBraM paper. This suggests that REVE benefits more significantly from pretraining, whereas other models derive most of their performance from architectural design rather than pretraining learned representations. A key advantage of REVE is its ability to produce high-quality latent spaces without heavy fine-tuning, as evidenced by linear probing results in Table~\ref{tab:reve_LP_results}: REVE consistently outperforms CBraMod across all downstream tasks and model sizes, with REVE-Large achieving nearly 17\% higher performance. These results also highlight REVE’s ability to scale effectively with model size, yielding richer and more generalizable embeddings as capacity increases. Providing rich, ready-to-use embeddings is crucial for enabling zero-shot analysis, faster BCI calibration, and improved performance in low-data or sparsely annotated settings.     As shown by Table~\ref{tab:second_loss}, the secondary loss mainly improves the quality of the frozen embeddings of the model.
+
+\section{Limitations and Future Work}
+
+The model has some limitations, requiring signals to be at least one second and multiples of one second. A way to address this could be to leverage padding with causal masking.
+
+While the focus has been on collecting large EEG datasets for pretraining, an important next step could be to curate this data more selectively. This includes removing low-quality recordings, balancing distributions, and identifying representative subsets, especially given the inherently noisy nature of EEG signals. Our current pretraining corpus aggregates 92 publicly available EEG datasets spanning over 25,000 subjects, which helps reduce overfitting to any single source. However, most public EEG data originates from North America and Europe, resulting in limited demographic diversity—a key limitation that calls for broader, more equitable data collection efforts. To partially mitigate such imbalances, we leverage self-supervised learning (MAE), which has been shown to be robust to long-tailed and heterogeneous data distributions~\citep{xu2023learning}. Targeted selection strategies, combined with robust SSL objectives, could help focus on the most informative and complementary data for building stronger, fairer, and more efficient foundation models. Thanks to its flexibility in handling any EEG configuration, REVE could itself guide this curation process.
+
+We also plan to extend our study to diverse tasks, including zero-/few-shot regimes. This first iteration uses a simple MAE approach and a standard transformer, but future improvements could leverage more advanced SSL techniques and  architectures. We release the model’s code, weights and guidelines for adapting it to mainstream EEG tasks. In parallel, our findings point toward the presence of scaling effects in EEG foundation models. Identifying precise scaling laws that capture how model size, data volume, and downstream performance interact would be valuable for future work.
+
+\appendix
+\section*{Appendix}
+
+\section{Configurations}
+
+We report the hyperparameters used to train the REVE suite of models, including data preprocessing steps, self-supervised masking configurations, and optimizer settings governing the training dynamics. Notations are consistent with those in the main text.
+
+\begin{table}[H]
+    \centering
+    \caption{Exhaustive list of all hyperparameter values}
+    \begin{tabular}{lll}
+        \toprule
+        \textbf{Variable} & \textbf{Meaning} & \textbf{Value} \\
+        \midrule
+        \multicolumn{3}{c}{\textbf{Data preprocessing}} \\
+        $w$ & Window size & $1$s \\
+        $o$ & Overlap  & $0.1$s \\
+        $\sigma_{\text{noise}}$ & Position noise std & $0.25$cm \\
+        \midrule
+        \multicolumn{3}{c}{\textbf{Masking parameters}} \\
+\( M_r \) & Total masking ratio                          & \( 55\% \) \\
+\( R_s \) & Spatial masking radius                       & \( 3 \, \text{cm} \) \\
+\( R_t \) & Temporal masking radius                      & \( 3 \, \text{seconds} \) \\
+\( D_r \) & Dropout ratio                                & \( 10\% \) \\
+\( R_d \) & Dropout spatial radius                       & \( 4 \, \text{cm} \) \\
+        \midrule
+        \multicolumn{3}{c}{\textbf{Training dynamics}} \\
+               & Optimizer & StableAdamW \\
+               & Scheduler & Warmup Stable Decay \\
+        $\eta$ & Peak learning rate & $\eta=2.4\cdot10^{-4}$ \\
+        $\beta_1,\beta_2$ & Momentum constants & $0.9,0.95$ \\
+        $\varepsilon$ & Numerical stability bias & $10^{-9}$ \\
+        $\sigma_{\text{init}}$ & Initialization std & $0.02$ \\
+         & Batch size & $4,096$ \\
+        $\lambda$ & Secondary loss multiplier & $0.1$ \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:summary}
+\end{table}
+
+We report how the scaled number of parameters is allocated across our models. We also indicate the number of Fourier frequencies encoded (see Section \ref{subsec:fourier}). Note that no frequency truncation was required, as we closely matched the hidden dimension of our models to the number of components generated by the 4D PE module.
+
+\begin{table}[ht]
+\centering
+\caption{Summary of encoder configurations for different sizes}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Size} & \textbf{depth} & \textbf{n\_heads} & \textbf{dim}  &\textbf{params (M)} & $n_\text{freq}$\\
+\midrule
+
+ Small& 4& 8 & 512 &12 & 4\\
+ Base& 22 & 8 & 512 & 69 & 4\\
+ Large& 22 & 19 & 1250 & 408 & 5\\
+\bottomrule
+\end{tabular}
+\label{tab:config_summary}
+\end{table}
+
+\section{Pretraining dataset}
+
+We include a summarized description of the pretraining dataset composition, grouped by category, platform of origin and number of channels. The final dataset spans 61,415 hours of recordings from 92 datasets encompassing 24,274 subjects.
+
+\begin{table}[H]
+\centering
+\caption{Detailed overview of the pretraining datasets.}
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Group} & \textbf{Subjects} & \textbf{Duration (hours)} & \textbf{Datasets} \\
+\midrule
+\multicolumn{4}{l}{\textbf{Category}} \\
+BCI        & 791   & 457 & 28 \\
+Cognition  & 4,193  & 10,376 & 56 \\
+Clinic     & 19,290 & 50,581 & 8 \\
+\midrule
+\multicolumn{4}{l}{\textbf{Platform}} \\
+TUH        & 14,987   & 26,847   & 1 \\
+Physionet  & 607     & 22,707   & 2 \\
+OpenNeuro  & 4153    & 10,194   & 56 \\
+MOABB      & 711     & 384     & 27 \\
+Other      & 3,802    & 1,250    & 6 \\
+\midrule
+\multicolumn{4}{l}{\textbf{Channels}} \\
+$[3-30[$       & 19,871   & 50,870   & 31 \\
+$[30-80[$      & 1,781    & 1,516    & 48 \\
+$[80-129]$     & 2,622    & 9,027    & 13 \\
+\midrule
+\textbf{Total} & \textbf{24,274} & \textbf{61,415} & \textbf{92} \\
+\bottomrule
+\end{tabular}
+\label{tab:dataset_sumamry}
+\end{table}
+
+\label{app:datasets}
+We provide and exhaustive list of the datasets in the pretraining set, along with their respective licenses.
+
+\paragraph{MOABB~\citep{Aristimunha_Mother_of_all_2023}:} AlexMI~\citep{AlexMI}, BNCI2014004~\citep{BNCI2014004}, BNCI2015001~\citep{BNCI2015001}, BNCI2015004~\citep{BNCI2015004}, Cho2017~\citep{Cho2017}, Lee2019MI~\citep{Lee2019}, Liu2024~\citep{Liu2024}, Ofner2017~\citep{Ofner2017}, Shin2017A~\citep{Shin2017A}, Weibo2014~\citep{Weibo2014}, Zhou2016~\citep{Zhou2016}, Schirrmeister2017~\citep{Schirrmeister2017}, Kalunga2016~\citep{Kalunga2016}, Lee2019SSVEP~\citep{Lee2019}, Nakanishi2015~\citep{Nakanishi2015}, BI2014a~\citep{BI2014a}, BI2014b~\citep{BI2014b}, BNCI2014008~\citep{BNCI2014008}, BNCI2014009~\citep{BNCI2014009}, BNCI2015003~\citep{BNCI2015003}, EPFLP300~\citep{EPFLP300}, BI2015a~\citep{BI2015a}, BI2015b~\citep{BI2014b}, Sosulski2019~\citep{Sosulski2019}, Lee2019ERP~\citep{Lee2019}
+\\
+MOABB is under a BSD 3-Clause License.
+
+\paragraph{Physionet~\citep{goldberger2000physiobank}:} Siena~\citep{detti2020siena,detti2020eeg}, under the Creative Commons Attribution 4.0 International Public License, ICARE~\citep{amorim2023care} under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International Public License,
+
+\paragraph{OpenNeuro:}
+ds004706~\citep{ds004706:1.0.0},
+ds004582~\citep{ds004582:1.0.0},
+ds004356~\citep{ds004356:1.0.0},
+ds004817~\citep{ds004817:1.0.1},
+ds005189~\citep{ds005189:1.0.1},
+ds003887~\citep{ds003887:1.2.3},
+ds004043~\citep{ds004043:1.0.0},
+ds003885~\citep{ds003885:1.0.0},
+ds004357~\citep{ds004357:1.0.1},
+ds003825~\citep{ds003825:1.2.0},
+ds004816~\citep{ds004816:1.0.1},
+ds004840~\citep{ds004840:1.0.1},
+ds005262~\citep{ds005262:1.0.0},
+ds004477~\citep{ds004477:1.0.0},
+ds005273~\citep{ds005273:1.0.0},
+ds004561~\citep{ds004561:1.0.0},
+ds004951~\citep{ds004951:1.0.0},
+ds004324~\citep{ds004324:1.0.0},
+ds005095~\citep{ds005095:1.0.1},
+ds005509~\citep{ds005509:1.0.1},
+ds005505, ds005506, ds005507, ds005510, ds005511, ds005512, ds005514~\citep{shirazi2024hbn,alexander2017open}
+ds001787~\citep{ds001787:1.1.1},
+ds003690~\citep{ds003690:1.0.0},
+ds004603~\citep{ds004603:1.1.0},
+ds003969~\citep{ds003969:1.0.0},
+ds004147~\citep{ds004147:1.0.2},
+ds003004~\citep{ds003004:1.1.1},
+ds002721~\citep{ds002721:1.0.1},
+ds004152~\citep{ds004152:1.1.2} ,
+ds005089~\citep{ds005089:1.0.1},
+ds004264~\citep{ds004264:1.1.0},
+ds004315~\citep{ds004315:1.0.0},
+ds004408~\citep{ds004408:1.0.0},
+ds005121~\citep{ds005121:1.0.1},
+ds003775~\citep{ds003775:1.2.1},
+ds004572~\citep{ds004572:1.2.0},
+ds002778~\citep{ds002778:1.0.1},
+ds003846~\citep{ds003846:2.0.2},
+ds004279~\citep{ds004279:1.1.1},
+ds004148~\citep{ds004148:1.0.1},
+ds004902~\citep{ds004902:1.0.5},
+ds002680~\citep{ds002680:1.0.0},
+ds004284~\citep{ds004284:1.0.0},
+ds004395~\citep{ds004395:2.0.0},
+\break
+ds005508~\citep{ds005508:1.0.0},
+ds005697~\citep{ds005697:1.0.0},
+ds005620~\citep{ds005620:1.0.0},
+ds005594~\citep{ds005594:1.0.3},
+ds005586~\citep{ds005586:2.0.0}. OpenNeuro is under the Creative Commons CC0 license.
+
+\paragraph{Other sources:} NMT~\citep{khan2022nmt} under the Creative Commons Attribution License (CC BY), HMS~\citep{ram2024harmful} under the Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0), SparrKULee~\citep{accou2023sparrkulee} under the Attribution-Non Commercial 4.0 International (CC-BY-NC-4.0), Inria Large~\citep{dreyer2023large} the data on Zenodo being under the Creative Commons Attribution 4.0 International, THINGS2~\citep{gifford2022large}, under the CC-By Attribution 4.0 International license, TDBRAIN~\citep{van2022two}, under the GPL-3.0 license, TUH~\citep{obeid2016temple}, freely available with registration required.
+
+\section{Detailed results}
+\label{app:detailedresults}
+
+This section presents detailed results on downstream tasks along with concise descriptions of the datasets.
+
+\subsection{Emotion Recognition}
+
+\textbf{FACED}~\citep{chen2023large}
+We evaluate on the FACED dataset, which contains 32-channel EEG recordings (originally at 250 Hz, resampled to 200 Hz) from 123 subjects across nine emotion classes. The data is segmented into 10,332 samples of 10 seconds each.
+
+\subsection{Mental Disorder Diagnosis}
+
+\textbf{Mumtaz}~\citep{mumtaz2016mdd}
+We use the Mumtaz2016 dataset, which includes EEG recordings from 34 individuals with major depressive disorder (MDD) and 30 healthy controls, acquired from 19 electrodes (10–20 system) at 256 Hz.  Signals are band-pass filtered (0.3–75 Hz), notch filtered at 50 Hz, resampled to 200 Hz, and segmented into 7,143 samples of 5 seconds each.  The dataset is under CC BY 4.0.
+
+\subsection{Mental Stress Detection}
+
+\textbf{MAT}~\citep{zyma2019electroencephalograms}
+The MentalArithmetic dataset contains EEG recordings from 36 subjects, labeled as “with” or “without” mental stress depending on whether a mental arithmetic task was being performed. Signals were recorded from 20 electrodes (10–20 system) at 500 Hz, band-pass filtered (0.5–45 Hz), resampled to 200 Hz, and segmented into 1,707 samples of 5 seconds.  The MentalArithmetic dataset is under the Open Data Commons Attribution License v1.0.
+
+\subsection{Imagined Speech}
+
+\textbf{BCIC2020-3}~\citep{jeong20222020}
+BCIC2020-3 is an imagined speech EEG dataset from 15 subjects, recorded with 64 channels at 256 Hz while subjects silently imagined five phrases (“hello”, “help me”, “stop”, “thank you”, “yes”) without any articulation. Each phrase has 80 trials per subject, totaling 6,000 3-second samples.  The official split includes 60 trials per class for training, 10 for validation, and 10 for testing.
+
+\subsection{Motor Imagery Classification}
+
+ It contains recordings with 64 channels at a 160 Hz sampling rate and includes 4 classes: left fist, right fist, both fists, and feet. As in CBraMod, we select 4-second samples of the signals, resulting in 9,837 samples.
+
+ It contains EEG recordings from 9 subjects performing 4 motor imagery tasks: left hand, right hand, both feet, and tongue. Data were collected over 2 sessions with 22 electrodes at 250 Hz. Each session includes 288 trials (72 per task).
+
+\subsection{Sleep Staging}
+\label{app:sleep}
+
+\textbf{ISRUC}~\citep{khalighi2016isruc}
+We use the sleep staging task on the ISRUC dataset (Subgroup 1), which contains PSG recordings from 100 subjects. Only EEG signals are used (6 channels, sampled at 200 Hz), segmented into 89,240 30-second epochs, each labeled with one of five sleep stages following AASM standards.  As in prior work, the task is framed as a sequence-to-sequence classification problem, using sequences of 20 consecutive epochs to model stage transitions.
+
+ The Haaglanden Medisch Centrum (HMC) Sleep Staging Database is a sleep stage detection dataset, consisting of 151 full-night polysomnographic (PSG) recordings collected from patients referred for sleep studies. The data includes EEG, EOG, EMG, and ECG channels, with a sampling rate of 256 Hz, and annotations for five sleep stages (Wake, N1, N2, N3, REM) manually scored by trained sleep technicians.
+
+\subsection{Event Type Classification}
+
+\textbf{TUEV}~\citep{obeid2016temple} is an EEG dataset with six annotated classes: spike and sharp wave, generalized periodic epileptiform discharges, periodic lateralized epileptiform discharges, eye movement, artifact, and background. The recordings use 23 channels at a 256 Hz sampling rate. For consistency with CBraMod, BIOT, and LaBraM, we used BIOT's processing scripts which preprocess the dataset using 16 common bipolar montage channels in the 10-20 system, apply a 0.3–75 Hz band-pass filter, remove power line noise with a 60 Hz notch filter, and resample to 200 Hz. The dataset is split into 112,491 5-second samples.   TUEV is part of the TUH dataset, which is freely available with registration required.
+
+\subsection{Abnormal Detection}
+
+  The dataset is split into 409,455 10-second samples for binary classification.  We resampled at 200 Hz, band-pass at 0.5-99.5 Hz, and directly used all channels and their positions. TUAB is part of the TUH dataset, which is freely available with registration required.
+
+\section{Ablation on the SSL Method}
+\label{app:ablationssl}
+
+The final pretraining hyperparameters were selected based on a series of ablation studies, the results of which are presented in this section.
+
+\begin{table}[!ht]
+    \centering
+    \caption{Effect of 2nd loss during pretraining and finetuning. The reported metric is balanced accuracy. Best results per dataset are in bold.}
+    \begin{tabular}{lcccc}
+    \toprule
+
+    & \multicolumn{2}{c}{\textbf{LP}} & \multicolumn{2}{c}{\textbf{FT}} \\
+    \textbf{Dataset} & \textbf{No 2nd loss} & \textbf{+ 2nd loss }& \textbf{No 2nd loss} & \textbf{+ 2nd loss} \\ \midrule
+        Mumtaz & 0.818 $\pm$ 0.043 & 0.920 $\pm$ 0.018 & 0.818 $\pm$ 0.043 & \textbf{0.922 $\pm$ 0.018} \\
+        TUAB & 0.797 $\pm$ 0.004 & 0.802 $\pm$ 0.005 & 0.803 $\pm$ 0.003 & \textbf{0.810 $\pm$ 0.005} \\
+        ISRUC & 0.699 $\pm$ 0.006 & 0.625 $\pm$ 0.003 & \textbf{0.777 $\pm$ 0.002} & 0.770 $\pm$ 0.002 \\
+        HMC & 0.598 $\pm$ 0.008 & 0.591 $\pm$ 0.005 & 0.713 $\pm$ 0.011 & \textbf{0.723 $\pm$ 0.005} \\
+        BCIC2020-3 & 0.234 $\pm$ 0.009 & 0.237 $\pm$ 0.008 & 0.390 $\pm$ 0.017 & \textbf{0.481 $\pm$ 0.008} \\
+        TUEV & 0.442 $\pm$ 0.060 & 0.520 $\pm$ 0.005 & 0.533 $\pm$ 0.024 & \textbf{0.623 $\pm$ 0.011} \\
+        PhysioNetMI & 0.379 $\pm$ 0.058 & 0.533 $\pm$ 0.019 & 0.563 $\pm$ 0.011 & \textbf{0.583 $\pm$ 0.009} \\
+        Faced & 0.220 $\pm$ 0.008 & 0.233 $\pm$ 0.004 & 0.302 $\pm$ 0.016 & \textbf{0.410 $\pm$ 0.004} \\
+        \midrule
+        Avg. & 0.523 & 0.558 & 0.612 & \textbf{0.665} \\ \bottomrule
+    \end{tabular}
+    \label{tab:second_loss}
+\end{table}
+
+Table~\ref{tab:second_loss} reports the impact of the secondary pretraining loss on eight downstream tasks using REVE-Small, evaluated under frozen-backbone, linear probing (LP), and full fine-tuning (FT) settings. Results obtained with both losses are compared to those using only the primary loss. The secondary loss consistently improves performance across nearly all datasets, enhancing results in both LP and FT settings, while its removal leads to a substantial drop, underscoring its importance for the model to produce strong embeddings.
+
+\begin{table}[ht]
+\centering
+\caption{Performance comparison across different masking ratios (0.25, 0.55, 0.75) between block masking strategy and random masking, evaluated for full fine-tuning versus frozen embeddings. We display the average balanced accuracy on the small model over eight downstream tasks.}
+
+\label{tab:rmask_results}
+\begin{tabular}{ccccc}
+\toprule
+ & \multicolumn{2}{c}{\textbf{Frozen}} & \multicolumn{2}{c}{\textbf{Full Fine-Tuning}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ \textbf{Masking Ratio}                      & \textbf{Random}        & \textbf{Block}      & \textbf{Random}        & \textbf{Block}      \\
+\midrule
+        0.25 & 0.523 & 0.513 & 0.612 & 0.602 \\
+        0.55 & 0.550 & \textbf{0.558} & 0.643 & \textbf{0.665} \\
+        0.75 & 0.519 & 0.546 & 0.606 & 0.655 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The results in Table~\ref{tab:rmask_results} show that a block masking ratio of 55\% yields the best overall performance, providing stable results across both fine-tuned and frozen settings and eight datasets (Mumtaz, TUAB, ISRUC, HMC, BCIC2020-3, TUEV, PhysioNetMI, and Faced). In contrast, random masking favors smaller ratios (25\%), but its unstructured nature leads to highly redundant inputs, making the reconstruction task artificially easier.
+These findings align with ablation results reported in Cbramod, Labram, and BIOT.
+
+\begin{table}[h]
+\centering
+\caption{Ablation study on PhysioNetMI and Mental Arithmetic datasets. The reported metric is balanced accuracy, with the average computed across both tasks, with the Base model.
+\newline\textsuperscript{*}Note that the learnable positional encoding matches the baseline, but does not allow for the extension to larger time windows or unseen spatial configurations.}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Ablated component} & \textbf{PhysionetMI} & \textbf{Mental Arithmetic} & \textbf{Average} \\
+\midrule
+Learnable PE\textsuperscript{*} & \textbf{0.650} $\pm$ 0.0113 & 0.752 $\pm$ 0.0421 & 0.701 $\pm$ 0.0218  \\
+MLP4D                          & 0.637 $\pm$ 0.0056           & 0.717 $\pm$ 0.0425 & 0.677 $\pm$ 0.0214 \\
+Position noise                 & 0.628 $\pm$ 0.0084           & 0.692 $\pm$ 0.0665 & 0.660 $\pm$ 0.0335 \\
+Dropout block masking          & 0.645 $\pm$ 0.0155           & 0.678 $\pm$ 0.0521 & 0.662 $\pm$ 0.0272 \\
+Temporal block masking         & 0.646 $\pm$ 0.0155           & 0.723 $\pm$ 0.0422 & 0.685 $\pm$ 0.0225 \\
+\midrule
+Base Performance               & 0.6480 $\pm$ 0.0140 & \textbf{0.7660 $\pm$ 0.0355} & \textbf{0.707 $\pm$ 0.0191 } \\
+\bottomrule
+\end{tabular}
+\label{tab:ablation_pe}
+\end{table}
+
+Table~\ref{tab:ablation_pe} presents an ablation study on two downstream tasks to assess the contribution of each component in our SSL pipeline. All components appear to contribute positively to performance. The ``Learnable PE'' line is not a true ablation, but rather a variant using learnable positional embeddings, where a separate embedding is learned for each electrode and time index observed during pretraining. Although this approach performs well, it is limited to the spatial and temporal configurations seen during training (approximately 400 unique electrode names, over 10-second windows) and does not generalize to longer sequences or unseen electrode layouts, unlike REVE's 4D positional encoding.
+
+\begin{table}[!ht]
+    \centering
+    \caption{Ablation study on activation functions and normalization layers (GEGLU vs. GELU, RMSNorm vs. LayerNorm). We report downstream balanced accuracy after pretraining the REVE-Small model with each configuration.}
+    \begin{tabular}{lccc}
+    \toprule
+        \textbf{Dataset} & \textbf{GEGLU + RMSNorm} & \textbf{GELU + RMSNorm} & \textbf{GEGLU + LayerNorm} \\
+        \midrule
+        BCIC-IV-2a & \textbf{0.581$\pm$0.012} & 0.560 $\pm$ 0.018 & 0.537 $\pm$ 0.018 \\
+        TUEV & \textbf{0.623 $\pm$ 0.011} & 0.592$\pm$ 0.010 & 0.577$\pm$0.034 \\
+        PhysioNetMI & 0.583 $\pm$ 0.009 & \textbf{0.586 $\pm$0.009} & 0.559 $\pm$0.007 \\
+        \midrule
+        Avg. & \textbf{0.596} & 0.579 & 0.558\\ \bottomrule
+    \end{tabular}
+    \label{tab:ablation_activation}
+\end{table}
+
+Table~\ref{tab:ablation_activation} presents an ablation study on the choice of activation and normalization functions, an important design factor in transformer-based foundation models. We compare GEGLU + RMSNorm, GELU + RMSNorm, and GEGLU + LayerNorm configurations during pretraining, and report downstream performance after fine-tuning on three datasets using the REVE-Small model.
+
+The GEGLU + RMSNorm combination achieves the best average performance (0.596), outperforming the others on BCIC-IV-2a and TUEV. GELU + RMSNorm performs similarly but only leads on PhysioNetMI. In contrast, GEGLU + LayerNorm consistently underperforms, highlighting the effectiveness of RMSNorm over LayerNorm and the benefits of gated activations like GEGLU in this context.
+
+\section{Additional results}
+\label{sec:add_results}
+
+\subsection{Sparse setups}
+\label{subsec:sparse_setups}
+
+\begin{table}[!ht]
+    \centering
+    \caption{Performance of REVE-Base under sparse input configurations. Balanced accuracy is reported for PhysionetMI (Left–Right) and imagined speech tasks as the number of EEG channels is progressively reduced.}
+    \begin{tabular}{cccc}
+    \toprule
+        \textbf{Channels} & \textbf{PhysionetMI L-R} & \textbf{Speech} \\ \midrule
+        64 & 0.824 $\pm$ 0.008 & 0.565 $\pm$0.016 \\
+        32 & 0.808 $\pm$ 0.007 & 0.490 $\pm$ 0.094 \\
+        16 & 0.787 $\pm$ 0.008 & 0.469 $\pm$0.014 \\
+        8 & 0.781 $\pm$ 0.006 & 0.294 $\pm$ 0.063 \\
+        4 & 0.728 $\pm$ 0.009 & 0.258 $\pm$ 0.019 \\
+        2 & 0.700 $\pm$ 0.025 & 0.228 $\pm$ 0.006 \\
+        1 & 0.660 $\pm$0.019 & 0.209 $\pm$ 0.008 \\ \bottomrule
+    \end{tabular}
+    \label{tab:sparse_setups}
+\end{table}
+
+Table \ref{tab:sparse_setups} reports REVE-Base’s performance under increasingly sparse input configurations. On the Physionet MI L-R task, accuracy degrades gracefully from 0.824 with 64 channels to 0.660 with a single channel, demonstrating robustness to reduced spatial coverage. In contrast, the imagined speech task is more sensitive to channel sparsity, with performance dropping from 0.565 to 0.258 with four channels and 0.209 with one, close to random chance. These results confirm that while REVE generalizes well under limited input, tasks requiring broad spatial information remain more challenging.
+
+\subsection{Few-shot experiments}
+\label{subsec:fs_exps}
+
+ Tasks were constructed from the BCI IV-2a dataset using two motor imagery classes (Left–Right).
+
+We evaluated two configurations of REVE-Base:
+\begin{itemize}
+    \item REVE-Base (PT): directly after self-supervised pretraining, with no further supervised adaptation.
+    \item REVE-Base (XFT): after cross-dataset fine-tuning on multiple labeled Left–Right MI datasets (\citep{Schirrmeister2017}, \citep{Cho2017}, \citep{goldberger2000physiobank}, \citep{Lee2019}, \citep{Weibo2014}).
+\end{itemize}
+
+Table \ref{tab:few_shot_performance} shows that REVE-Base achieves competitive accuracy even without supervised adaptation, demonstrating that its pretrained embeddings can be effectively leveraged for downstream BCI tasks. After cross-dataset fine-tuning, performance improves consistently across all shot counts, with gains reaching +10\% at 20 shots. This indicates that REVE transfers well across subjects and datasets, while benefiting from minimal supervised adaptation. Such generalization is uncommon among BCI embedding models, which typically require task or subject-specific retraining.
+
+\section{Experiment details}
+
+\subsection{Compute resources}
+
+We include details about the [REDACTED] that were used for pretraining.
+
+\begin{itemize}
+    \item Compute Type: [REDACTED]-accelerated nodes
+    \item [REDACTED] Model: [REDACTED]
+    \item CPU Model: Intel Cascade Lake SP 6248
+    \item CPU Cores per Node: 40 cores
+    \item Total Memory per Node: [REDACTED]
+    \item Storage: Access to a shared full-flash parallel file system based on IBM Spectrum Scale
+    \item Job Scheduler: [REDACTED]
+\end{itemize}
+
+We also estimate the number of floating-point operations (FLOPs) required to train the REVE-Base model, following the formulation from \citet{chowdhery2023palm}:
+
+\[
+\tau =  \frac{D \cdot (6N + 12LHQT)}{P \cdot \eta}
+\]
+
+where
+\(\tau\) denotes the training time (in seconds),
+\(D = 60\text{k} \times 3600 \times 1.1 \times 68 \times 17\) is the total number of tokens seen during pretraining (corresponding to 60k hours of EEG, an overlap coefficient of 1.1, 68 average channels, and 17 epochs),
+\(N = 72\text{M}\) is the number of model parameters,
+\(L = 23\) the number of encoder-decoder layers,
+\(H = 8\) the number of attention heads,
+\(Q = 64\) the head dimension,
+and \(T = 68 \times 11\) the average number of tokens per sequence (channels × patches).
+
+The peak throughput is \(P = 312\) TFLOPs at half precision, achievable on [REDACTED], and the model FLOPs utilization is set to \(\eta = 0.5\) (50\%).
+
+This configuration yields an estimated [REDACTED] for a single pretraining run. The formula can be directly adapted for other model sizes or hardware configurations.
+
+\subsection{Use of Existing Assets}
+
+We used Python (Python Software Foundation License), and some associated libraries for the implementation:
+\begin{enumerate}
+    \item PyTorch (BSD-3 License)
+    \item NumPy (NumPy license)
+    \item scikit-learn (BSD license)
+    \item Pandas (BSD 3-Clause License)
+    \item Hugging Face's Accelerate (Apache License 2.0)
+\end{enumerate}

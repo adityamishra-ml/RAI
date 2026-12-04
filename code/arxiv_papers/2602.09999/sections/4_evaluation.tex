@@ -1,0 +1,75 @@
+\section{Evaluation}
+\label{sec:evaluation}
+
+We evaluate our developed framework in a comprehensive suite of experiments with three main goals.
+Confirming that the quality has not regressed relative to pertinent baselines, examining the speed enhancements related to each addition both individually and collectively, and analyzing the extension of our non-rigid reconstruction method.
+
+
+\subsection{Setup}
+\label{ssec:experiment_setup}
+As baselines, we compare with the official 3DGS implementation by Kerbl~\etal~\cite{kerbl3Dgaussians}, the 3DGS implementation of Radl~\etal with tight, opacity-aware bounding boxes and load-balanced tile-based culling~\cite{radl2024stopthepop}, a variant of Speedy-Splat~\cite{hanson2025speedysplat} only using the SnugBox and AccuTile features, and the 3DGS-accel branch of the official 3DGS codebase.
+The latter is effectively identical to the 3DGS implementation from Taming-3DGS~\cite{taming3dgs}, which uses opacity-aware tile-based culling without load balancing, per-Gaussian backwards, and separate SH buffers within the rasterizer.
+For all methods, we use the fused SSIM implementation by Goel~\etal as proposed in Taming-3DGS~\cite{taming3dgs} during loss computation.
+We unify hyperparameters across all methods, which is necessary following a recent change in the official 3DGS codebase.
+Training images are uploaded to VRAM before optimization, which is excluded from the reported training times but included in peak VRAM.
+Unless otherwise noted, all experiments were conducted on the same hardware using a single RTX 4090 GPU.
+We use the standard benchmark for 3DGS methods, \ie, 13 scenes from the Mip-NeRF360~\cite{barron2022mipnerf360}, Tanks and Temples~\cite{Knapitsch2017}, and Deep Blending~\cite{hedman2018deep} datasets with a 7:1 train$\slash$test split.
+Image quality metrics (PSNR, SSIM, and LPIPS~\cite{zhang2018lpips}) are computed under identical conditions, \ie, with the same script, where we ensure a correct LPIPS computation by normalizing images to $[-1, 1]$.
+We also use pre-downscaled images for training and testing when these are provided with the dataset~\cite{barron2022mipnerf360}.
+
+\input{tables/1_quantitative_comparisons}
+
+\subsection{Results}
+In \cref{tab:main_results}, we show averaged results for baselines and our implementation.
+As expected, all methods achieve the same image quality and optimize to roughly the same number of Gaussians.
+Note that image quality results can vary significantly between runs, even when using the same fixed random seed due to the interaction between floating point math and random ordering during gradient accumulation.
+For some scenes, \eg, Bonsai from Mip-NeRF360~\cite{barron2022mipnerf360}, this can lead to a major difference of up to 0.5 dB PSNR in all implementations.
+Thus presented image quality metrics are averaged across five runs.
+The main difference between methods is in the training time and VRAM consumption, where our implementation outperforms all baselines significantly, by up to 5.2\texttimes\ compared to 3DGS~\cite{kerbl3Dgaussians} and 2.4\texttimes\ compared to Taming-3DGS~\cite{taming3dgs} on the Deep Blending scenes.
+Notably, our basis implementation also achieves strong results.
+\input{figures/1_runtime_comparisons}
+
+\paragraph{Individual Components}
+\input{tables/2_ablations}
+\input{tables/2_optimizer_bottleneck}
+Starting from our basis implementation, we show the isolated performance impact of all changes in \cref{tab:ablations}.
+We report results for the indoor and outdoor scenes of the Mip-NeRF360~\cite{barron2022mipnerf360} separately due to different optimization behavior.
+Specifically, the number of Gaussians created during densification are a lot higher for outdoor scenes (3.8M vs.\ 1.3M Gaussians on average), while indoor scenes use images with roughly 1.5\texttimes\ more pixels.
+
+Particularly impressive speedups are obtained by using any of the three fused Adam techniques, with our implementation consistently outperforming those from PyTorch and apex.
+The per-Gaussian backward pass for alpha blending also leads to a major speedup -- especially when the number of primitives is small -- but at the same time is the only change that increases VRAM usage.
+
+We also find that the load-balanced approach for creating Gaussian$\slash$tile instances has an increasingly negative impact on training speed as the number of primitives increases.
+Note that full tile-based culling is also affected.
+When analyzing this, we found the underlying issue to be warp divergence, where more than half of the threads in each warp are inactive because their Gaussian is invisible from the current viewpoint.
+While load balancing is meant to address precisely this issue, we find that the associated uncoalesced memory accesses are a bigger bottleneck.
+
+We can resolve this issue by sorting Gaussians in \textit{z}-order at regular intervals during training.
+While this works great for scenes with many Gaussians, it significantly slows down training when the number of Gaussians is small due to a massive increase in atomic contention in the alpha blending backward pass.
+Specifically, threads in different tiles are more likely to write to the same cache line, which reduces performance as operations are serialized and cache lines are invalidated after every write (a.k.a.\ false sharing).
+Fortunately, this is much less of an issue with the per-Gaussian backward pass enabled in our full implementation, where omitting our repeated \textit{z}-ordering during densification slows down training across all scene subsets.
+
+
+In \cref{fig:runtime_comparisons}, we investigate the time spent per algorithm step and find that computing parameter updates is a significant fraction of the runtime.
+We evaluate approaches for decreasing this bottleneck in \cref{tab:optimizer_bottleneck}.
+Fusing the optimizer with the backward pass of the rasterizer (see \cref{par:fused_bw_opt}) provides a small speedup and VRAM reduction over our full version but reduces its extensibility.
+After integration, parameter updates remain the main bottleneck of training.
+Skipping all parameter updates for invisible Gaussians~\cite{taming3dgs} or omitting view-dependent SH coefficients speeds up training and reduces VRAM usage, but it also slightly degrades quality.
+
+
+
+\input{tables/3_gpu_comparison}
+\paragraph{GPU Comparison}
+We investigate the advantages of our improved 3DGS framework across different GPUs from the three most recent consumer-grade generations of Nvidia GPUs.
+As shown in \cref{tab:gpu_impact}, newer GPUs exhibit greater speedup, suggesting anticipated performance improvements in upcoming hardware generations.
+On an RTX 5090 GPU, training takes 163 seconds on average, a 5\texttimes\ improvement over the original implementation.
+
+
+\subsection{Dynamic Scenes}
+\input{tables/4_dnerf_comparison}
+To evaluate our extension to 4D reconstruction (see \cref{ssec:dynamic_extension}), we compare our implementation against the reference implementation by Yang~\etal~\cite{yang20244dgaussians} on the eight synthetic scenes from the D-NeRF~\cite{pumarola2021dnerf} dataset.
+All scenes are trained and evaluated at the native dataset resolution of 800\texttimes800 pixels using the provided train$\slash$test splits.
+Note that we use one consistent set of hyperparameters across all scenes:
+We initialize with 100K random points, use the standard view-dependent color parametrization from 3DGS (SH up to degree three), and train for 30000 iterations with a batch size of four.
+The results in \cref{tab:dnerf_comparison} show that our speedup for standard 3DGS translates to the dynamic scene reconstruction setting as our improved implementation trains up to 3\texttimes\ faster while using less VRAM and maintaining quality.
+See \cref{ssec:n3dv_results} for additional quantitative comparisons on real-world data.

@@ -1,0 +1,1082 @@
+\documentclass{article}
+
+% if you need to pass options to natbib, use, e.g.:
+%     \PassOptionsToPackage{numbers, compress}{natbib}
+% before loading neurips_2024
+
+
+% ready for submission
+% \usepackage{neurips_2025}
+
+
+% to compile a preprint version, e.g., for submission to arXiv, add add the
+% [preprint] option:
+% \usepackage[preprint]{neurips_2025}
+
+
+% to compile a camera-ready version, add the [final] option, e.g.:
+\usepackage[final]{neurips_2025}
+
+
+% to avoid loading the natbib package, add option nonatbib:
+% \usepackage[nonatbib]{neurips_2025}
+
+\usepackage{enumitem}
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+
+\hypersetup{
+  colorlinks   = true,    % Colours links instead of ugly boxes
+  urlcolor     = blue,    % Colour for external hyperlinks
+  linkcolor    = blue,    % Colour of internal links
+  citecolor    = blue      % Colour of citations
+}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{xspace}
+\usepackage{multirow}
+\usepackage{circledtext}
+\usepackage{pifont}
+\usepackage{wrapfig}
+\usepackage[linesnumbered,ruled,vlined]{algorithm2e}
+
+\newcommand{\name}{MaskWM\xspace}
+
+\newcommand{\Tref}[1]{Table~\ref{#1}}
+\newcommand{\Eref}[1]{Eq.~(\ref{#1})}
+\newcommand{\Fref}[1]{Figure~\ref{#1}}
+\newcommand{\Sref}[1]{Sec.~\ref{#1}}
+\newcommand{\Aref}[1]{Alg.~\ref{#1}}
+% \renewcommand{\algorithmicrequire}{ \textbf{Input:}}
+% \renewcommand{\algorithmicensure}{ \textbf{Output:}}
+
+
+\title{Mask Image Watermarking}
+
+
+% The \author macro works with any number of authors. There are two commands
+% used to separate the names and addresses of multiple authors: \And and \AND.
+%
+% Using \And between authors leaves it to LaTeX to determine where to break the
+% lines. Using \AND forces a line break at that point. So, if LaTeX puts 3 of 4
+% authors names on the first line, and the last on the second line, try using
+% \AND instead of \And before the third author name.
+
+
+\author{
+    Runyi Hu$^{1}$,
+    Jie Zhang$^{2}\thanks{The corresponding author}$,
+    Shiqian Zhao$^{1}$,
+    Nils Lukas$^{3}$, \\
+    \textbf{Jiwei Li}$^{4}$,
+    \textbf{Qing Guo}$^{2}$,
+    \textbf{Han Qiu}$^{5}$,
+    \textbf{Tianwei Zhang}$^{1}$ \\
+    $^{1}$Nanyang Technological University \quad $^{2}$CFAR and IHPC, A*STAR, Singapore \\ $^{3}$MBZUAI \quad  $^{4}$Zhejiang University \quad $^{5}$Tsinghua University  \\
+    {\tt\small \{runyi.hu, tianwei.zhang\}@ntu.edu.sg} \\
+    {\tt\small zhangj6@a-star.edu.sg} \\
+    % {\tt\small jiwei\_li@zju.edu.cn} \quad {\tt\small qiuhan@tsinghua.edu.cn} \\
+    \texttt{\url{https://github.com/hurunyi/MaskWM}}
+}
+
+
+\begin{document}
+
+
+\maketitle
+
+
+%%%%%%%%% ABSTRACT
+\begin{abstract}
+    We present \name, a simple, efficient, and flexible framework for image watermarking.
+    \name has two variants: (1) \name-D, which supports global watermark embedding, watermark localization, and local watermark extraction for applications such as tamper detection; (2) \name-ED, which focuses on local watermark embedding and extraction, offering enhanced robustness in small regions to support fine-grined image protection.
+    \name-D builds on the classical \textit{encoder-distortion layer-decoder} training paradigm. In \name-D, we introduce a simple masking mechanism during the decoding stage that enables both global and local watermark extraction. During training, the decoder is guided by various types of masks applied to watermarked images before extraction, helping it learn to localize watermarks and  extract them from the corresponding local areas. \name-ED extends this design by incorporating the mask into the encoding stage as well, guiding the encoder to embed the watermark in designated local regions, which improves robustness under regional attacks.
+    Extensive experiments show that \name achieves state-of-the-art performance in global and local watermark extraction, watermark localization, and multi-watermark embedding. It outperforms all existing baselines, including the recent leading model WAM for local watermarking, while preserving high visual quality of the watermarked images.
+    In addition, \name is highly efficient and adaptable. It requires only 20 hours of training on a single A6000 GPU, achieving 15× computational efficiency compared to WAM. By simply adjusting the distortion layer, \name can be quickly fine-tuned to meet varying robustness requirements.
+    % \name is also flexible: by adjusting the distortion layer, it can adapt to different robustness requirements with just a few steps of fine-tuning. Moreover, our approach is efficient and easy to optimize, requiring only 20 hours on a single A6000 GPU for training, which is just 1/15 the computational cost of WAM.
+\end{abstract}
+
+%%%%%%%%% BODY TEXT
+\section{Introduction}
+
+Image watermarking \citep{potdar2005survey} is a crucial technique for embedding imperceptible information into images, serving purposes such as copyright protection, content authentication, and provenance tracking. With the proliferation of AI-generated content (AIGC) \citep{rombach2022high,saharia2022photorealistic}, 
+the boundary between real and synthetic images has become increasingly blurred, making it especially important to develop robust watermarking schemes for content verification and traceability.
+% the necessity of robust watermarking schemes has become even more pronounced, as distinguishing between real and synthetic images is increasingly challenging.
+
+Traditional deep image watermarking methods \citep{zhu2018hidden,tancik2020stegastamp,jia2021mbrs} typically perform global watermark embedding and extraction, treating the entire image as a uniform entity. However, these global approaches suffer from several critical limitations.
+1. \textit{Lack of local watermark extraction}: When an image undergoes heavy tampering, such as inpainting \citep{yu2023inpaint,zhang2023adding}, the watermark may survive only in a small, local region that remains untouched by manipulation. In such cases, global methods often fail to extract the watermark effectively.
+2. \textit{Inability to localize the watermark}: Even if a watermark is successfully extracted from the image, global methods cannot localize which region actually contains the watermark, making it difficult for fine-grained forensic analysis and fair judgment.
+3. \textit{Lack of local watermark embedding}: In scenarios where only specific regions of an image are valuable and need protection, or when different parts of the image originate from different sources and require distinct watermarking, global embedding is inherently incapable of providing the flexibility and granularity.
+
+We argue that the training paradigm of traditional global watermarking methods, which treats the entire watermarked image as a whole for both encoding and decoding, prevents the encoder and decoder from developing spatial awareness. Specifically, the decoder cannot identify which regions of the image contain watermark signals for effective extraction, while the encoder lacks the ability to adaptively embed the watermark into specific spatial regions.
+
+Based on the above analysis, we propose \name, a simple, efficient, and flexible image watermarking framework. \name introduces a masking mechanism during training to guide the model learn spatially aware embedding and extraction of local watermark signals. Depending on the stage which the mask is introduced, \name offers two variants:
+\textbf{\name-D} introduces the mask only during the decoding phase, enabling global watermark embedding while supporting local extraction. Specifically, by applying masks to retain only the selected regions of the watermarked images during extraction, the decoder is guided to identify which regions contain watermark signals and to focus on them for effective local extraction.
+\textbf{\name-ED} introduces the mask during the encoding and decoding phases, allowing the embedding and extraction of the local watermark. In this setting, the encoder is trained to embed not only the watermark bits but also the spatial mask into the image. This allows the encoder to leverage the mask to adaptively allocate watermark strength to designated regions, while keeping the rest of the image nearly unaffected.
+
+Extensive experiments demonstrate that \name significantly outperforms existing baselines in both global and local watermark extraction, watermark localization, and local watermark embedding, while preserving image quality.
+Specifically, for local watermark extraction, \name achieves a nearly 100\% extraction accuracy even when only 5\% of the image carries watermark signals. In terms of watermark localization, \name demonstrates high precision in identifying watermark regions. Furthermore, although not explicitly trained for multi-watermark embedding, \name maintains strong extraction and localization performance even when embedding up to 5 distinct watermarks in a single image.
+% the number of distinct embedded watermarks increases to 5. 
+More importantly, \name exhibits strong robustness
+% across all the above scenarios, even under various distortions,
+across a wide range of distortions,
+including geometric distortions that typically break many existing watermarking methods.
+In addition to its effectiveness, \name is highly efficient. Training the encoder-decoder model requires only approximately 20 hours on a single A6000 GPU, which is 15× less compute than the recent state-of-the-art local watermarking model WAM \citep{sander2025watermark}. \name also scales effortlessly to different bit lengths (e.g., 32, 64, and 128), whereas WAM is inherently limited to 32-bit embedding and does not scale beyond that. Furthermore, \name supports fast fine-tuning for different use cases. For example, \name can reach a near 100\% extraction accuracy against VAE-based adaptive attacks after just 20k training steps. These advantages make \name a practical, efficient, and scalable solution for real-world applications.
+
+% In summary, our main contributions are as follows:
+% \begin{itemize}[leftmargin=*]
+%     \item We introduce \name, a simple yet powerful image watermarking framework that supports both global and local embedding and extraction, along with watermark localization via a flexible masking mechanism.
+%     \item Extensive experiments demonstrate \name excels in global and local watermark extraction, watermark localization, as well as multi-watermark embedding, while maintaining high visual quality of the watermarked images.
+%     \item \name exhibits strong robustness against various distortions, including challenging geometric distortions, ensuring reliable performance in real-world conditions. It is highly efficient, requiring 15× less compute than WAM. It can seamlessly scale to different watermark bit lengths, and support fast fine-tuning for quick adaptation to different attack scenarios, enhancing its practicality.
+% \end{itemize}
+
+
+\section{Background}
+
+\subsection{Image Watermarking}
+Image watermarking techniques can generally be categorized into two types: \textit{global watermarking} and \textit{local watermarking} methods.
+\textbf{Global watermarking methods aim to extract watermark information from the entire image.} Most traditional deep learning-based approaches fall into this category. These methods focus on achieving robustness against various types of distortions, ensuring that the embedded watermark can still be reliably recovered even when the image undergoes degradation. For example, MBRS \citep{jia2021mbrs} specifically targets robustness against JPEG compression. Methods like StegaStamp \citep{tancik2020stegastamp} and PIMoG \citep{fang2022pimog} are designed to handle real-world physical distortions such as screen-shooting and print-shooting. More recent approaches like ZoDiac \citep{zhang2024ZoDiac} and SuperMark \citep{hu2024supermark} tackle adaptive attacks, while Robust-Wide \citep{hu2024robust} and VINE \citep{lu2024robust} focus on robustness against instruction-driven image editing.
+
+\textbf{In contrast, local watermarking methods focus on extracting watermark information from a specific region of the image.} Recent methods, such as WAM \citep{sander2025watermark} and our proposed \name, belong to this category. WAM treats watermark extraction as a segmentation task \citep{kirillov2023segment}, predicting watermark bits at the pixel level and then averaging these per-pixel predictions to obtain the final result.
+% This fine-grained approach enables precise local extraction but also introduces challenges. As the predicted bit length per pixel increases (e.g., beyond 32 bits), the task becomes more difficult, causing training instability and reduced performance. Additionally, WAM’s training is computationally expensive, requiring eight V100 GPUs for nearly a week, making it impractical for widespread use. Moreover, WAM does not support native local watermark embedding; instead, it globally embeds a watermark and then crops the image to focus on the local region, introducing inherent losses during embedding that weaken the robustness of final extraction.
+While this fine-grained approach enables local watermark extraction, it also presents several challenges.
+1. \textit{Limited extraction from small regions}: When the watermarked area is very small, only a few pixels contribute to extraction, making naive averaging unreliable, especially under distortions.
+2. \textit{Lack of scalability with longer messages}: WAM struggles to scale beyond 32-bit messages, as training becomes increasingly difficult with longer bit lengths.
+3. \textit{High computational cost}: Training WAM is resource-intensive, requiring eight V100 GPUs for nearly a week, which limits its practicality.
+4. \textit{Lack of native local embedding}: WAM embeds watermarks globally and then crops for local focus, introducing embedding losses that reduce extraction robustness.
+
+
+
+\subsection{Watermark Localization}
+Watermark localization \citep{zhang2024editguard,hu2025videoshield,sander2025watermark} refers to the ability to determine which regions of a watermarked image still contain watermark information after modifications. This capability enables the identification of unaltered content, serving as an active detection mechanism for tamper localization.
+Currently, image watermarking techniques primarily adopt two paradigms for watermark localization.
+\textbf{The first paradigm embeds a one-dimensional copyright watermark alongside a two-dimensional localization watermark in the original image.} During extraction, localization is based on the fragility of the localization watermark, which cannot be fully recovered from a modified image. Key methods in this category include EditGuard \citep{zhang2024editguard} and OmniGuard \citep{zhang2024omniguard}. EditGuard embeds a solid-color template within the host image and attempts to recover it from a modified version. The difference between the recovered and original templates is calculated at each pixel, and a threshold-based decision identifies watermark-preserved regions. OmniGuard improves upon EditGuard by embedding a natural image as the template, enhancing fidelity. It also introduces a Degradation-aware Tamper Extractor, improving robustness in detecting tampered regions under distortion. This paradigm requires parallel extraction of both copyright and localization watermarks, which may affect image quality. Moreover, both watermarks need independent robustness, and the presence of the template watermark does not guarantee the presence of the copyright watermark.
+
+\textbf{The second paradigm, in contrast, embeds only a one-dimensional copyright bitstream and directly determines the presence or absence of watermark information at each pixel to achieve localization.} Methods such as WAM \citep{sander2025watermark} and our proposed \name fall under this category. WAM employs a decoder that simultaneously performs pixel-wise watermark presence detection and copyright bit extraction. In contrast, our \name incorporates a dedicated localization module within the decoder, focusing solely on watermark presence detection at each pixel. This approach is more lightweight and easier to optimize. Compared to the first watermark localization paradigm, this method ensures that the local watermarked regions strictly correspond to the areas containing copyright watermark information, enhancing interpretability. Additionally, it guarantees both the robustness of copyright watermark extraction and the robustness of localization.
+
+
+\section{Methodology}
+
+\subsection{Design Principles}
+In general, we have three main objectives: \textbf{local watermark extraction}, \textbf{watermark localization}, and \textbf{local watermark embedding}. Among these, our primary goal is local watermark extraction, which aims to recover the embedded message from images where only a small, spatially local region contains the watermark signal. In practice, we find that achieving high performance on this task naturally necessitates solving the other two problems as well. We now identify three key reasons why traditional watermark models fail under this setting.
+
+\textit{First}, since the decoder is trained exclusively on globally watermarked images and has never encountered cases with only locally embedded watermarks, it fails to perform zero-shot extraction on such inputs. % zero-shot
+\textit{Second}, the non-watermarked portions of an image interfere with the decoder’s extraction process, especially when the watermark occupies a small area, leading to extraction failure. % disturb
+\textit{Third}, because the decoder is optimized for global watermark extraction, the encoder tends to dilute the watermark’s intensity over the entire image. This results in local regions having either insufficient or fragmented watermark strength, thereby exacerbating the extraction challenge.
+
+To address these challenges, we propose \name-D, which introduces a basic mask mechanism during the \textit{decoding stage} to guide the decoder in identifying and focusing on watermark-containing regions. To solve the first issue, we retain the watermark only in the masked regions and set other regions' pixels to zero, training the decoder to extract watermarks from partially watermarked images. For the second issue, we replace the non-masked regions with the original clean image and add a watermark localization module in the decoder to differentiate between watermarked and non-watermarked areas, reducing interference from irrelevant content. These two strategies directly address the first two issues by enabling the decoder to extract watermarks from local regions, while also indirectly mitigating the third issue by guiding the encoder to evenly distribute the watermark under the end-to-end training, thus facilitating the decoder’s extraction process.
+
+To further enhance the encoder’s ability to address the third challenge, we propose \name-ED, which incorporates the mask during the \textit{encoding stage} to explicitly guide watermark placement. In \name-ED, the mask is embedded into the image along with the watermark bits during training. This enables the encoder to learn to actively concentrate the watermark within the selected regions based on the embedded mask, thereby further improving the robustness of local watermarking.
+% We elaborate on the usage scenarios of these two models in more detail in Appendix \ref{sec:app-usage-cases}.
+
+
+\subsection{Training}
+
+The overall end-to-end training pipeline is shown in \Fref{fig:overview}. It consists of four stages: (1) Mask Generation, (2) Watermark Embedding, (3) Watermark Masking, and (4) Watermark Extraction. In the following, we provide a detailed description of each stage.
+
+
+% The Mask Generation stage generates mask for the following stages. The Watermark Embedding stage incorporates a mask to help the encoder $\mathcal{E}$ adaptively embed watermark bits into the masked area. The purpose of the Watermark Masking stage is to use a mask to fuse the watermarked image and the original image to the fused image for mask prediction and further mask one sub-area for watermark extraction. The Watermark Extraction stage includes a decoder which has the ability to both predict watermarked area mask and extract watermark bits.
+
+\begin{figure}[tb!]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/overview.pdf}
+    \vspace{-10pt}
+    \caption{The overall end-to-end training pipeline of \name. (1) In the \textbf{Mask Generation} stage, we generate candidate masks from four predefined types and randomly select one mask $M$ for the subsequent stages. (2) In the \textbf{Watermark Embedding} stage, the encoder $\mathcal{E}$ embeds the watermark bits $W_{gt}$ into the original image $I_{orig}$, optionally using the mask $M$ (for \name-ED), to produce the watermarked image $I_{wm}$. (3) In the \textbf{Watermark Masking} stage, the mask $M$ is used to fuse $I_{orig}$ and $I_{wm}$ (see Eq. \ref{eq:fuse}), resulting in the fused image $I_{fuse}$, which is then subjected to a randomly selected distortion from a predefined distortion pool, yielding the distorted image $I^{'}_{fuse}$. The masked region is then cropped using $M$ to obtain $I_{mask}$. (4) In the \textbf{Watermark Extraction} stage, the decoder $\mathcal{D}$ extracts the predicted mask $M_{pd}$ from $I^{'}_{fuse}$ and the predicted watermark bits $W_{pd}$ from $I_{mask}$.
+    }
+    \label{fig:overview}
+    \vspace{-15pt}
+\end{figure}
+
+
+\paragraph{Mask Generation.}
+
+The mask generation process constructs a pool of candidate masks with diverse types, from which one mask $M$ is randomly selected for each image during training. 
+We follow a similar mask generation strategy as LaMa \citep{suvorov2022resolution} for image inpainting, utilizing four distinct types of masks: Full Mask, Rectangle Mask, Irregular Mask, and Segment Mask. These masks can enhance the model's ability to handle watermark embedding and extraction under diverse conditions from different perspectives:
+\textit{Full Mask} enables the model to embed and extract watermarks across the entire image, serving as a fundamental capability. \textit{Rectangle Mask} focuses on regularly shaped local regions, encouraging the model to operate within confined areas of varying sizes. \textit{Irregular Mask} introduces complex, arbitrarily shaped regions to improve robustness in non-uniform contexts. Lastly, \textit{Segment Mask} targets semantically meaningful areas by leveraging object masks from the MS-COCO dataset \citep{ms-coco}, helping the model generalize to real-world scenarios.
+
+% \subsubsection{Mask Post-processing}
+% After a mask is selected from the pool, it undergoes further post-processing based on the type of encoder mask required. There are two distinct post-processing approaches:
+% \paragraph{Single-bit mask.}
+% In this case, the mask only needs to distinguish between the presence or absence of a watermark, so it consists of a single channel. For the selected mask, there is a certain probability of inverting it. This inversion simulates both inpainting (when the mask covers regions inwardly) and outpainting (after inversion, representing the opposite scenario). After this potential inversion, the same mask is directly assigned to the encoder mask $M_{enc}$, the watermark mask $M_{wm}$, and the extraction mask $M_{ext}$.
+
+% \paragraph{Multi-bit mask.}
+% Here, a more fine-grained representation is needed, with the mask comprising multiple channels. These extra channels encode information about different watermark regions. For a multi-bit mask, different strategies are applied depending on the mask type. For the Full Mask, a single color (i.e., a specific mask bit combination) is randomly selected to fill the entire mask. For both the Irregular Mask and the Segment Mask, two distinct colors are randomly chosen to fill the two regions (denoted as 1 and 0) of the selected mask. In particular, we aim to enable the model to differentiate among more than two distinct watermark regions when present. To this end, the Rectangle Mask is treated specially: during training, 1-3 rectangular regions are randomly generated, and 1-3 different colors are randomly assigned to these regions, with the constraint that each rectangular region does not overlap with any other. The filled mask is directly used as $M_{enc}$. For the watermark mask $M_{wm}$, $M_{enc}$ is converted into a single-bit mask that only indicates the presence of a watermark, without fine-grained differentiation. Finally, the extraction mask $M_{ext}$ is generated by randomly selecting one fine-grained watermark region from $M_{enc}$ for subsequent watermark extraction.
+
+
+% \subsection{Model Architecture}
+
+% \paragraph{Design Principles.}
+
+% \paragraph{Watermark Encoder.}
+
+% Our watermark encoder comprises two components: intermediate features generator and watermarked image generator.
+
+% \paragraph{Watermark Decoder.}
+
+% Our watermark decoder comprises three components: intermediate features extractor, mask extractor and message extractor.
+
+\paragraph{Watermark Embedding.}
+
+% We describe how we embed both the watermark bits $W_{gt}$ and the mask $M$ into the original image $I_{orig}$.
+% First, we randomly sample watermark bits $W_{gt} \in \{0,1\}$ with the length of $l$. Then we use a CNN, which consists of a linear layer and several Conv-Norm-Relu layers to convert $W_{gt}$ to the feature $f$, with the shape of $(C_{f},H,W)$, where $C_{f}$ is the channels of $f$, $H$ and $W$ are the original image's height and width. Specifically, $W_{gt}$ is first processed by the linear layer to the shape of $(1,l,l)$, after which is interpolated to an expanded tensor with the shape of $(1,H,W)$. Then the Conv-Norm-Relu layers convert the expanded tensor to the feature $f$. We concatenate $I_{orig}$, $f$ and $M$ together at the channel dimension to a tensor with the shape of $(C_{I}+C_{f}+C_{M},H,W)$, where $C_{I}$ and $C_{M}$ are the channels of $I_{orig}$ and $M$. Afterwards, the concatenated tensor will be processed by a U-Net \citep{kirillov2023segment} to get the encoded image $I_{enc}$. To acquire the final watermarked image $I_{wm}$, we use a Just-Noticeable-Difference (JND) \citep{wu2017enhanced} module to modulate the watermark signal:
+% \begin{equation}
+%     I_{wm} = I_{orig} + \mu \times JND(I_{enc}-I_{orig}).
+% \end{equation}
+
+% It is worth noting that the encoder mask $M$ is optional, which means we can drop this mask during training to focus on the whole image watermark embedding. We will explore the different usage scenarios for the two model versions trained with and without $M$ (we call \name-ED and \name-D) in \Sref{sec:usage-cases}.
+
+% We describe the process of embedding both the watermark bits $W_{gt}$ and the optional mask $M$ into the original image $I_{orig}$. The process begins by randomly sampling binary watermark bits $W_{gt} \in \{0,1\}$ of length $l$. These bits are then transformed into a feature map $f$ with shape $(C_f, H, W)$ using a lightweight CNN, where $C_f$ represents the number of channels in the feature map. The CNN consists of a linear layer followed by several Conv-Norm-ReLU (CNR) blocks. Specifically, the linear layer maps the watermark bits $W_{gt}$ to a tensor of shape $(1, l, l)$, which is then bilinearly interpolated to match the spatial dimensions of the input image, resulting in a tensor of shape $(1, H, W)$. This interpolated tensor is subsequently processed by the CNR blocks to produce the feature map $f$.
+
+We describe the process of embedding both the watermark bits $W_{gt}$ and the optional mask $M$ into the original image $I_{orig}$. We first randomly sample binary watermark bits $W_{gt} \in {0,1}$ of length $l$, which are transformed into a feature map $f \in \mathbb{R}^{C_f \times H \times W}$ using a lightweight CNN, where $C_f$ is the number of channels in $f$, and $H$ and $W$ denote the height and width of $I_{orig}$, respectively. This CNN consists of a linear layer that maps $W_{gt}$ to a tensor of shape $(1, l, l)$, followed by bilinear interpolation to $(1, H, W)$ and several Conv-Norm-ReLU (CNR) blocks that produce the final feature map $f$.
+
+% To embed the watermark, we begin by concatenating the original image $I_{orig}$ with the watermark feature $f$ along the channel dimension. For the \name-D variant, no further concatenation is performed, resulting in a tensor of shape $(3 + C_f, H, W)$ that encourages global watermark embedding. In contrast, the \name-ED variant additionally concatenates the mask $M$, yielding a tensor of shape $(3 + C_f + 1, H, W)$. The inclusion of $M$ serves to guide the model toward localized embedding by indicating regions of interest during training.
+
+To embed the watermark, we concatenate the original image $I_{orig}$ with the watermark feature $f$ along the channel dimension. For the \name-D, this results in a tensor of shape $(3 + C_f, H, W)$, promoting global watermark embedding. For the \name-ED, the optional mask $M$ is further concatenated, yielding a tensor of shape $(3 + C_f + 1, H, W)$. The mask guides the model to focus on the selected regions during training, enabling local embedding within those specified areas.
+
+The concatenated tensor is then passed through a U-Net \citep{kirillov2023segment} to generate an intermediate encoded image $I_{enc}$. To obtain the final watermarked image $I_{wm}$, we apply a Just-Noticeable-Difference (JND) module \citep{wu2017enhanced}, which modulates the embedding signal based on human visual sensitivity to enhance the perceptual quality:
+\begin{equation}
+I_{wm} = I_{orig} + \mu \times \mathrm{JND}(I_{orig}) \times (I_{enc} - I_{orig}),
+\end{equation}
+where $\mu$ is the JND scaling factor to control the watermark strength. We explore several strategies to improve the visual quality of the watermarked image and find that JND modulation consistently delivers the best performance (see Appendix \ref{sec:app-diff-wm-res} for details).
+
+\paragraph{Watermark Masking.}
+We describe how the mask $M$ is used to process the watermarked image $I_{wm}$ for subsequent mask prediction and watermark extraction by the decoder.  
+First, we generate a fused image $I_{fuse}$ by combining $I_{wm}$ and the original image $I_{orig}$, where the unmasked regions are replaced with the corresponding pixels from $I_{orig}$:
+\begin{equation} \label{eq:fuse}
+    I_{fuse} = I_{wm} \odot M + I_{orig} \odot (1 - M).
+\end{equation}
+Next, a randomly selected distortion from a predefined distortion pool is applied to $I_{fuse}$, producing an augmented image $I^{\prime}_{fuse}$. This step follows a common practice in traditional watermarking methods to improve robustness against various transformations.
+Finally, we use the mask $M$ once more to isolate the watermarked regions of $I^{\prime}_{fuse}$, setting all other pixels to zero to obtain the input $I_{mask}$ for watermark extraction:
+\begin{equation}
+    I_{mask} = I^{\prime}_{fuse} \odot M.
+\end{equation}
+
+
+\paragraph{Watermark Extraction.}
+We describe how the decoder $\mathcal{D}$ extracts the predicted mask from $I^{\prime}_{fuse}$ and recovers the watermark bits from $I_{mask}$. To achieve these two objectives, $\mathcal{D}$ consists of two dedicated modules: a U\textsuperscript{2}-Net \citep{qin2020u2} for mask prediction, and a U-Net \citep{ronneberger2015u} followed by a CNN for watermark extraction.
+Specifically, the U\textsuperscript{2}-Net takes $I^{\prime}_{fuse}$ as input and predicts a mask $M_{pd}$. Meanwhile, the U-Net processes $I_{mask}$ to produce an intermediate feature $f^{\prime}$ with shape $(C_f, H, W)$, which is then passed through a CNN to obtain the predicted watermark bits $W_{pd}$.
+Unlike the CNN used in the encoder $\mathcal{E}$, the CNN in the decoder $\mathcal{D}$ first applies several Conv–Norm–ReLU layers to further extract features from $f^{\prime}$. The resulting features are then interpolated to a fixed shape of $(1, l, l)$ and subsequently transformed by linear layers into a bit sequence of length $l$, yielding the final watermark prediction $W_{pd}$.
+
+\paragraph{Training Objectives.}
+
+For all loss functions, we use Mean Squared Error (MSE). Specifically, the encoder loss is defined as:
+\begin{equation}
+    \mathcal{L}_{\text{enc}} = \mathcal{L}_{\text{MSE}}(I_{wm}, I_{orig}).
+\end{equation}
+Note that we impose constraints only in the pixel space, as we find that this setup, combined with JND modulation, already achieves high visual quality. Introducing constraints in the feature space or using GAN-based losses would negatively impact the overall performance, as discussed in Appendix \ref{sec:app-diff-wm-res}.
+The decoder loss is formulated as:
+\begin{equation}
+\begin{aligned}
+    \mathcal{L}_{\text{dec}} = &\ \mathcal{L}_{\text{MSE}}(W_{pd}, W_{gt}) + \alpha\mathcal{L}_{\text{MSE}}(M_{pd}, M),
+\end{aligned}
+\end{equation}
+where $\alpha$ is a factor controlling the weight of the mask loss. The overall objective function is:
+\begin{equation}
+    \mathcal{L}_{\text{total}} = \beta_{\text{enc}}\cdot\mathcal{L}_{\text{enc}} + \beta_{\text{dec}}\cdot\mathcal{L}_{\text{dec}},
+\end{equation}
+where $\beta_{\text{enc}}$ and $\beta_{\text{dec}}$ are the weights for the encoder and decoder losses, respectively.
+Compared to conventional watermarking methods, our approach introduces only a mask loss at the decoder stage. As a result, it retains a simple yet effective objective, making it easy to extend.
+
+
+% \begin{equation}
+%     \mathcal{L}_{dec} = \text{MSE}(m_{pred}, m_{gt}) + \alpha_{tp}\text{MSE}(m_{pred}, m_{gt}) + \alpha_{mask}\text{MSE}(m_{pred}, m_{gt})
+% \end{equation}
+
+\subsection{Inference}
+
+\begin{wrapfigure}{r}{0.5\textwidth}
+    \centering
+    \includegraphics[scale=0.43]{figures/decoding.pdf}
+    \vspace{-8pt}
+    \caption{Watermark localization and extraction process in our decoder during inference.}
+    \label{fig:decoding}
+    \vspace{-5pt}
+\end{wrapfigure}
+
+The inference process consists of three main stages: watermark embedding, localization, and extraction. Embedding is performed by the encoder.
+In \name-D, the encoder embeds the watermark bits across the entire image.
+In \name-ED, users provide both the watermark bits and a mask, allowing the encoder to embed the watermark into specific regions.
+Localization and extraction are performed by the decoder. As shown in \Fref{fig:decoding}, unlike conventional global extraction methods, our approach first uses the decoder’s localization module to identify watermark-containing regions. The rest of the image is masked out by setting non-watermarked areas to zero, reducing noise during extraction. The watermark is then recovered from the retained regions. As discussed in \Sref{sec:more-analysis}, this strategy improves extraction robustness, especially when only small regions remain watermarked.
+
+
+\subsection{Usage Scenarios} \label{sec:usage-cases}
+
+This section outlines the usage scenarios of \name-D and \name-ED, which are tailored to different protection requirements. \textbf{\name-D} is designed for full-image protection. It enables reliable watermark extraction even when parts of the image are tampered with, making it suitable for scenarios that demand global content integrity and tamper detection, such as copyright enforcement or image provenance verification.
+\textbf{\name-ED}, on the other hand, focuses on protecting specific regions of interest, such as faces, logos, or sensitive content. It allows targeted verification or tracing if these regions are reused or misappropriated, without introducing watermarks across the entire image. This strategy not only supports privacy-aware or content-specific protection, but also tends to provide better robustness within the marked regions.
+
+
+\section{Experiments}
+
+\subsection{Implementation Details} \label{sec:implementation-details}
+
+\paragraph{Training.}
+For all experiments, we train \name on 83k images from the MS-COCO 2014 training set \citep{ms-coco} and the training details are provided in Appendix \ref{sec:app-training-details}.
+% All images are resized and center-cropped to $256 \times 256$. Training is conducted for 100k steps with a batch size of 16 on a single NVIDIA A6000 GPU. We use the AdamW optimizer with a learning rate of \(1 \times 10^{-4}\), and apply a cosine learning rate scheduler with 2k warm-up steps.
+% We adopt an easy-to-hard training strategy inspired by TrustMark \citep{bui2023trustmark}. During the first 0.5k steps, the mask is set to full (i.e., all ones) and no distortion is applied. From step 0.5k to 1k, we introduce all types of masks. After 1k steps, distortions are added. The encoder loss weight $\beta_{enc}$ is fixed at 1, while the decoder loss weight $\beta_{dec}$ is initially set to 20 and linearly decayed to 0.2 over the first 5k steps. The mask loss weight $\alpha$ is set to 0.5. The JND module in the encoder is introduced and tuned starting from step 5k, with the scaling factor $\mu$ set to 1. The details of the distortion pool used during training are provided in Appendix \ref{sec:app-training}.
+
+\paragraph{Evaluation.}
+To ensure fair comparison, we fix the image resolution to $512 \times 512$. For baseline methods that do not support this resolution, we follow the resolution scaling strategy from TrustMark \citep{bui2023trustmark} to interpolate the watermark strength (see Appendix \ref{sec:app-resolution-scaling}), which has been shown to preserve watermarking performance. To ensure comparable visual fidelity across variants, we set the JND scaling factor $\mu$ to 1.3 for \name-D and 1.75 for \name-ED.
+For robustness evaluation, we separately assess \textit{valuemetric} and \textit{geometric} distortions. For valuemetric robustness, we randomly sample from a set of ten common distortions, including JPEG Compression, Gaussian Filter, Gaussian Noise, Median Filter, Salt\&Pepper Noise, Resize, Brightness, Contrast, Hue, and Saturation. For geometric robustness, we randomly sample from three typical transformations: Rotation, Perspective, and Horizontal Flip.  
+These distortions collectively cover the vast majority of real-world transformations that watermarked images are likely to encounter in practical scenarios.  
+Detailed parameter settings for each distortion are provided in Appendix \ref{sec:app-eval-distortions}. We also evaluate robustness under each specific distortion individually and the detailed results are presented in Appendix \ref{sec:distortion-specific}.
+
+
+\subsection{Global and Local Watermarking Comparison} \label{sec:cmp-wm-methods}
+
+\paragraph{Settings.}
+% We compare \name against 7 recent open-source watermarking methods with state-of-the-art performance. Among them, StegaStamp \citep{tancik2020stegastamp}, SepMark \citep{wu2023sepmark}, TrustMark \citep{bui2023trustmark}, EditGuard \citep{zhang2024editguard}, Robust-Wide \citep{hu2024robust}, and VINE \citep{lu2024robust} are designed for global watermarking, while WAM \citep{sander2025watermark} is a dedicated method for local watermarking.
+% For EditGuard, we evaluate two publicly available variants: the clean version (EditGuard-C), trained without noise augmentation, and the degraded version (EditGuard-D), trained with distortions. For VINE, we use the more robust variant, VINE-R.
+
+% For global watermarking evaluation, we randomly select 1k images from the MS-COCO 2014 validation set. We use PSNR and SSIM to assess the visual quality of the watermarked images, and Bit Accuracy to evaluate the watermark extraction performance.
+% For local watermarking evaluation, we use the 41k images in the MS-COCO 2014 validation set and divide them into subsets based on the ratio of masked area to evaluate local watermarking performance under different region sizes (see Appendix \ref{sec:app-eval} for details).
+% By default, \name embeds 32 bits for fair comparison with WAM, which is generally sufficient for local watermarking. Unlike WAM, however, \name is not limited to 32 bits; see \Sref{sec:more-analysis} for results with varying bit lengths.
+
+% For the baseline methods and our \name-D, we embed watermark bits across the entire image and then replace the unmasked regions with the corresponding original pixels to obtain the final local watermarked image.  
+% In contrast, our \name-ED leverages the mask to embed watermark bits only within the masked region, and similarly replaces the unmasked areas with original pixels, ensuring that the resulting image contains localized watermarks restricted to the target area.
+
+We compare \name with seven recent open-source watermarking methods, including both global (e.g., StegaStamp \citep{tancik2020stegastamp}, SepMark \citep{wu2023sepmark}, TrustMark \citep{bui2023trustmark}, EditGuard \citep{zhang2024editguard}, Robust-Wide \citep{hu2024robust}, VINE \citep{lu2024robust}) and local (WAM \citep{sander2025watermark}) approaches. We use the clean (EditGuard-C) and degraded (EditGuard-D) variants of EditGuard, and the robust version (VINE-R) of VINE. For global watermarking, we evaluate on 1k images from the MS-COCO 2014 validation set using PSNR, SSIM, and Bit Accuracy, where PSNR and SSIM measure the visual quality of watermarked images, and Bit Accuracy evaluates watermark extraction performance. For local watermarking, we use all 41k validation images and evaluate Bit Accuracy under different watermarked area ratios. By default, \name embeds 32 bits for fair comparison with WAM, though \name supports flexible bit lengths (see \Sref{sec:more-analysis}). See Appendix~\ref{sec:app-eval-global-local-wm} for more implementation details and evaluation settings.
+
+\paragraph{Global Watermarking Results.}
+The global watermarking results for all methods are summarized in \Tref{tab:global-wm-res}.  
+First, both \name-D and \name-ED achieve high visual fidelity, with PSNR scores above 39.5 and SSIM scores exceeding 0.98. These results outperform WAM and are only marginally lower than TrustMark and Robust-Wide.
+More importantly, under this high-fidelity setting, both variants of \name still maintain near 100\% bit accuracy, even under various valuemetric and geometric distortions. This demonstrates significantly better robustness compared to both global and local watermarking baselines. Notably, geometric distortions, which often break existing global watermarking methods, are effectively handled by our robust and reliable \name framework.
+
+
+\begin{table}[htb!]
+\centering
+\vspace{-3pt}
+\caption{Comparison with baseline watermarking methods in terms of global watermarking. The \textbf{best} and the \underline{second} best results are highlighted in bold and underlined, respectively.}
+\label{tab:global-wm-res}
+\scalebox{0.85}{
+\begin{tabular}{ccccccc}
+\toprule
+ &  &  &  &  & \multicolumn{2}{c}{Distortions} \\ \cmidrule(l){6-7}
+\multirow{-2}{*}{Method} & \multirow{-2}{*}{Bit Length} & \multirow{-2}{*}{PSNR $\uparrow$} & \multirow{-2}{*}{SSIM $\uparrow$} & \multirow{-2}{*}{No Distortion $\uparrow$} & Valuemetric $\uparrow$ & Geometric $\uparrow$ \\
+\midrule
+\multicolumn{7}{c}{\textit{Global Watermarking Methods}} \\
+\midrule
+StegaStamp \citep{tancik2020stegastamp} & 100 & 28.87 & 0.9019 & 0.9990 & 0.9976 & 0.6646 \\
+SepMark \citep{wu2023sepmark} & 30 & 35.73 & 0.9876 & 0.9957 & 0.9643 & 0.5086 \\
+TrustMark \citep{bui2023trustmark} & 100 & \underline{41.19} & \underline{0.9922} & 0.9996 & 0.9955 & 0.7868 \\
+EditGuard-C \citep{zhang2024editguard} & 64 & 37.27 & 0.9332 & 0.9991 & 0.5482 & 0.4925 \\
+EditGuard-D \citep{zhang2024editguard} & 64 & 32.30 & 0.8199 & \underline{0.9999} & 0.5444 & 0.4975 \\
+Robust-Wide \citep{hu2024robust} & 64 & \textbf{41.58} & \textbf{0.9923} & \textbf{1.0000} & 0.9944 & 0.4951 \\
+VINE \citep{lu2024robust} & 100 & 36.04 & 0.9874 & 0.9997 & \underline{0.9986} & 0.5012 \\
+\midrule
+\multicolumn{7}{c}{\textit{Local Watermarking Methods}} \\
+\midrule
+WAM \citep{sander2025watermark} & 32 & 39.32 & 0.9791 & \textbf{1.0000} & \underline{0.9986} & 0.8979 \\
+\name-D (Ours) & 32 & 39.55 & 0.9814 & \textbf{1.0000} & \textbf{1.0000} & \underline{0.9998} \\
+\name-ED (Ours) & 32 & 39.52 & 0.9828 & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} \\
+\bottomrule
+\end{tabular}
+}
+\vspace{-3pt}
+\end{table}
+
+\paragraph{Local Watermarking Results.}
+The local watermarking results for all methods are presented in \Fref{fig:local-wm-res}.
+Global watermarking methods suffer a significant drop in extraction accuracy as the watermarked region shrinks, revealing their weakness in local watermarking tasks. In contrast, both WAM and \name maintain high accuracy even with small watermarked areas, and \name consistently outperforms WAM, especially under distortions, demonstrating greater robustness. Between our variants, \name-ED performs better when the watermarked area is small, with the performance gap narrowing as the watermarked area increases.
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/mask_ratio_accuracy_white_bg_merged.pdf}
+    \vspace{-5pt}
+    \caption{Watermark extraction performance of different methods under different ratios of watermarked areas. The intervals of ratios are: 1-5\%, 5-10\%, ..., 95-99\%, 99-100\%. We select the average value for each interval's ratios to stand for the interval (e.g., 3\% for 1-5\%).}
+    \label{fig:local-wm-res}
+    \vspace{-10pt}
+\end{figure}
+
+\paragraph{Visualized Results.}
+The visualized watermark patterns embedded by \name-D and \name-ED are shown in \Fref{fig:global-local-wm-vis} in Appendix \ref{sec:app-wm-emb-vis}.
+
+% \begin{figure}[htb!]
+%     \centering
+%     \includegraphics[width=0.8\linewidth]{figures/global_local_wm_vis.pdf}
+%     \caption{Visualization results of global watermark embedding using \name-D and local watermark embedding using \name-ED.}
+%     \label{fig:global-local-wm-vis}
+% \end{figure}
+
+\subsection{Watermark Localization Comparison}
+
+\paragraph{Settings.}
+We further compare \name with EditGuard \citep{zhang2024editguard} and WAM \citep{sander2025watermark}, two methods with watermark localization capabilities. Localization performance is evaluated using the local watermarking dataset described in \Sref{sec:cmp-wm-methods}, with Intersection-over-Union (IoU) metrics computed between the predicted and ground-truth regions for both the watermarked and unwatermarked areas.
+
+\paragraph{Results.}
+The localization results of different methods are presented in \Fref{fig:localization-res}.
+First, \name consistently achieves the best localization performance across nearly all watermark ratios and distortion conditions, with WAM showing a noticeable performance gap and EditGuard performing significantly worse.
+Second, \name-ED outperforms \name-D in localizing small regions, whether watermarked or unwatermarked, especially under distortion conditions.
+Interestingly, EditGuard-C shows an unusual rise in localization performance for unwatermarked regions as the watermark area increases under non-distorted conditions, a behavior not observed in EditGuard-D, possibly due to overfitting from being trained solely on clean data.
+% The visualized localization results of different methods are shown in \Fref{fig:loc-vis}, with additional results provided in Appendix \ref{sec:app-more-loc-vis}.
+The visualized localization results of different methods are provided in Appendix \ref{sec:app-more-loc-vis}.
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/mask_ratio_iou_white_bg_merged.pdf}
+    \vspace{-10pt}
+    \caption{Localization performance of different methods under different ratios of watermarked areas.}
+    \label{fig:localization-res}
+    \vspace{-10pt}
+\end{figure}
+
+% \begin{figure}[tb!]
+%     \centering
+%     \includegraphics[width=0.9\linewidth]{figures/loc_vis.pdf}
+%     \caption{Visualization results of watermark localization using different methods. The inpainting and outpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+%     \label{fig:loc-vis}
+%     \vspace{-10pt}
+% \end{figure}
+
+% \paragraph{Further Comparison with WAM.}
+
+\subsection{Performance Comparisons of Embedding Multiple Watermarks}
+
+\paragraph{Settings.}
+% We compare the performance of our \name-ED with WAM in a multi-watermark embedding setting. Following WAM's setup, we embed different watermarks into 1–5 non-overlapping square-masked regions to evaluate performance as the number of embedded watermarks increases. These masks are placed at the center, top-left, top-right, bottom-left, and bottom-right positions, forming a checkerboard-like pattern when all five regions are used (see Appendix \ref{sec:app-multi-wm-vis}).  
+% Unlike WAM, which assigns 10\% of the image area to each mask, we limit each mask to just 5\%, making the task significantly more challenging. For each watermark count from 1 to 5, we randomly sample 400 images from the MS-COCO 2014 validation set for evaluation. Performance is assessed using the average watermark extraction accuracy across multiple embedded watermarks and the mean IoU of the predicted watermark regions. For our \name-ED model, we apply OpenCV’s \texttt{cv2.connectedComponents} function to segment the extracted mask into disjoint regions, allowing independent watermark extraction from each region.
+
+We further compare \name-ED with WAM \citep{sander2025watermark} under a multi-watermark setting by embedding up to five distinct watermarks into separate masked regions. The evaluation considers extraction accuracy and localization performance under a stricter masking constraint (5\% area per region). We report the average watermark extraction accuracy across all embedded watermarks and the mean IoU of the predicted watermark regions. Detailed setup is provided in Appendix \ref{sec:app-multi-wm-setup}.
+
+\paragraph{Results.}
+\Fref{fig:multi-wm-res} presents the comparison results.  
+First, our \name-ED consistently outperforms WAM in both watermark extraction and localization, across all tested numbers of embedded watermarks and under various distortion conditions.  
+Second, despite being trained solely with single-watermark supervision, \name-ED generalizes well to multi-watermark settings, demonstrating strong scalability.  
+However, under geometric distortions, \name-ED's extraction accuracy degrades as the number of embedded watermarks increases. This is mainly due to spatial transformations (particularly rotation) shrinking the watermark regions in the image corners, reducing the effective area available for extraction (see \Fref{fig:multi-wm-vis} in Appendix \ref{sec:app-multi-wm-vis}).
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/multi_masks_comparison.pdf}
+    \vspace{-10pt}
+    \caption{Performance comparison of watermark extraction and localization when embedding multiple watermarks. The bar colors transition from light to dark from left to right, representing the embedding of 1 to 5 different bit strings in a single image.}
+    \label{fig:multi-wm-res}
+    \vspace{-10pt}
+\end{figure}
+
+
+\subsection{More Analysis} \label{sec:more-analysis}
+
+\paragraph{Scalability to Different Watermark Bit Lengths.}
+While WAM is constrained to 32-bit watermarks, our \name readily scales to longer bit lengths. Detailed results are provided in \Fref{fig:bit-length-res} in Appendix~\ref{sec:app-diff-wm-bits}. \name maintains high extraction accuracy across various bit lengths. Even at 64 bits, the accuracy experiences only a slight drop and still outperforms WAM at 32 bits. While the accuracy decline becomes more noticeable at 128 bits, \name consistently surpasses WAM under both no distortion and valuemetric distortion conditions. The only exception arises under geometric distortion, where a performance gap emerges when the watermarked region covers between 5\% and 75\%. These results underscore the scalability and optimization-friendly design of our method, emphasizing its practical advantages.
+
+
+% \paragraph{Effects of Different Visual Quality Enhancement Methods.}
+
+% Our experiments demonstrate that using only an MSE loss in the pixel space to constrain the difference between the watermarked and original images (referred to as the Base version) already yields high PSNR and SSIM scores. However, despite the favorable metrics, the resulting images often contain visible artifacts that may compromise perceived visual quality. To address this issue, we investigate several enhancement strategies: (1) incorporating a GAN \citep{isola2017image} loss, (2) adding a perceptual constraint via LPIPS \citep{zhang2018unreasonable} loss in the feature space, and (3) modulating the watermark signal using a Just Noticeable Difference (JND) \citep{wu2017enhanced} module. We conduct experiments on the \name-D variant, but the findings similarly hold for \name-ED. 
+
+% We find that when the weights of the GAN and LPIPS losses are small, they are insufficient to suppress artifacts effectively (see \Fref{fig:diff-wm-vis} in Appendix \ref{sec:app-diff-wm-res} for visualized results). Increasing these weights helps reduce artifacts but negatively impacts the performance of local watermark extraction and localization (see \Fref{fig:vis-methods-cmp} in Appendix \ref{sec:app-diff-wm-res} for detailed results). In contrast, applying JND-based modulation proves more effective: it significantly reduces visible artifacts while maintaining performance comparable to the Base version.
+% These findings suggest that, unlike global perceptual losses such as GAN or LPIPS, JND offers a more adaptive and content-aware modulation strategy. It effectively suppresses visual artifacts while preserving the watermark’s integrity, making it a practical choice for visual quality enhancement.
+
+% \begin{figure}[tb!]
+%     \centering
+%     \includegraphics[width=0.9\linewidth]{figures/diff_wm_vis.pdf}
+%     \caption{Visualization results of watermark using different visual quality enhancement methods. The residual image is acquired by $10 \times |I_{wm}-I_{orig}|$ for observation. Zoom in to see more details. The numbers in parentheses indicate the corresponding loss weights. For example, GAN (0.001) means the GAN loss is assigned a weight of 0.001 in the total loss function, i.e., \( \mathcal{L}_{\text{total}} = \beta_{enc}\mathcal{L}_{\text{enc}} + \beta_{dec}\mathcal{L}_{\text{dec}} + 0.001\mathcal{L}_{\text{GAN}} \), and LPIPS (0.01) indicates that the LPIPS loss is weighted by 0.01, i.e., \( \mathcal{L}_{\text{enc}} = \mathcal{L}_{\text{MSE}}(I_{\text{wm}}, I_{\text{orig}}) + 0.01\mathcal{L}_{\text{LPIPS}} \). To ensure a fair comparison, we adjust either the strength of the added watermark residual or the JND modulation coefficient to maintain comparable PSNR and SSIM across different settings.}
+%     \label{fig:diff-wm-vis}
+% \end{figure}
+
+
+\paragraph{Enhancing Robustness against Adaptive Attacks via Fast Fine-tuning.}
+
+% Although \name is trained with a broad set of common valuemetric and geometric distortions, it is impractical to account for all possible types of distortions during training. Fortunately, the flexibility of our framework allows users to easily perform task-specific enhancement and fine-tuning based on their particular needs.
+% As a demonstration, we target a recently popular class of VAE-based adaptive attacks \citep{kingma2014auto}, which use variational autoencoders to reconstruct images and potentially erase embedded watermark signals. Specifically, we expand the distortion pool during fine-tuning by incorporating VAE modules from Stable Diffusion v1-4 \citep{rombach2022high}, Bmshj18 \citep{ballé2018variational}, and Cheng20 \citep{cheng2020learned}. The training details are provided in Appendix \ref{sec:app-training}.
+
+% We find that fine-tuning for 20k steps on a single A6000 GPU, approximately 5 hours, is sufficient to achieve strong performance. As shown in \Fref{fig:vae-ft-res}, the fine-tuned \name exhibits significantly enhanced robustness against VAE-based attacks, clearly outperforming existing baselines. We also observe a slight drop in robustness against other types of distortions. Nevertheless, \name still maintains superior performance compared to existing methods overall. This highlights the adaptability of our approach, enabling users to make informed trade-offs based on their specific requirements.
+
+While \name is trained on a broad range of common distortions, it is impractical to cover all possible scenarios. Fortunately, our framework supports task-specific fine-tuning, allowing it to adapt to new and emerging threats.
+As a demonstration, we consider adaptive attacks based on variational autoencoders (VAEs) \citep{kingma2014auto}, which reconstruct images and may inadvertently remove watermark signals. To counter this, we expand the distortion pool during fine-tuning by incorporating VAE modules from Stable Diffusion v1-4 \citep{rombach2022high}, Bmshj18 \citep{ballé2018variational}, and Cheng20 \citep{cheng2020learned}. Training details are provided in Appendix \ref{sec:app-training-details}.
+Fine-tuning for 20k steps on a single A6000 GPU ($\sim$5 hours) significantly improves robustness against these attacks, as shown in \Fref{fig:vae-ft-res} in Appendix \ref{sec:app-vae-ft}, outperforming existing baselines. While there is a slight drop in robustness to other distortions, \name still maintains strong overall performance. These results demonstrate the adaptability of our approach to specific threats.
+
+
+\paragraph{Importance of Localization before Extracting Local Watermarks.}
+
+% We evaluate watermark extraction performance using three types of masks during decoding: a full mask, a predicted mask, and a ground-truth mask. With the full mask, the entire image is passed to the decoder for extraction. The predicted mask retains only the regions identified as containing the watermark, setting the pixel values of all other regions to zero. The ground-truth mask isolates the actual watermark-containing regions based on annotation.
+% As shown in \Fref{fig:dec-mask-types}, when the watermark is embedded in small, localized regions, using the full mask leads to significantly lower extraction accuracy. In contrast, the predicted mask yields a notable improvement, and the ground-truth mask further boosts performance. These results indicate that removing irrelevant image content helps reduce interference, thereby enhancing local watermark extraction. They also underscore the importance of performing localization prior to extraction in scenarios involving spatially localized watermarks.
+
+We evaluate watermark extraction performance using three masking strategies when processing the watermarked image for extraction: (1) a full mask, which uses the entire image; (2) a predicted mask, which focuses on regions predicted to contain the watermark; and (3) a ground-truth mask, which focuses on the actual watermark-embedded regions. As shown in \Fref{fig:dec-mask-types} in Appendix \ref{sec:app-loc-ext}, when watermarks are embedded in small regions, using the full mask significantly reduces accuracy. In contrast, the predicted and ground-truth masks progressively improve performance. This highlights the importance of localizing watermarked regions before extraction to reduce interference from irrelevant content.
+
+
+% \paragraph{Video.}
+
+% mask > temporal
+% wm > spatial
+% \paragraph{Training Steps Comparison.}
+
+\paragraph{Computation Overhead Evaluation.}
+
+% We compare the training and inference costs of \name with EditGuard and WAM, both of which support watermark extraction and localization. The results are summarized in \Tref{tab:compute-res}.
+% First, in terms of model size, \name has fewer parameters than WAM, with the encoder and decoder having comparable sizes. In contrast, WAM allocates most of its parameters to the decoder, as its decoding task is inherently more complex.
+% Second, regarding training overhead, \name is significantly more efficient than WAM. Measured in TFLOPs, the training cost of \name is approximately 1/15 that of WAM. Although EditGuard does not report explicit training overhead, it is noteworthy that even without incorporating strong distortions for robustness during training, its total data consumption (steps$\times$batch) already amounts to 60\% of ours.
+% Finally, fewer parameters do not necessarily imply lower inference overhead, as the way images are processed also plays a key role. For instance, EditGuard embeds both localization and copyright watermarks, which substantially increases memory usage and inference time. In contrast, \name and WAM incur much lower latency and have similar memory consumption.
+
+We compare training and inference costs of \name with EditGuard \citep{zhang2024editguard} and WAM \citep{sander2025watermark}, both supporting watermark extraction and localization, summarized in \Tref{tab:compute-res}.
+\name has fewer parameters than WAM, with similar encoder and decoder sizes; WAM allocates most parameters to the decoder due to its more complex task.
+In training, \name requires only about 1/15 of WAM’s TFLOPs. EditGuard doesn’t report training cost, but its data consumption (steps$\times$batch) already reaches 60\% of \name’s, despite using fewer strong distortions for robustness.
+Fewer parameters don’t always mean lower inference overhead, as different image processing methods affect memory and speed. Although EditGuard has the fewest parameters, it uses more memory and runs slower due to embedding both localization and copyright watermarks. In contrast, \name and WAM have lower latency with similar memory use.
+
+\begin{table}[htb!]
+\centering
+\vspace{-2pt}
+\caption{Training and inference costs of different methods. The inference time is evaluated on a single A6000 with a batch size of 1 by averaging the total processing time over 1000 images.}
+\label{tab:compute-res}
+\scalebox{0.6}{
+\begin{tabular}{cccccccccccccc}
+\toprule
+ & \multicolumn{3}{c}{\# Params (M)} & \multicolumn{6}{c}{Train} & \multicolumn{4}{c}{Inference} \\ \cmidrule(l){2-4} \cmidrule(l){5-10} \cmidrule(l){11-14}
+\multirow{-2}{*}{Method} & Enc & Dec & Total & Steps & Batch & GPU & Time & TFLOPs & Memory & Enc Time & Dec Time & Total Time & Memory \\ \midrule
+EditGuard \citep{zhang2024editguard} & 3.6 & 2.6 & 6.2 & 250K & 4 & - & - & - & - & 0.074 s & 0.080 s & 0.154 s & 2.15 GB \\
+WAM \citep{sander2025watermark} & 1.1 & 96.0 & 97.1 & 3,680K & 16 & 8 V100 & 90 h & $1.13 \times 10^{16}$ & - & 0.015 s & 0.017 s & 0.032 s & 2.33 GB \\
+\name (Ours) & 31.1 & 32.2 & 63.3 & 100K & 16 & 1 A6000 & 20 h & $7.74 \times 10^{14}$ & 25.84 GB & 0.009 s & 0.022 s & 0.031 s & 2.21 GB \\
+\bottomrule
+\end{tabular}
+}
+\vspace{-10pt}
+\end{table}
+
+
+\section{Conclusion}
+
+% We propose \name, a simple, efficient and flexible image watermarking framework that supports both global and local embedding, extraction, and localization. By incorporating a masking mechanism into the classical \textit{encoder-distortion layer-decoder} paradigm, \name enables robust watermark extraction, especially in local regions. Experiments show that \name achieves state-of-the-art performance with high visual quality and low computational cost. We hope it serves as a strong baseline for future research in this field.
+In this paper, we propose \name, a simple and efficient framework for both global and local image watermarking. Its core design introduces masks in encoding and decoding stages to guide the encoder and decoder to learn local embedding and extraction. Extensive experiments demonstrate \name’s superior performance in local watermark extraction and localization, along with high efficiency and adaptability. We hope our simple design can inspire future research to further enhance the practicality and functionality of watermarking models.
+
+\subsubsection*{Acknowledgments}
+
+This research / project is supported by the National Research Foundation, Singapore and Infocomm Media Development Authority under its Trust Tech Funding Initiative. Any opinions, findings and conclusions or recommendations expressed in this material are those of the author(s) and do not reflect the views of National Research Foundation, Singapore, and Infocomm Media Development Authority.
+
+{
+    \small
+    \bibliographystyle{plain}
+    \bibliography{main}
+}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+
+\clearpage     % 强制新页
+\newpage
+\section*{NeurIPS Paper Checklist}
+
+%%% BEGIN INSTRUCTIONS %%%
+% The checklist is designed to encourage best practices for responsible machine learning research, addressing issues of reproducibility, transparency, research ethics, and societal impact. Do not remove the checklist: {\bf The papers not including the checklist will be desk rejected.} The checklist should follow the references and follow the (optional) supplemental material.  The checklist does NOT count towards the page
+% limit. 
+
+% Please read the checklist guidelines carefully for information on how to answer these questions. For each question in the checklist:
+% \begin{itemize}
+%     \item You should answer \answerYes{}, \answerNo{}, or \answerNA{}.
+%     \item \answerNA{} means either that the question is Not Applicable for that particular paper or the relevant information is Not Available.
+%     \item Please provide a short (1–2 sentence) justification right after your answer (even for NA). 
+%    % \item {\bf The papers not including the checklist will be desk rejected.}
+% \end{itemize}
+
+% {\bf The checklist answers are an integral part of your paper submission.} They are visible to the reviewers, area chairs, senior area chairs, and ethics reviewers. You will be asked to also include it (after eventual revisions) with the final version of your paper, and its final version will be published with the paper.
+
+% The reviewers of your paper will be asked to use the checklist as one of the factors in their evaluation. While "\answerYes{}" is generally preferable to "\answerNo{}", it is perfectly acceptable to answer "\answerNo{}" provided a proper justification is given (e.g., "error bars are not reported because it would be too computationally expensive" or "we were unable to find the license for the dataset we used"). In general, answering "\answerNo{}" or "\answerNA{}" is not grounds for rejection. While the questions are phrased in a binary way, we acknowledge that the true answer is often more nuanced, so please just use your best judgment and write a justification to elaborate. All supporting evidence can appear either in the main paper or the supplemental material, provided in appendix. If you answer \answerYes{} to a question, in the justification please point to the section(s) where related material for the question can be found.
+
+% IMPORTANT, please:
+% \begin{itemize}
+%     \item {\bf Delete this instruction block, but keep the section heading ``NeurIPS Paper Checklist"},
+%     \item  {\bf Keep the checklist subsection headings, questions/answers and guidelines below.}
+%     \item {\bf Do not modify the questions and only use the provided macros for your answers}.
+% \end{itemize} 
+ 
+
+%%% END INSTRUCTIONS %%%
+
+
+\begin{enumerate}
+
+\item {\bf Claims}
+    \item[] Question: Do the main claims made in the abstract and introduction accurately reflect the paper's contributions and scope?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The claims in the abstract and introduction are consistent with the actual contributions of the paper. They accurately summarize the proposed method, its motivations, and the key experimental findings presented in the main text.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the abstract and introduction do not include the claims made in the paper.
+        \item The abstract and/or introduction should clearly state the claims made, including the contributions made in the paper and important assumptions and limitations. A No or NA answer to this question will not be perceived well by the reviewers. 
+        \item The claims made should match theoretical and experimental results, and reflect how much the results can be expected to generalize to other settings. 
+        \item It is fine to include aspirational goals as motivation as long as it is clear that these goals are not attained by the paper. 
+    \end{itemize}
+
+\item {\bf Limitations}
+    \item[] Question: Does the paper discuss the limitations of the work performed by the authors?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We discuss the limitations of \name in Appendix \ref{sec:app-limitations}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper has no limitation while the answer No means that the paper has limitations, but those are not discussed in the paper. 
+        \item The authors are encouraged to create a separate "Limitations" section in their paper.
+        \item The paper should point out any strong assumptions and how robust the results are to violations of these assumptions (e.g., independence assumptions, noiseless settings, model well-specification, asymptotic approximations only holding locally). The authors should reflect on how these assumptions might be violated in practice and what the implications would be.
+        \item The authors should reflect on the scope of the claims made, e.g., if the approach was only tested on a few datasets or with a few runs. In general, empirical results often depend on implicit assumptions, which should be articulated.
+        \item The authors should reflect on the factors that influence the performance of the approach. For example, a facial recognition algorithm may perform poorly when image resolution is low or images are taken in low lighting. Or a speech-to-text system might not be used reliably to provide closed captions for online lectures because it fails to handle technical jargon.
+        \item The authors should discuss the computational efficiency of the proposed algorithms and how they scale with dataset size.
+        \item If applicable, the authors should discuss possible limitations of their approach to address problems of privacy and fairness.
+        \item While the authors might fear that complete honesty about limitations might be used by reviewers as grounds for rejection, a worse outcome might be that reviewers discover limitations that aren't acknowledged in the paper. The authors should use their best judgment and recognize that individual actions in favor of transparency play an important role in developing norms that preserve the integrity of the community. Reviewers will be specifically instructed to not penalize honesty concerning limitations.
+    \end{itemize}
+
+\item {\bf Theory assumptions and proofs}
+    \item[] Question: For each theoretical result, does the paper provide the full set of assumptions and a complete (and correct) proof?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We do not include theoretical results.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not include theoretical results. 
+        \item All the theorems, formulas, and proofs in the paper should be numbered and cross-referenced.
+        \item All assumptions should be clearly stated or referenced in the statement of any theorems.
+        \item The proofs can either appear in the main paper or the supplemental material, but if they appear in the supplemental material, the authors are encouraged to provide a short proof sketch to provide intuition. 
+        \item Inversely, any informal proof provided in the core of the paper should be complemented by formal proofs provided in appendix or supplemental material.
+        \item Theorems and Lemmas that the proof relies upon should be properly referenced. 
+    \end{itemize}
+
+    \item {\bf Experimental result reproducibility}
+    \item[] Question: Does the paper fully disclose all the information needed to reproduce the main experimental results of the paper to the extent that it affects the main claims and/or conclusions of the paper (regardless of whether the code and data are provided or not)?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The paper provides detailed descriptions of the experimental setup, including model architectures, training procedures, hyperparameters, evaluation metrics, and baselines. This information is sufficient to reproduce the main experimental results and verify the paper's core claims, even without access to the code or data.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not include experiments.
+        \item If the paper includes experiments, a No answer to this question will not be perceived well by the reviewers: Making the paper reproducible is important, regardless of whether the code and data are provided or not.
+        \item If the contribution is a dataset and/or model, the authors should describe the steps taken to make their results reproducible or verifiable. 
+        \item Depending on the contribution, reproducibility can be accomplished in various ways. For example, if the contribution is a novel architecture, describing the architecture fully might suffice, or if the contribution is a specific model and empirical evaluation, it may be necessary to either make it possible for others to replicate the model with the same dataset, or provide access to the model. In general. releasing code and data is often one good way to accomplish this, but reproducibility can also be provided via detailed instructions for how to replicate the results, access to a hosted model (e.g., in the case of a large language model), releasing of a model checkpoint, or other means that are appropriate to the research performed.
+        \item While NeurIPS does not require releasing code, the conference does require all submissions to provide some reasonable avenue for reproducibility, which may depend on the nature of the contribution. For example
+        \begin{enumerate}
+            \item If the contribution is primarily a new algorithm, the paper should make it clear how to reproduce that algorithm.
+            \item If the contribution is primarily a new model architecture, the paper should describe the architecture clearly and fully.
+            \item If the contribution is a new model (e.g., a large language model), then there should either be a way to access this model for reproducing the results or a way to reproduce the model (e.g., with an open-source dataset or instructions for how to construct the dataset).
+            \item We recognize that reproducibility may be tricky in some cases, in which case authors are welcome to describe the particular way they provide for reproducibility. In the case of closed-source models, it may be that access to the model is limited in some way (e.g., to registered users), but it should be possible for other researchers to have some path to reproducing or verifying the results.
+        \end{enumerate}
+    \end{itemize}
+
+
+\item {\bf Open access to data and code}
+    \item[] Question: Does the paper provide open access to the data and code, with sufficient instructions to faithfully reproduce the main experimental results, as described in supplemental material?
+    % \item[] Answer: \answerNo{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    % \item[] Justification: The code and data are not publicly released at the time of submission. However, we intend to make both the code and data available upon acceptance, along with detailed instructions to ensure reproducibility.
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Both the code and data have been publicly released and detailed instructions are provided to enable faithful reproduction of the main experimental results.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that paper does not include experiments requiring code.
+        \item Please see the NeurIPS code and data submission guidelines (\url{https://nips.cc/public/guides/CodeSubmissionPolicy}) for more details.
+        \item While we encourage the release of code and data, we understand that this might not be possible, so “No” is an acceptable answer. Papers cannot be rejected simply for not including code, unless this is central to the contribution (e.g., for a new open-source benchmark).
+        \item The instructions should contain the exact command and environment needed to run to reproduce the results. See the NeurIPS code and data submission guidelines (\url{https://nips.cc/public/guides/CodeSubmissionPolicy}) for more details.
+        \item The authors should provide instructions on data access and preparation, including how to access the raw data, preprocessed data, intermediate data, and generated data, etc.
+        \item The authors should provide scripts to reproduce all experimental results for the new proposed method and baselines. If only a subset of experiments are reproducible, they should state which ones are omitted from the script and why.
+        \item At submission time, to preserve anonymity, the authors should release anonymized versions (if applicable).
+        \item Providing as much information as possible in supplemental material (appended to the paper) is recommended, but including URLs to data and code is permitted.
+    \end{itemize}
+
+
+\item {\bf Experimental setting/details}
+    \item[] Question: Does the paper specify all the training and test details (e.g., data splits, hyperparameters, how they were chosen, type of optimizer, etc.) necessary to understand the results?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The training and test details are provided in \Sref{sec:implementation-details} and Appendix \ref{sec:app-more-details}.  
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not include experiments.
+        \item The experimental setting should be presented in the core of the paper to a level of detail that is necessary to appreciate the results and make sense of them.
+        \item The full details can be provided either with the code, in appendix, or as supplemental material.
+    \end{itemize}
+
+\item {\bf Experiment statistical significance}
+    \item[] Question: Does the paper report error bars suitably and correctly defined or other appropriate information about the statistical significance of the experiments?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The main evaluation metrics (PSNR, SSIM, and Bit Accuracy) exhibit negligible variance across multiple runs in our setting, as they are deterministic or nearly deterministic given fixed seeds and models. As such, we did not include error bars, since their inclusion would not significantly affect the interpretation of the results or the validity of the main claims.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not include experiments.
+        \item The authors should answer "Yes" if the results are accompanied by error bars, confidence intervals, or statistical significance tests, at least for the experiments that support the main claims of the paper.
+        \item The factors of variability that the error bars are capturing should be clearly stated (for example, train/test split, initialization, random drawing of some parameter, or overall run with given experimental conditions).
+        \item The method for calculating the error bars should be explained (closed form formula, call to a library function, bootstrap, etc.)
+        \item The assumptions made should be given (e.g., Normally distributed errors).
+        \item It should be clear whether the error bar is the standard deviation or the standard error of the mean.
+        \item It is OK to report 1-sigma error bars, but one should state it. The authors should preferably report a 2-sigma error bar than state that they have a 96\% CI, if the hypothesis of Normality of errors is not verified.
+        \item For asymmetric distributions, the authors should be careful not to show in tables or figures symmetric error bars that would yield results that are out of range (e.g. negative error rates).
+        \item If error bars are reported in tables or plots, The authors should explain in the text how they were calculated and reference the corresponding figures or tables in the text.
+    \end{itemize}
+
+\item {\bf Experiments compute resources}
+    \item[] Question: For each experiment, does the paper provide sufficient information on the computer resources (type of compute workers, memory, time of execution) needed to reproduce the experiments?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The type of compute workers, memory and time of execution are reported in \Tref{tab:compute-res}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not include experiments.
+        \item The paper should indicate the type of compute workers CPU or GPU, internal cluster, or cloud provider, including relevant memory and storage.
+        \item The paper should provide the amount of compute required for each of the individual experimental runs as well as estimate the total compute. 
+        \item The paper should disclose whether the full research project required more compute than the experiments reported in the paper (e.g., preliminary or failed experiments that didn't make it into the paper). 
+    \end{itemize}
+    
+\item {\bf Code of ethics}
+    \item[] Question: Does the research conducted in the paper conform, in every respect, with the NeurIPS Code of Ethics \url{https://neurips.cc/public/EthicsGuidelines}?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: Our research conforms with NeurIPS Code of Ethics and we provide impact statement in Appendix \ref{sec:app-impact}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the authors have not reviewed the NeurIPS Code of Ethics.
+        \item If the authors answer No, they should explain the special circumstances that require a deviation from the Code of Ethics.
+        \item The authors should make sure to preserve anonymity (e.g., if there is a special consideration due to laws or regulations in their jurisdiction).
+    \end{itemize}
+
+
+\item {\bf Broader impacts}
+    \item[] Question: Does the paper discuss both potential positive societal impacts and negative societal impacts of the work performed?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We provide impact statement in Appendix \ref{sec:app-impact}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that there is no societal impact of the work performed.
+        \item If the authors answer NA or No, they should explain why their work has no societal impact or why the paper does not address societal impact.
+        \item Examples of negative societal impacts include potential malicious or unintended uses (e.g., disinformation, generating fake profiles, surveillance), fairness considerations (e.g., deployment of technologies that could make decisions that unfairly impact specific groups), privacy considerations, and security considerations.
+        \item The conference expects that many papers will be foundational research and not tied to particular applications, let alone deployments. However, if there is a direct path to any negative applications, the authors should point it out. For example, it is legitimate to point out that an improvement in the quality of generative models could be used to generate deepfakes for disinformation. On the other hand, it is not needed to point out that a generic algorithm for optimizing neural networks could enable people to train models that generate Deepfakes faster.
+        \item The authors should consider possible harms that could arise when the technology is being used as intended and functioning correctly, harms that could arise when the technology is being used as intended but gives incorrect results, and harms following from (intentional or unintentional) misuse of the technology.
+        \item If there are negative societal impacts, the authors could also discuss possible mitigation strategies (e.g., gated release of models, providing defenses in addition to attacks, mechanisms for monitoring misuse, mechanisms to monitor how a system learns from feedback over time, improving the efficiency and accessibility of ML).
+    \end{itemize}
+    
+\item {\bf Safeguards}
+    \item[] Question: Does the paper describe safeguards that have been put in place for responsible release of data or models that have a high risk for misuse (e.g., pretrained language models, image generators, or scraped datasets)?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: This paper poses no such risks.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper poses no such risks.
+        \item Released models that have a high risk for misuse or dual-use should be released with necessary safeguards to allow for controlled use of the model, for example by requiring that users adhere to usage guidelines or restrictions to access the model or implementing safety filters. 
+        \item Datasets that have been scraped from the Internet could pose safety risks. The authors should describe how they avoided releasing unsafe images.
+        \item We recognize that providing effective safeguards is challenging, and many papers do not require this, but we encourage authors to take this into account and make a best faith effort.
+    \end{itemize}
+
+\item {\bf Licenses for existing assets}
+    \item[] Question: Are the creators or original owners of assets (e.g., code, data, models), used in the paper, properly credited and are the license and terms of use explicitly mentioned and properly respected?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We cited existing datasets and pre-trained models we used.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not use existing assets.
+        \item The authors should cite the original paper that produced the code package or dataset.
+        \item The authors should state which version of the asset is used and, if possible, include a URL.
+        \item The name of the license (e.g., CC-BY 4.0) should be included for each asset.
+        \item For scraped data from a particular source (e.g., website), the copyright and terms of service of that source should be provided.
+        \item If assets are released, the license, copyright information, and terms of use in the package should be provided. For popular datasets, \url{paperswithcode.com/datasets} has curated licenses for some datasets. Their licensing guide can help determine the license of a dataset.
+        \item For existing datasets that are re-packaged, both the original license and the license of the derived asset (if it has changed) should be provided.
+        \item If this information is not available online, the authors are encouraged to reach out to the asset's creators.
+    \end{itemize}
+
+\item {\bf New assets}
+    \item[] Question: Are new assets introduced in the paper well documented and is the documentation provided alongside the assets?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: This paper does not release new assets.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not release new assets.
+        \item Researchers should communicate the details of the dataset/code/model as part of their submissions via structured templates. This includes details about training, license, limitations, etc. 
+        \item The paper should discuss whether and how consent was obtained from people whose asset is used.
+        \item At submission time, remember to anonymize your assets (if applicable). You can either create an anonymized URL or include an anonymized zip file.
+    \end{itemize}
+
+\item {\bf Crowdsourcing and research with human subjects}
+    \item[] Question: For crowdsourcing experiments and research with human subjects, does the paper include the full text of instructions given to participants and screenshots, if applicable, as well as details about compensation (if any)? 
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: This paper does not involve crowdsourcing or research with human subjects.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not involve crowdsourcing nor research with human subjects.
+        \item Including this information in the supplemental material is fine, but if the main contribution of the paper involves human subjects, then as much detail as possible should be included in the main paper. 
+        \item According to the NeurIPS Code of Ethics, workers involved in data collection, curation, or other labor should be paid at least the minimum wage in the country of the data collector. 
+    \end{itemize}
+
+\item {\bf Institutional review board (IRB) approvals or equivalent for research with human subjects}
+    \item[] Question: Does the paper describe potential risks incurred by study participants, whether such risks were disclosed to the subjects, and whether Institutional Review Board (IRB) approvals (or an equivalent approval/review based on the requirements of your country or institution) were obtained?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: This paper does not involve crowdsourcing or research with human subjects.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the paper does not involve crowdsourcing nor research with human subjects.
+        \item Depending on the country in which research is conducted, IRB approval (or equivalent) may be required for any human subjects research. If you obtained IRB approval, you should clearly state this in the paper. 
+        \item We recognize that the procedures for this may vary significantly between institutions and locations, and we expect authors to adhere to the NeurIPS Code of Ethics and the guidelines for their institution. 
+        \item For initial submissions, do not include any information that would break anonymity (if applicable), such as the institution conducting the review.
+    \end{itemize}
+
+\item {\bf Declaration of LLM usage}
+    \item[] Question: Does the paper describe the usage of LLMs if it is an important, original, or non-standard component of the core methods in this research? Note that if the LLM is used only for writing, editing, or formatting purposes and does not impact the core methodology, scientific rigorousness, or originality of the research, declaration is not required.
+    %this research? 
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: No LLMs were used as part of the core methodology or experimental pipeline. Any use of LLMs was limited to writing assistance and did not impact the scientific contributions or originality of the research.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer NA means that the core method development in this research does not involve LLMs as any important, original, or non-standard components.
+        \item Please refer to our LLM policy (\url{https://neurips.cc/Conferences/2025/LLM}) for what should or should not be described.
+    \end{itemize}
+
+\end{enumerate}
+
+
+\clearpage     % 强制新页
+\newpage
+\appendix
+
+\section{Limitations} \label{sec:app-limitations}
+
+Despite the relatively high PSNR and SSIM of the watermarked images produced by our method, noticeable artifacts are still present in some cases. To address this issue, we explored multiple approaches and ultimately adopted a JND-based method \citep{wu2017enhanced} to effectively suppress artifacts (as shown in Appendix \ref{sec:app-diff-wm-res}). Nevertheless, some images still exhibit visible artifacts after watermark embedding, particularly in smooth background regions. This issue is also present in WAM \citep{sander2025watermark} and reflects a common limitation in local watermarking methods, possibly arising from the inherent trade-off between imperceptibility and local robustness.
+Our focus in this work is to propose a watermarking framework centered on a mask mechanism, rather than to exhaustively pursue visual quality improvements. We have not further explored advanced strategies such as improved loss functions, auxiliary modules for visual enhancement, or more effective algorithms for watermark strength modulation. These aspects are left for future work to enhance the practicality and visual fidelity of our method.
+
+\section{Impact Statement} \label{sec:app-impact}
+
+We propose a simple, efficient, and flexible image watermarking framework whose core component, a masking mechanism, can be easily integrated into existing watermarking models. This mechanism enhances both the functionality and robustness of watermarking systems, significantly improving their practicality in real-world scenarios.
+The support for local watermark extraction allows reliable recovery of watermark information even when large portions of the image are tampered with. This is particularly valuable for forensic verification in areas such as misinformation mitigation and evidence integrity analysis. The ability to localize watermark regions enables systems to identify precisely which parts of an image contain embedded signals, facilitating transparent content attribution and enabling fair decision-making in legal and copyright-related contexts. Furthermore, local watermark embedding allows protection of specific regions within an image, which is useful when only certain parts require ownership marking or when content from multiple sources needs independent tracking and licensing.
+By improving spatial controllability while maintaining low computational cost and compatibility with existing architectures, our approach makes robust and fine-grained watermarking more accessible and deployable across diverse applications.
+
+\section{More Details} \label{sec:app-more-details}
+
+\subsection{Training} \label{sec:app-training}
+
+\subsubsection{Details} \label{sec:app-training-details}
+All images are resized and center-cropped to $256 \times 256$ during training. Training is conducted for 100k steps with a batch size of 16 on a single NVIDIA A6000 GPU. We use the AdamW optimizer with a learning rate of \(1 \times 10^{-4}\), and apply a cosine learning rate scheduler with 2k warm-up steps.
+We adopt an easy-to-hard training strategy inspired by TrustMark \citep{bui2023trustmark}. During the first 0.5k steps, the mask is set to full (i.e., all ones) and no distortion is applied. From step 0.5k to 1k, we introduce all types of masks. After 1k steps, distortions are added. The encoder loss weight $\beta_{\text{enc}}$ is fixed at 1, while the decoder loss weight $\beta_{\text{dec}}$ is initially set to 20 and linearly decayed to 0.2 over the first 5k steps. The mask loss weight $\alpha$ is set to 0.5. The JND module in the encoder is introduced and tuned starting from step 5k, with the scaling factor $\mu$ set to 1.
+
+During fine-tuning with adaptive attacks, VAE-based distortions are applied with a 50\% probability, while the original distortion types are retained for the remaining 50\%. The hyperparameters are set as follows: $\beta_{\text{dec}} = 0.3$, learning rate $= 1 \times 10^{-4}$, and the quality levels for \textit{Bmshj18} and \textit{Cheng20} are both set to 5.
+
+\subsubsection{Distortions}
+\paragraph{Valuemetric Distortions.}  
+During training, valuemetric robustness is enhanced by randomly sampling from a set of ten common distortions: JPEG Compression, Gaussian Filter, Gaussian Noise, Median Filter, Salt\&Pepper Noise, Resize, Brightness, Contrast, Hue, and Saturation. The distortion parameters are set as follows:  
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{JPEG Compression:} quality factor = 50.
+    \item \textbf{Gaussian Filter:} kernel size = 1, sigma = 5.
+    \item \textbf{Gaussian Noise:} mean = 0, standard deviation = 0.1.
+    \item \textbf{Median Filter:} kernel size = 5.
+    \item \textbf{Salt\&Pepper Noise:} noise ratio = 0.1.
+\end{itemize}
+
+\paragraph{Geometric Distortions.}  
+To improve geometric robustness, we randomly sample from three typical geometric transformations: Rotation, Perspective, and Horizontal Flip. The specific configurations are:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{Rotation:} angle sampled from $[-90^\circ, 90^\circ]$.
+    \item \textbf{Perspective:} distortion scale sampled from $[0.1, 0.5]$.
+    \item \textbf{Horizontal Flip:} no parameters.
+\end{itemize}
+
+\subsection{Evaluation} \label{sec:app-eval}
+
+\subsubsection{Resolution Scaling} \label{sec:app-resolution-scaling}
+
+Algorithm \ref{alg:resolution-scaling} is adapted from the resolution scaling method described in TrustMark \citep{bui2023trustmark}. This algorithm enables a watermark model trained on images with a fixed resolution to be applied at arbitrary resolutions without sacrificing performance.
+
+\begin{algorithm}[H]
+\caption{Resolution scaling - watermark embedding on arbitrary resolution images}
+\label{alg:resolution-scaling}
+\KwIn{Original image $\mathbf{x}$, [binary watermark vector $\mathbf{w}$]}
+\KwOut{Watermarked image $\mathbf{y}$}
+\KwData{Embedding network $\mathbf{E}$ trained on the resolution of $m \times n$}
+
+$\text{H}, \text{W} \leftarrow \mathbf{x}.\text{height},\ \mathbf{x}.\text{width}$ \\
+$\mathbf{x} \leftarrow \mathbf{x} / 127.5 - 1$ \tcp*[r]{Normalize to range [-1, 1]}
+$\bar{\mathbf{x}} \leftarrow \text{interpolate}(\mathbf{x},\ (m, n))$ \\
+$\mathbf{r} \leftarrow \mathbf{E}(\bar{\mathbf{x}}, \mathbf{w}) - \bar{\mathbf{x}}$ \tcp*[r]{residual image}
+$\mathbf{r} \leftarrow \text{interpolate}(\mathbf{r},\ (\text{H},\ \text{W}))$ \\
+$\mathbf{y} \leftarrow \text{clamp}(\mathbf{x} + \mathbf{r},\ -1,\ 1)$ \\
+$\mathbf{y} \leftarrow \mathbf{y} \times 127.5 + 127.5$
+\end{algorithm}
+
+\subsubsection{Distortions} \label{sec:app-eval-distortions}
+
+\paragraph{Valuemetric Distortions.}
+We apply ten types of valuemetric distortion with the following parameter settings to evaluate robustness:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{JPEG Compression:} quality factor = 60.
+    \item \textbf{Gaussian Filter:} kernel size = 1, sigma = 3.
+    \item \textbf{Gaussian Noise:} mean = 0, standard deviation = 0.05.
+    \item \textbf{Median Filter:} kernel size = 3.
+    \item \textbf{Salt\&Pepper Noise:} noise ratio = 0.05.
+    \item \textbf{Resize:} scaling factor = 0.5.
+    \item \textbf{Brightness Adjustment:} range $(0.7, 1.3)$.
+    \item \textbf{Contrast Adjustment:} range $(0.7, 1.3)$.
+    \item \textbf{Hue Adjustment:} range $(-0.1, 0.1)$.
+    \item \textbf{Saturation Adjustment:} range $(0.7, 1.3)$.
+\end{itemize}
+
+\paragraph{Geometric Distortions} 
+We apply three types of geometric distortion with the following parameter settings to evaluate robustness:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{Rotation:} angle sampled from $[-30^\circ, 30^\circ]$.
+    \item \textbf{Perspective:} distortion scale sampled from $[0.1, 0.3]$.
+    \item \textbf{Horizontal Flip:} no parameters.
+\end{itemize}
+
+% \subsubsection{Construction of the Local Watermarking Evaluation Set}
+% We split the 41k images in the MS-COCO 2014 validation set into 12 subsets based on the ratio of the masked area to the entire image: 1–5\%, 5–10\%, 10–20\%, ..., 80–90\%, 90–95\%, and 95–99\%. From each subset, we randomly select 400 images and then invert the masked regions to simulate both inpainting and outpainting scenarios. That is, if the original masked area is $a$–$b$\%, the inverted masked area will cover $(100{-}b)$–$(100{-}a)$\% of the image. This results in $400 \times 2 = 800$ images per subset, yielding a total of $800 \times 12 = 9600$ image-mask pairs for evaluation.
+
+\subsubsection{Global and Local Watermarking Comparison}
+\label{sec:app-eval-global-local-wm}
+
+\paragraph{Evaluation Setup.}
+For global watermarking, we sample 1,000 images from the MS-COCO 2014 validation set. We report PSNR and SSIM to assess visual quality, and Bit Accuracy to measure watermark extraction performance.
+For local watermarking, we construct a comprehensive evaluation set from all 41,000 images in the validation split. We divide the dataset into 12 subsets based on the ratio of masked area to the full image: 1–5\%, 5–10\%, 10–20\%, ..., 80–90\%, 90–95\%, and 95–99\%. From each subset, 400 images are randomly selected. To simulate both inpainting and outpainting scenarios, we also include inverted masks, i.e., if the original mask covers $a$–$b$\% of the image, the inverted mask covers $(100{-}b)$–$(100{-}a)$\%. This yields 800 image-mask pairs per subset and a total of 9,600 for evaluation.
+
+\paragraph{Embedding Strategy.}
+Baselines and \name-D embed watermarks across the entire image, but the unmasked regions are replaced with the original image to localize the watermark.
+\name-ED embeds watermark bits only within the masked region and similarly restores the unmasked parts, ensuring true region-specific watermarking.
+
+\subsubsection{Multi-Watermark Embedding Setup}
+\label{sec:app-multi-wm-setup}
+
+\begin{wrapfigure}{r}{0.48\textwidth}
+    \centering
+    \vspace{-25pt}
+    \includegraphics[scale=0.25]{figures/multi_wm_mask.png}
+    \caption{Checkerboard-like arrangement of masked regions for multi-watermark embedding. Different colors indicate regions where different watermarks bits are embedded, while black regions contain no embedded information.}
+    \label{fig:multi-wm-mask}
+    \vspace{-15pt}
+\end{wrapfigure}
+
+\Fref{fig:multi-wm-mask} illustrates the spatial arrangement of the five non-overlapping masked regions used in our multi-watermark experiments. These regions are fixed at the center, top-left, top-right, bottom-left, and bottom-right of the image, forming a checkerboard-like layout when all five are active.
+Unlike WAM, which allocates 10\% of the image area to each region, we restrict each region to 5\%, making the watermark extraction task more challenging. For each configuration (1 to 5 watermarks), we randomly sample 400 images from the MS-COCO 2014 validation set.
+During evaluation, we use OpenCV’s \texttt{cv2.connectedComponents} to segment the predicted mask into disjoint components, enabling region-wise watermark extraction and scoring.
+
+\section{More Results}
+
+\subsection{Effects of Different Visual Quality Enhancement Methods} \label{sec:app-diff-wm-res}
+
+Our experiments demonstrate that using only an MSE loss in the pixel space to constrain the difference between the watermarked and original images (referred to as the Base version) already yields high PSNR and SSIM scores. However, despite the favorable metrics, the resulting images often contain visible artifacts that may compromise perceived visual quality. To address this issue, we investigate several enhancement strategies: (1) incorporating a GAN \citep{isola2017image} loss, (2) adding a perceptual constraint via LPIPS \citep{zhang2018unreasonable} loss in the feature space, and (3) modulating the watermark signal using a Just Noticeable Difference (JND) \citep{wu2017enhanced} module. We conduct experiments on the \name-D variant, but the findings similarly hold for \name-ED. 
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/diff_wm_vis.pdf}
+    \caption{Visualization results of watermark using different visual quality enhancement methods. Zoom in to see more details. The numbers in parentheses indicate the corresponding loss weights. For example, GAN (0.001) means the GAN loss is assigned a weight of 0.001 in the total loss function, i.e., \( \mathcal{L}_{\text{total}} = \beta_{\text{enc}}\mathcal{L}_{\text{enc}} + \beta_{\text{dec}}\mathcal{L}_{\text{dec}} + 0.001\mathcal{L}_{\text{GAN}} \), and LPIPS (0.01) indicates that the LPIPS loss is weighted by 0.01, i.e., \( \mathcal{L}_{\text{enc}} = \mathcal{L}_{\text{MSE}}(I_{wm}, I_{orig}) + 0.01\mathcal{L}_{\text{LPIPS}} \). To ensure a fair comparison, we adjust either the strength of the added watermark residual or the JND modulation coefficient to maintain comparable PSNR and SSIM across different settings.}
+    \label{fig:diff-wm-vis}
+\end{figure}
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/vis_methods_comparison_merged.pdf}
+    \caption{Local watermark extraction and localization performance of \name-D trained with different visual quality enhancement methods.}
+    \label{fig:vis-methods-cmp}
+\end{figure}
+
+As shown in \Fref{fig:diff-wm-vis}, when the weights of the GAN and LPIPS losses are low, they fail to effectively suppress artifacts. Increasing these weights reduces artifacts but adversely affects the performance of local watermark extraction and localization, as illustrated in \Fref{fig:vis-methods-cmp}. In contrast, applying JND-based modulation proves more effective: it significantly reduces visible artifacts while maintaining performance comparable to the Base version.
+These findings suggest that, unlike global perceptual losses such as GAN or LPIPS, JND offers a more adaptive and content-aware modulation strategy. It effectively suppresses visual artifacts while preserving the watermark’s integrity, making it a practical choice for visual quality enhancement.
+
+\subsection{Results under Specific Distortions} \label{sec:distortion-specific}
+
+See \Fref{fig:acc-specific-distortions}, \Fref{fig:wm_iou-specific-distortions}, \Fref{fig:unwm_iou-specific-distortions}.
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/mask_ratio_accuracy_three_methods_merged.pdf}
+    \caption{Watermark extraction performance under various specific distortions.}
+    \label{fig:acc-specific-distortions}
+\end{figure}
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/mask_ratio_iou_1_three_methods_merged.pdf}
+    \caption{Localization performance of the watermarked area under various specific distortions.}
+    \label{fig:wm_iou-specific-distortions}
+\end{figure}
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/mask_ratio_iou_0_three_methods_merged.pdf}
+    \caption{Localization performance of the unwatermarked area under various specific distortions.}
+    \label{fig:unwm_iou-specific-distortions}
+\end{figure}
+
+\subsection{Scalability to Different Watermark Bit Lengths} \label{sec:app-diff-wm-bits}
+
+See \Fref{fig:bit-length-res}.
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/combined_bit_comparison_with_wam_merged.pdf}
+    % \vspace{-5pt}
+    \caption{Watermark extraction performance of \name-D and \name-ED with different bits length. We also show the results of WAM for comparison.}
+    \label{fig:bit-length-res}
+    % \vspace{-10pt}
+\end{figure}
+
+\subsection{Enhancing Robustness against Adaptive Attacks via Fast Fine-tuning} \label{sec:app-vae-ft}
+
+See \Fref{fig:vae-ft-res}.
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/mask_ratio_accuracy_white_bg_with_vae_merged.pdf}
+    % \vspace{-10pt}
+    \caption{The effect of VAE fine-tuning on the robustness of \name. Fine-tuning the VAE enhances robustness against VAE attacks, with minimal impact on the original robustness performance.}
+    \label{fig:vae-ft-res}
+    % \vspace{-10pt}
+\end{figure}
+
+\subsection{Importance of Localization before Extracting Local Watermarks} \label{sec:app-loc-ext}
+
+See \Fref{fig:dec-mask-types}.
+
+\begin{figure}[htb!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/dec_comparison_averaged_merged.pdf}
+    % \vspace{-10pt}
+    \caption{Watermark extraction performance using different masking strategies during decoding.}
+    \label{fig:dec-mask-types}
+    % \vspace{-10pt}
+\end{figure}
+
+\subsection{Visualization Results of Global and Local Watermark Embedding} \label{sec:app-wm-emb-vis}
+
+See \Fref{fig:global-local-wm-vis}.
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=1.0\linewidth]{figures/global_local_wm_vis.pdf}
+    \caption{Visualization results of global watermark embedding using \name-D and local watermark embedding using \name-ED. The residual image is acquired by $10 \times |I_{wm}-I_{orig}|$ for observation, highlighting the residual more clearly. The same residual visualization strategy is applied in the following figures as well.}
+    \label{fig:global-local-wm-vis}
+\end{figure}
+
+
+\subsection{Visualization Results of Localization} \label{sec:app-more-loc-vis}
+
+See \Fref{fig:more-loc-vis-inpaint-1}, \Fref{fig:more-loc-vis-inpaint-2}, \Fref{fig:more-loc-vis-outpaint-1}, \Fref{fig:more-loc-vis-outpaint-2}.
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/more_loc_vis_inpaint_1.pdf}
+    \caption{Visualization results of watermark localization using different methods. The inpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+    \label{fig:more-loc-vis-inpaint-1}
+\end{figure}
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/more_loc_vis_inpaint_2.pdf}
+    \caption{Visualization results of watermark localization using different methods. The inpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+    \label{fig:more-loc-vis-inpaint-2}
+\end{figure}
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/more_loc_vis_outpaint_1.pdf}
+    \caption{Visualization results of watermark localization using different methods. The outpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+    \label{fig:more-loc-vis-outpaint-1}
+\end{figure}
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/more_loc_vis_outpaint_2.pdf}
+    \caption{Visualization results of watermark localization using different methods. The outpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+    \label{fig:more-loc-vis-outpaint-2}
+\end{figure}
+
+
+\subsection{Visualization Results of Multiple Watermarks Embedding} \label{sec:app-multi-wm-vis}
+
+See \Fref{fig:multi-wm-vis}.
+
+\begin{figure}[p!]
+    \centering
+    \includegraphics[width=0.7\linewidth]{figures/multi_wm_vis.pdf}
+    \caption{Visualization of multi-watermark embedding and localization results. In the GT column, different colors in the mask indicate different watermark messages.}
+    \label{fig:multi-wm-vis}
+\end{figure}
+
+
+\end{document}

@@ -1,0 +1,88 @@
+\section{Generalist Inverse Dynamics Model}
+\label{sec:generalist_idm}
+
+Collecting large-scale action data through manual demonstrations is infeasible due to prohibitive costs.
+The OWA Toolkit (Section~\ref{sec:owa_toolkit}) closes the instrumentation gap and standardizes over \(2.6\)k hours of synchronized trajectories (Table~\ref{tab:corpus_stats}), yet human capture alone remains a bottleneck relative to the ocean of unlabeled gameplay available online.
+VPT~\citep{baker2022video} addressed this by leveraging Inverse Dynamics Models (IDMs) to pseudo-label YouTube videos, but was limited to \emph{Minecraft}, restricting generalization and dataset diversity.
+We train a \textbf{\generalistidm} on our multi-domain corpus collected via the OWA Toolkit, enabling generalization across heterogeneous interaction patterns.
+Our model can infer actions in out-of-distribution environments never seen during training, as demonstrated in Section~\ref{sec:ood_generalization}.
+This capability enables pseudo-labeling of large-scale YouTube gameplay videos across diverse games, laying the foundation for internet-scale dataset collection.
+
+\subsection{Timestamp-Based Event Tokenization}
+
+We represent desktop interactions as discrete \emph{events}, each serialized into a short token sequence bounded by \texttt{<EVENT\_START>} and \texttt{<EVENT\_END>}.
+Observation events capture screen updates (\emph{Screen Events}), while action events represent user inputs: \emph{Keyboard Events} (key presses/releases) and \emph{Mouse Events} (clicks, movements, scrolls).
+This event-level serialization unifies heterogeneous inputs into a consistent sequential representation for transformer modeling~\citep{vaswani2017attention}.
+For example, the tokens emitted for a single event follow the format below:
+\begin{equation}
+    \setlength{\abovedisplayskip}{4pt}
+    \setlength{\belowdisplayskip}{4pt}
+    \small
+    \text{<EVENT\_START>\{TYPE\}\{TIMESTAMP\}\{DETAIL\}</EVENT\_END>}
+\end{equation}
+While most existing IDMs adopt a \emph{tick-based prediction}~\citep{baker2022video,ye2024latent}—predicting actions at fixed intervals—our design employs \emph{timestamp-based prediction}.
+Unlike tick-based approaches that use a fixed prediction window (e.g., 50~ms), our IDM directly predicts both the event and its timestamp, preserving the asynchronous timing captured by \texttt{ocap} and converted corpora.
+This design provides two key advantages.
+First, it maintains cross-modal alignment without resampling, allowing screen, keyboard, and mouse streams to stay synchronized even when their natural cadences differ.
+Second, timestamp-based prediction avoids generating empty ticks when no actions occur.
+By skipping unnecessary “no-op” tokens, our approach makes more efficient use of the limited inference context, enabling denser packing of relevant information and improving the efficiency of both learning and inference.
+A detailed specification of the event tokenization process is provided in Appendix~\ref{app:tokenization_details}.
+
+\subsection{\(\mathrm{NEP\text{-}\tau}\): Next-Event Prediction with Temporal Offset}
+\label{sec:nep_tau}
+
+Once raw desktop interactions are converted to event token sequences, we train the \generalistidm with a next-event-prediction objective.
+Given a trajectory consisting of observed states and actions
+\((o_1, a_1, o_2, a_2, \dots, o_T)\),
+where each action \(a_t\) is taken at state \(o_t\) and leads to state \(o_{t+1}\),
+the goal is to predict action \(a_t\) based on all preceding observations and actions.
+This objective enables the model to learn mappings between observed states and actions while preserving temporal dependencies within the trajectory.
+\begin{equation}
+    \setlength{\abovedisplayskip}{4pt}
+    \setlength{\belowdisplayskip}{4pt}
+    \mathcal{L}_{\mathrm{NEP}}
+    = - \,\mathbb{E}_{(o_{1:T}, a_{1:T}) \sim \mathcal{D}}
+    \Bigg[
+        \sum_{t=1}^{T}
+        \log P_\theta\!\big(
+        a_t \,\big|\, o_{1:t},\, a_{1:t-1}
+        \big)
+        \Bigg]
+\end{equation}
+Inspired by IDM-K~\citep{tot2025adapting}, which conditions on extended future trajectories to improve inverse dynamics, we adopt \(\mathrm{NEP\text{-}\tau}\), a temporal-offset variant of NEP.
+Unlike IDM-K, which jointly encodes entire past and future trajectories, our method simply rearranges the (observation, action) sequences by shifting the observation window forward by \(\tau\) steps.
+This allows the model to incorporate future observations up to \(\tau\) steps ahead without encoding entire future trajectories, enhancing temporal consistency.
+Formally, the objective is:
+\begin{equation}
+    \setlength{\abovedisplayskip}{4pt}
+    \setlength{\belowdisplayskip}{4pt}
+    \mathcal{L}_{\mathrm{NEP\text{-}\tau}}
+    = - \,\mathbb{E}_{(o_{1:T}, a_{1:T}) \sim \mathcal{D}}
+    \Bigg[
+        \sum_{t=1}^{T}
+        \log P_\theta\!\Big(
+        a_t \,\Big|\, o_{1:\,\min(t+\tau,\,T)},\, a_{1:t-1}
+        \Big)
+        \Bigg]
+\end{equation}
+
+We ablate $\tau \in \{0, 50, 100, 150, 200\}$~ms across six in-distribution games (Table~\ref{tab:tau_aggregate_results}).
+Without any offset ($\tau = 0$), Pearson correlations collapse near zero and keyboard accuracy drops sharply, confirming that future context is essential for resolving the current action.
+A small offset ($\tau = 50$~ms) recovers mouse prediction but remains suboptimal for keyboard accuracy.
+Performance stabilizes at $\tau \geq 100$~ms with only minor variation up to $200$~ms, showing that NEP-$\tau$ is robust to the exact offset once sufficient future context is provided.
+Based on these results, we adopt $\tau = 100$~ms as the default in all experiments.
+
+\input{table_latex/appendix/ablation_temporal_offsets_aggregate}
+
+\subsection{Pseudo-Labeling with YouTube Gameplay Videos}
+
+We focus on pseudo-labeling gameplay videos because they are abundant, actively shared, and largely free of personally identifiable content, sidestepping the privacy concerns.
+YouTube gameplay footage also exhibits consistent HUD layouts and frame rates, which align well with the OWA Toolkit's event schema.
+Our pipeline first curates long-form gameplay uploads with permissive licenses, retrieves them at 20~Hz, and converts the frames into \emph{Screen} events so they can be fed through the same tokenizer used for human demonstrations.
+Building on this, we train the \generalistidm using the InternVL3-1B~\citep{zhu2025internvl3} architecture with the \(\mathrm{NEP\text{-}\tau}\) objective.
+The \generalistidm then autoregressively produces \emph{Keyboard} and \emph{Mouse} events via the \(\mathrm{NEP\text{-}\tau}\) objective between consecutive screen frames, using a temporal stopping criterion and sliding context window (Algorithm~\ref{alg:inference}), after which we apply consistency checks before materializing the pseudo-labels (Appendix~\ref{app:dataset_details}).
+
+Applying this procedure contributes 1055 hours of additional trajectories across twenty publicly shared titles, as summarized in Table~\ref{tab:pseudo_duration}, complementing the curated corpus described in Table~\ref{tab:corpus_stats} and Section~\ref{sec:owa_toolkit}.
+Importantly, because our model is designed to be \emph{generalist}, we do not require any filtering of domain-specific interfaces such as inventory menus or map screens.
+Instead, these heterogeneous visual contexts are naturally included as part of the pseudo-labeled demonstrations, broadening the scope of training data without additional heuristics.
+These pseudo-labeled trajectories form the seed for scaling desktop vision-action pretraining to internet-scale data sources.

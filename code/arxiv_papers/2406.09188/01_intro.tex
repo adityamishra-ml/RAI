@@ -1,0 +1,59 @@
+\section{Introduction}
+\label{sec:intro}
+
+Composed Image Retrieval (CIR) aims at retrieving a target image that closely resembles a reference image while reflecting the changes described in a conditioning text.
+Using a query composed of image and text allows users to conduct more precise and flexible searches by specifying the desired modifications to the image through text.
+Supervised CIR methods \citep{baldrati2022effective, delmas2022artemis, lee2021cosmo} have been introduced to fuse information from bi-modal query, using labeled data from the target domain in the form of triplets $(I_r,T_c,I_t)$, in which $I_r$ is a reference image, $T_c$ is a conditioning text, and $I_t$ is a target image. 
+However, unlike the typical web-crawled image-text datasets \citep{laion}, acquiring sufficient triplets for training needs expensive manual human annotations.
+To overcome the dependency on small-scale and human-verified triplets of the target domain, several works utilize the power of recent generative models. For example, a line of studies \citep{compodiff,covr,(CASE)levy2024data,magiclens} uses text-to-image models like IP2P \citep{instructpix2pix} or large-language models (LLM) \citep{llama,gpt} to synthesize large-scale CIR triplets for training, in place of the target-domain CIR triplets. While these methods achieve strong performance, they are often impractical due to the high computational and memory requirements for utilizing generative models.
+
+
+
+
+
+Another approach for removing the dependency on the CIR triplets, which often is referred to as projection-based ZS-CIR \citep{pic2word,searle,lincir,KEDs,Context-I2W,FTI4CIR}, employs an integrable projection module on top of the pre-trained, frozen, and shared VL embedding space, such as CLIP \citep{clip}.
+Namely, a projection module $\phi$, which maps a CLIP image embedding to the CLIP text token embedding space, can be trained by solely using images \citep{pic2word,searle} or texts \citep{lincir}.
+During inference, as illustrated in \cref{fig:motivation_diagram}, 
+these methods first project the embedding of the query image to a text token embedding [\$] using the function $\phi$. This embedding is then combined with the conditioning text [$T_c$] to create the prompt ``a photo of [\$] that [$T_c$]'', which is used as a query for the text-to-image retrieval.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{Figure/CIR_motivation_diagram.pdf} 
+\vspace{-0.75cm}
+\caption{ 
+The task discrepancy of projection-based ZS-CIR methods between the pre-training task (image-text alignment) and the ZS-CIR task (image-text composition).
+}
+\label{fig:motivation_diagram}
+\vspace{-0.5cm}
+\end{figure*}
+
+The core assumption of the projection-based CIR is that the pre-trained text encoder should be robust enough to combine information from both the projected text token embedding and the conditioning text. 
+However, we argue that this can cause a significant \emph{task discrepancy} for the pre-trained text encoder between the original image-text alignment pre-training task (of CLIP) and the CIR task.
+For example, in \cref{fig:motivation_diagram}, consider an \textit{ideal caption} that accurately describes the target image. Since the CLIP text and image encoders are learned through contrastive learning, we can expect that the target image embedding (Fig. \ref{fig:motivation_diagram}c) will align well with the embedding (Fig. \ref{fig:motivation_diagram}b) of the ideal caption. In contrast, in the projection-based CIR, the text encoder receives a concatenated caption that combines the projected token [\$] and the conditioning text, not an ideal caption. 
+However, as noted by \citet{combiner}, the text encoder is not typically trained to encode complex textual modifications—such as addition, negation, or replacement—to the reference image, which are common in conditioning texts. 
+As a result, there is no guarantee that the textual embedding of the concatenated caption (Fig. \ref{fig:motivation_diagram}a) closely aligns with the target image embedding (Fig. \ref{fig:motivation_diagram}c), which will undermine the retrieval performance. 
+
+To that end, we devise a complementary post-processing approach for existing projection-based CIR methods that reduces the task discrepancy of the text encoder efficiently. Ideally, both image and text backbones would be updated using expensive CIR triplets $(I_r,T_c,I_t)$; however, we achieve this using cheap \textit{text} triplets and only update the text encoder.
+These text triplets $(T_r,T_c,T_t)$ consist of a reference caption ($T_r$, \textit{e.g.}, ``a dog catching a frisbee''), a conditioning text ($T_c$, \textit{e.g.}, ``change dog to cat''), and a target caption ($T_t$, \textit{e.g.}, ``a cat catching a frisbee''), respectively. 
+Given that the reference captions $T_r$ are readily available from conventional caption datasets, $T_c$ and $T_t$ can be automatically generated without any human labor \citep{cirr,fashioniq} or intensive resources \citep{compodiff,covr,(CASE)levy2024data,magiclens}. 
+Using these triplets, we introduce a \emph{target-anchored text contrastive learning}, in which the text encoder updates the embedding of the concatenated caption $T_{r+c}$ of $T_r$ and $T_c$ (\textit{e.g.}, ``a dog catching a frisbee''+ ``change the dog to a cat'') to align closely with the fixed embedding of the target caption $T_t$ from the frozen text encoder.
+We further enhance this text-only training approach with two key components: a batch sampling strategy that ensures hard negatives in each mini-batch and a refined concatenation scheme for $T_r$ and $T_c$ designed to reduce the training-inference task discrepancy caused by our text-only training framework. 
+
+
+
+
+Our experimental results demonstrate that our proposed method, dubbed as \textbf{\ours} (\oursfull), consistently and considerably improves the performance in diverse evaluation datasets (CIRR \citep{cirr}, CIRCO \citep{searle}, FashionIQ \citep{fashioniq}, COCO object composition \citep{pic2word}, and GeneCIS \citep{genecis}), when integrated with existing projection-based CIR methods (SEARLE \citep{searle}, Pic2Word \citep{pic2word}, LinCIR \citep{lincir}, Context-I2W \citep{Context-I2W}, and FTI4CIR \citep{FTI4CIR}).
+Consequently, compared to resource-intensive state-of-the-art synthetic CIR triplets-based method like MagicLens \citep{magiclens}, \ours achieves comparable results, with less than a 1\% gap in CIRR R@1 and 0.1\% in FashionIQ R@10 when combined with FTI4CIR (ViT-L/14). When using larger or fine-tuned backbones (ViT-G/14 or FSC-CLIP \citep{fsc}) with LinCIR, \ours achieves superior results than MagicLens in those metrics.
+
+We note that \ours achieves the above results with significantly higher training efficiency in both data generation and training time. Specifically, our rule-based text triplet generation requires less than 10 minutes to construct 1M text triplets—570$\times$ faster than CIR triplet generation from Compodiff \citep{compodiff}. With 4 NVIDIA A100 GPUs, the additional training time for \ours is just 23 minutes for training the ViT-L/14 backbone, making it approximately 10 to 100$\times$ faster than synthetic CIR triplets-based methods. Even with a significantly larger backbone (ViT-G/14), training takes only 2.5 hours, remaining negligible in comparison. %
+Moreover, we investigate the effectiveness of \ours across various text triplet generation strategies and different backbone sizes (ViT-B/32, ViT-L/14, ViT-G/14) and types (FSC-CLIP \citep{fsc}, CLIP \citep{clip}), showing its reproducibility and compatibility.
+
+
+
+
+
+
+
+
+
+

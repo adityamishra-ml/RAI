@@ -1,0 +1,419 @@
+% paper_id: 2604.05182
+% compute information is masked as [REDACTED]
+\begin{abstract}
+We introduce the \textbf{L}arge \textbf{S}parse \textbf{R}econstruction \textbf{M}odel to study how scaling transformer context windows affects feed-forward 3D reconstruction. Although recent object-centric feed-forward methods produce robust, high-quality reconstructions, they still lag behind dense-view optimization in recovering fine-grained texture and appearance.  To scale effectively, we adapt native sparse attention \cite{yuan2025native} for 3D reconstruction with three key contributions: (1) an efficient coarse-to-fine pipeline that focuses computation on informative regions by predicting sparse high-resolution residuals; (2) a 3D-aware spatial routing mechanism that establishes accurate 2D-3D correspondences using explicit geometric distances rather than standard attention scores; and (3) a custom block-aware sequence-parallel strategy with an All-gather-KV protocol to balance dynamic, sparse workloads across [REDACTED].  Extensive evaluations on standard novel-view synthesis benchmarks show substantial gains over the current SOTA, yielding >$\mathbf{2.4}$~dB higher PSNR and >$\mathbf{40\%}$ lower LPIPS. Furthermore, when extending LSRM to inverse rendering, qualitative and quantitative evaluations on widely used benchmarks demonstrate consistent improvements in texture and geometry details, achieving an LPIPS that matches or exceeds that of SOTA dense-view optimization methods.
+
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+\begin{figure}
+\caption{\textbf{High-fidelity 3D reconstruction.} Given 6--18 images (\textbf{left}), LSRM adapts Native Sparse Attention (NSA) to generate explicit meshes and textures in a single feed-forward pass with minimal compute overhead. As an extension, LSRM can also predict BRDF maps for inverse rendering (\textbf{right}). Zoom in for details.}
+\end{figure}
+
+Recent years have witnessed rapid progress in the application of 3D foundation models---typically built on large-scale transformer architectures \cite{vaswani2017attention}---to tackle 3D tasks previously considered intractable. These tasks include joint estimation of geometry and camera parameters \cite{wang2024dust3r,leroy2024grounding,lin2025depth,wang2025vggt}, dynamic scene reconstruction \cite{lin2025dgs,xu20254dgt,ma20254d,liang2024feed,zhang2025efficiently}, and sparse-view reconstruction \cite{hong2023lrm,wei2024meshlrm,zhang2025gs,jin2024lvsm,zhang2024relitlrm} and inverse rendering \cite{li2025lirm,zarzar2025twinner}. In object-centric reconstruction and inverse rendering in particular, feed-forward models cut reconstruction time by orders of magnitude compared with optimization-based pipelines \cite{sun2023neural,zhang2022iron,zhang2021physg,munkberg2022extracting}, while achieving competitive view synthesis and relighting quality, and often exhibiting stronger geometric robustness on challenging specular objects \cite{li2025lirm}.  Recent attempts to address this---by swapping the underlying 3D representation \cite{zhang2025gs,jin2024lvsm} or adding post-hoc texture refinement \cite{siddiqui2024meta}---improve results but still do not match the fidelity of dense-view optimization. Narrowing this gap is essential for deploying feed-forward 3D reconstruction at the quality and reliability required for practical, industrial-scale 3D digital twin creation.
+
+ However, na\"ively upscaling the resolution of 3D object or 2D image representations rapidly becomes impractical, incurring quadratic (and in volumetric settings, cubic) growth in [REDACTED] memory and compute.   In the first stage, a dense reconstruction transformer identifies the most informative volume tokens; in parallel, we prune 2D image tokens by retaining only those covering foreground pixels.   In the second stage, the sparse reconstruction transformer refines the reconstruction by predicting high-resolution sparse volume residuals, an approach we find considerably more effective than directly regressing a high-resolution volume from scratch.
+
+ First, we observe that the default NSA block selection \cite{yuan2025native}---which relies purely on attention scores from compressed tokens---often fails to capture reliable correspondences between voxel and image tokens, especially in early transformer layers. To remedy this, we propose a 3D-aware spatial routing strategy that explicitly uses the geometric distances established in Stage 1, alongside known camera parameters, to retrieve relevant blocks.        Comprehensive experiments on standard object-centric 3D reconstruction benchmarks demonstrate substantial gains, yielding >$\mathbf{2.4}$~dB higher PSNR and a >$\mathbf{40\%}$ reduction in LPIPS on the GSO dataset \cite{downs2022google}. We further extend LSRM to the task of inverse rendering by fine-tuning the model to predict material reflectance from images captured under natural illumination.  Specifically on the widely used StanfordORB dataset \cite{kuang2024stanford}, LSRM sets a new standard for feed-forward inverse rendering methods, achieving an LPIPS that matches the SOTA dense-view optimization method \cite{sun2023neural}.
+
+\section{Method}
+\label{sec:method}
+
+This section details the architecture of LSRM. We first formulate the Stage 1 dense reconstruction transformer, specifying the model's inputs, outputs, and notation. We then describe our Stage 2 sparse reconstruction transformer, which is initialized from the dense model and adapts NSA to significantly expand the context window. Finally, we detail two key improvements that maximize reconstruction fidelity and hardware efficiency. Additional background on NSA is provided in Appendix~\ref{sec:app_nsa}.
+
+\begin{figure}
+\caption{\textbf{Network architecture of LSRM.} Our method employs a two-stage coarse-to-fine pipeline. In Stage 1, a Dense Reconstruction Transformer generates a coarse, low-resolution volume. Stage 2 utilizes this coarse volume to initialize the active sparse volume tokens and predicts high-resolution sparse residuals, constructing the final 3D representation.}
+\end{figure}
+
+\subsection{Stage 1: Coarse Dense Reconstruction for Initialization}
+We first train a dense reconstruction transformer for lower resolution reconstruction; its weights and intermediate predictions are then used to initialize the Stage 2 sparse reconstruction transformer.
+
+\paragraph{Image and Volume Tokenization} The inputs consist of a sparse set of $M$ posed images ($M\in [12, 18]$ similar to \cite{li2025lirm}), with camera parameters explicitly encoded as Pl\"ucker rays. Let $\{\mb{I}_m\}_{m=1}^M$ denote the non-overlapping $8 \times 8$ patches extracted from the $256 \times 256$ input views, yielding a spatial token map of resolution $S^\text{img}_\text{d} = 32$ per view. Let $\{\mb{R}_m\}_{m=1}^M$ denote their corresponding Pl\"ucker rays. We compute the combined multi-view image tokens, $\mb{y}$, by fusing a linear projection of the patches and rays with features extracted from a frozen DINOv3 \cite{simeoni2025dinov3} encoder:
+\begin{equation}
+    \mb{y} = \left\{ \text{Linear}(\mb{I}_m, \mb{R}_m) + \text{Linear}(\text{DINOv3}(\text{Upsample}(\mb{I}_m))) \right\}_{m=1}^{M}
+\end{equation}
+Because DINOv3 natively operates on $16 \times 16$ patches, the input images are upsampled by 2 prior to encoding. Incorporating DINOv3 features significantly accelerates training convergence and improves the model's generalizability.
+
+The volume tokens $\mb{x}$ are initialized from learned 3D positional embeddings. To avoid wasting [REDACTED] memory when later scaling to high-resolution grids in the Stage 2 sparse transformer, we factorize the embeddings along the three spatial axes. Instead of learning a dense parameter volume, we learn three independent 1D embeddings: $\mb{P}^\text{x} \in \mathbb{R}^{S^\text{vol}_\text{d} \times d}$, $\mb{P}^\text{y} \in \mathbb{R}^{S^\text{vol}_{\text{d}} \times d}$, and $\mb{P}^\text{z} \in \mathbb{R}^{S^\text{vol}_\text{d} \times d}$, where $d=1024$, $S^\text{vol}_\text{d}=16$ are the embedding dimension and the dense token volume's resolution. For a token at spatial coordinate $(i, j, k)$, its embedding $\mb{p}_{i,j,k}$ is simply the element-wise sum:
+\begin{equation}
+    \mb{p}_{i,j,k} = \mb{P}^\text{x}_i + \mb{P}^\text{y}_j + \mb{P}^\text{z}_k
+\end{equation}
+The resulting initialized volume tokens, $\mb{x} = \{\mb{p}_{i,j,k}\}$, are then concatenated with image tokens $\mb{y}$ and processed by the dense transformer blocks.
+
+\paragraph{Dense Reconstruction Transformer} Following prior works \cite{wei2024meshlrm, li2025lirm}, our dense transformer consists of 24 blocks with hidden dimension 1024. Unlike prior dense models, we use grouped-query attention with 32 query heads and only 2 key/value heads, providing the high KV-head compression required by the subsequent sparse transformer and exploited by our sequence-parallel training (Sec. \ref{sec:seqp}). Additionally, rather than standard monolithic self-attention, we use a gated mixture of cross-attention updates to evolve token representations. This decoupled design provides flexible, fine-grained control over attention branches in Stage 2—for example, allowing independent tuning of the number of selected KV-blocks ($L$) for image and volume tokens. Let $\mb{x}$ denote volume tokens and $\mb{y}$ denote image tokens. The attention module within one DenseBlock is:
+\begin{align}
+    \mb{o}^{\mb{x}} &= \mb{w}^{\text{x-self}} \text{CrossAttn}(\mb{x}, \mb{x}) + \mb{w}^{\text{x-cross}} \text{CrossAttn}(\mb{x}, \mb{y}) \label{eq:crossattn_1} \\
+    \mb{o}^{\mb{y}} &= \mb{w}^{\text{y-self}} \text{CrossAttn}(\mb{y}, \mb{y}) + \mb{w}^{\text{y-cross}} \text{CrossAttn}(\mb{y}, \mb{x}) \label{eq:crossattn_2} \\
+    \mb{w}^{\text{x-self}}, \mb{w}^{\text{x-cross}} &= \text{Sigmoid}(\text{Linear}_{\text{gate}}^{\mb{x}}(\mb{x})) \\
+    \mb{w}^{\text{y-self}}, \mb{w}^{\text{y-cross}} &= \text{Sigmoid}(\text{Linear}_{\text{gate}}^{\mb{y}}(\mb{y}))
+\end{align}
+We denote by $\mb{x}_\text{d}$ and $\mb{y}_\text{d}$ the volume and image token outputs from the final DenseBlock. We decode the volume tokens $\mb{x}_\text{d}$ into a dense feature volume via a linear projection. This layer upsamples spatial resolution by $4\times$, producing a grid of size $S^\text{vol}_\text{df} = 64$ while reducing feature dimension to $d_\text{f} = 32$:
+\begin{equation}
+    \mb{X}_\text{d} = \text{Linear}(\mb{x}_\text{d}), \quad \mb{X}_\text{d} \in \mathbb{R}^{{S^\text{vol}_\text{df}}^3 \times d_\text{f}} \label{eq:upsample}
+\end{equation}
+
+This dense feature volume, $\mb{X}_\text{d}$, can be utilized for either novel view synthesis or explicit textured mesh extraction via lightweight MLP decoders. With a slight abuse of notation, let $\mb{p} \in \mathbb{R}^3$ be a continuous 3D point sampled within the volume. We compute its corresponding properties as follows:
+\begin{align}
+    \mb{f} &= \text{Trilinear}(\mb{X}_\text{d}; \mb{p}) \\
+    \mb{z} &= \text{Sigmoid}(\text{MLP}_{\mb{z}}(\mb{f})), \quad \mb{z} \in \{\mb{a}, \mb{r}, \mb{m}\} \text{ or } \mb{z} = \mb{c} \label{eq:mlpdecode_1} \\
+    s &= \text{MLP}_{s}(\mb{f}) + s_\text{bias}(\mb{p}) \label{eq:mlpdecode_2}
+\end{align}
+where $\mb{f}$ is the trilinearly interpolated feature vector, $s$ is the predicted SDF, and $s_\text{bias}$ is an effective offset adapted from \cite{li2025lirm}. $\mb{c}$ denotes the emitted color for novel view synthesis. Alternatively $\mb{a}$, $\mb{r}$, and $\mb{m}$ represent the albedo, roughness, and metallic material properties for inverse rendering. For rendering, we adopt the VolSDF \cite{yariv2021volume} formulation due to its simplicity and effectiveness.
+
+\subsection{Stage 2: Sparse Reconstruction with Long Context Windows}
+
+For high-fidelity reconstruction in Stage 2, we substantially increase the resolutions of both the input images (e.g., $S^\text{img} = 3S^\text{img}_\text{d}=96$) and the volume grid (e.g., $S^\text{vol} = 6S^\text{vol}_\text{d}=96$). To efficiently handle the resulting expanded token sequence, we first describe how we extract active, spatially-sparse token subsets, and then present the spatial block partitioning required by our NSA mechanism, followed by the architecture of the sparse reconstruction transformer.
+
+\paragraph{Informative Token Selection}
+We build a spatially-sparse token representation by retaining only the most informative image and volume tokens. For image tokens, we discard the background, preserving only patches that contain foreground pixels based on the foreground mask $\mb{M}^\text{img}$. For the volume tokens, we leverage the geometric prior from the Stage 1 dense transformer to compute a binary mask $\mb{M}^\text{vol}$. This mask identifies and retains only the voxels near the object surface, as these primarily determine the final appearance. Concretely, within a voxel at spatial coordinate $(i, j, k)$, we uniformly sample a grid of $T=4^3=64$ points $\mathcal{P}_{i,j,k} = \{\mb{p}_t\}_{t=1}^T$. We evaluate the SDF value $s_t$ at each point using the frozen Stage 1 dense feature volume $\mb{X}_\text{d}$ and set the voxel mask $\mb{M}^\text{vol}_{i,j,k}$ based on a distance threshold $\tau$:
+\begin{align}
+    s_t &= \text{MLP}_s(\text{Trilinear}(\mb{X}_\text{d}; \mb{p}_t)) \nonumber \\
+    \mb{M}_{i,j,k}^\text{vol} &= \mathbb{I} \Big( \min_{\mb{p}_t \in \mathcal{P}_{i,j,k}} |s_t| \le \tau \quad\text{or}\quad \big( \min_{\mb{p}_t \in \mathcal{P}_{i,j,k}} s_t \big) \cdot \big( \max_{\mb{p}_t \in \mathcal{P}_{i,j,k}} s_t \big) \le 0 \Big) \label{eq:surface_voxel_mask}
+\end{align}
+where $\mathbb{I}(\cdot)$ denotes the indicator function. This rule ensures that only voxels close to the underlying surface, or directly intersected by it, are instantiated as tokens for high-resolution processing.
+
+\paragraph{Block Partitioning and Compression}
+A na\"\i ve 1D sequence partitioning of tokens destroys spatial locality, which is detrimental to fine-grained 3D reconstruction. Therefore, we adopt a spatial block partitioning strategy similar to Direct3D-S2 \cite{wu2025direct3d}. We group active image and volume tokens based on their original 2D and 3D coordinates. Specifically, space is divided into discrete blocks of size $8 \times 8$ for images and $8 \times 8 \times 8$ for the volume, reducing the block-level resolutions to $S_\text{b}^\text{img} = S^\text{img} / 8$ and $S_\text{b}^\text{vol} = S^\text{vol} / 8$. Because uninformative tokens are removed, each spatial block contains a variable number of active tokens. To compute the block-level compressed keys ($\mb{k}^\text{cmp}$) and values ($\mb{v}^\text{cmp}$) required by NSA, we first pass the individual token keys $\mb{k}_t$ and values $\mb{v}_t$ within a block through a residual module ($\text{ResBlock}$), and then average the resulting features in-block ($\text{AvgPool}$):
+\begin{equation}
+    \mb{k}^\text{cmp} = \text{AvgPool}(\text{ResBlock}(\mb{k}_t)), \quad \mb{v}^\text{cmp} = \text{AvgPool}(\text{ResBlock}(\mb{v}_t)) \nonumber
+\end{equation}
+
+\paragraph{Sparse Reconstruction Transformer}
+The sparse reconstruction transformer uses the same number of transformer blocks (24) and hidden dimensions (1024) as the Stage 1 model. The key difference is that we replace the standard CrossAttn in Eq. \eqref{eq:crossattn_1} and \eqref{eq:crossattn_2} with NSACrossAttn, which uses [REDACTED]-friendly Triton kernels to combine coarse global context with sparse fine-grained context through separate attention branches. The compressed KV-head layout is crucial for making these Triton kernels memory efficient; Appendix~\ref{sec:app_nsa} provides additional implementation details. This structural alignment lets us initialize sparse-model weights directly from Stage 1, which significantly accelerates convergence. Furthermore, instead of predicting the high-resolution sparse volume from scratch, we train the sparse transformer to predict the residual over the dense prediction, an approach we found to be empirically much more effective. Let $\mb{x}_\text{d}^\text{up}$ and $\mb{y}_\text{d}^\text{up}$ denote the sparse tokens obtained by selecting and upsampling the informative regions of the dense predictions $\mb{x}_\text{d}$ and $\mb{y}_\text{d}$. The forward pass through the sparse transformer blocks is defined as:
+\begin{align}
+    \mb{x}^{(m)}, \mb{y}^{(m)} &= \text{NSABlock}^{(m)}\Big( \mb{x}^{(m-1)} + \text{Linear}^{(m)}(\mb{x}_\text{d}^\text{up}), \nonumber \\
+    &\qquad\qquad\qquad\quad\; \mb{y}^{(m-1)} + \text{Linear}^{(m)}(\mb{y}_\text{d}^\text{up}) \Big), \quad \text{for } m = 1 \dots 24 \\
+    \mb{x}_\text{s}, \mb{y}_\text{s} &= \mb{x}^{(24)} + \mb{x}_\text{d}^\text{up}, \, \mb{y}^{(24)} + \mb{y}_\text{d}^\text{up}
+\end{align}
+We project output tokens into a sparse feature volume $\mb{X}_\text{s}$ using the same linear layer as Eq. \eqref{eq:upsample}, resulting in resolution $S^\text{vol}_\text{f} = 4S^\text{vol}=384$. Note that $\mb{X}_\text{s}$ only contains features computed from selected active volume tokens. We therefore combine it with the full dense feature volume $\mb{X}_\text{d}$ during volume rendering. During ray marching, if a sampled point falls into a voxel $(i, j, k)$ where the mask $\mb{M}^\text{vol}_{i, j, k}$ is true, we query high-frequency features from $\mb{X}_\text{s}$. Conversely, if the point lies in empty space, we query the low-frequency features from $\mb{X}_\text{d}$. For points on the boundary between the two, we compute a linear combination of $\mb{X}_\text{s}$ and $\mb{X}_\text{d}$ to ensure smooth transitions. Finally, the lightweight MLP decoder processes these queried features exactly as in the dense reconstruction transformer.
+
+\begin{figure}
+\caption{\textbf{Attention-score vs.\ 3D-aware selection.} Standard attention captures 2D-3D correspondence only in deep layers, whereas our 3D-aware routing ensures stable selection to enhance texture.}
+\end{figure}
+
+\subsection{3D-Aware Block Routing}
+\label{sec:3daware}
+Although our experiments show that LSRM benefits from an expanded context window and already improves fidelity over SOTA, standard NSA KV-block selection remains a bottleneck. In vanilla NSA, token blocks are chosen solely from attention scores against $\mb{k}^\text{cmp}$. As Fig. \ref{fig:attn_vs_3daware} illustrates, this data-driven routing often works in deeper layers, yet early transformer blocks frequently miss the most spatially relevant blocks, which cascades through the network and reduces final reconstruction quality.
+
+To address this, we propose a 3D-aware routing strategy that selects KV-blocks using the coarse geometry established in Stage 1. We first assign an explicit 3D coordinate to each token. A volume token's coordinate $\mb{p}^\text{vol}$ is simply its voxel-center position. For an image token corresponding to an $8\times 8$ patch, its 3D location $\mb{p}^\text{img}$ is defined as the foreground surface point with the highest opacity, rendered via the dense feature volume $\mb{X}_\text{d}$. We then define the 3D point sets $\mathcal{P}^\text{img}$ and $\mathcal{P}^\text{vol}$ for image and volume blocks as the collections of token coordinates in the block. Our geometry-based block-selection rules are:
+
+\paragraph{Image/Volume to Image Blocks}
+For a given query token with 3D coordinate $\mb{p} \in \{\mb{p}^\text{img}, \mb{p}^\text{vol}\}$, we first project $\mb{p}$ onto each input image plane using the known camera parameters. To limit computation, we retrieve the $B^\text{i}$ image blocks per view whose 2D centers are closest to this projection. Next, for each candidate block we compute the minimal 3D Euclidean distance between $\mb{p}$ and the point set $\mathcal{P}^\text{img}$. Finally, we select the $B^\text{i2i}$ (image queries) or $B^\text{v2i}$ (volume queries) candidates with the smallest such distances.
+
+\paragraph{Image/Volume to Volume Blocks}
+Given the query coordinate $\mb{p} \in \{\mb{p}^\text{img}, \mb{p}^\text{vol}\}$, we compute its 3D Euclidean distance to the spatial centers of all volume token blocks. We then select the $B^\text{i2v}$ (for image queries) or $B^\text{v2v}$ (for volume queries) volume blocks with the smallest center distances.
+
+Fig. \ref{fig:attn_vs_3daware} compares our \emph{volume-to-image} block selection against the original NSA mechanism on a converged model. The visualization confirms that our geometric approach establishes far more accurate 2D-3D correspondences. In Sec. \ref{sec:exp}, we show this enhanced spatially-aware routing translates to substantial improvements in reconstructed texture details (Fig. \ref{fig:gso_qual_abla} and Tab. \ref{tab:gso_quan}).
+
+\begin{figure}
+\caption{\textbf{Token count vs. training time.} Distribution of active tokens and their corresponding training times for resolutions $S^\text{img}=96$ and $S^\text{vol}=64$. Each point represents a single data instance.}
+\end{figure}
+
+\subsection{Custom Sequence Parallelism for Workload Balancing}
+\label{sec:seqp}
+
+\begin{figure}
+\caption{Custom sequence parallelism. Toy example assuming $\le$4 tokens per spatial block across [REDACTED]. (a) Tokens are distributed evenly without breaking spatial blocks. (b) Tokens return to their source [REDACTED] for decoding and volume rendering. (c) All-gather-KV ensures global context before every NSACrossAttn layer.}
+\end{figure}
+
+LSRM’s sparse tokenization yields highly variable active-token counts across instances, producing straggler [REDACTED] that stall training (Fig. \ref{fig:time_token_dist}) and tightly limit attainable resolution during multi-[REDACTED] training, since each step waits for the slowest worker. Early attempts to cap per-[REDACTED] tokens with reservoir sampling routinely dropped as many as one third of active tokens, which destabilized optimization. To balance this dynamic workload systematically, we adapt context parallelism \cite{korthikanti2023reducing} into a custom \textbf{block-aware sequence parallelism}. Unlike naive splits that break the block structure required by NSA, our scheme spreads tokens evenly across [REDACTED] while strictly keeping each spatial block on a single device. This preserves block locality, so window attention and KV-block compression are computed entirely on-device, with zero cross-[REDACTED] communication.
+
+To execute compressed (CmpAttn) and selected (SelAttn) attention over global context, tokens must still be routed efficiently. We use an All-gather-KV strategy \cite{liu2023ring,fang2024usp} that exploits our high KV compression. Concretely, we all-gather to replicate $(\mb{k}^cmp, \mb{v}^cmp)$ and $(\mb{k}, \mb{v})$ on every [REDACTED], while keeping queries ($\mb{q}$) locally sharded. Since the KV cache is small, the communication cost of this gather is modest. The result is a favorable trade-off that lets us balance compute across [REDACTED]. As shown in Fig. \ref{fig:seqp}, we perform an all-to-all collective before the first NSABlock to distribute token blocks globally, and then invoke all-gather on keys and values before SelAttn and CmpAttn.
+
+\subsection{Implementation, Training, and Inference Details}
+We train LSRM for novel-view synthesis (NVS) on 600K curated 3D models and then fine-tune it for inverse rendering. At each iteration, we randomly select 12--16 input views and 4 target views from 32 camera poses sampled on a sphere, following LIRM \cite{li2025lirm} and MeshLRM \cite{wei2024meshlrm} to ensure robustness to diverse camera trajectories. NVS training follows three stages: (1) We train the dense reconstruction transformer ($S^{\text{vol}}_{\text{d}}=16, S^{\text{img}}_{\text{d}}=32$), yielding a decoded volume resolution of $S^{\text{vol}}_{\text{df}}=64$ for $256 \times 256$ inputs. (2) We freeze the dense model and use its predictions to train the sparse reconstruction transformer on the fly. We start at lower resolutions ($S^{\text{img}}=64, S^{\text{vol}}=64$) to support larger batch sizes and quicker convergence. (3) We scale sparse resolutions to $S^{\text{img}}=96, S^{\text{vol}}=96$. This final stage relies on our custom block-aware sequence parallelism for stable training, with active image and volume token counts peaking at roughly 100K and 300K, respectively. Compared to recent SOTA like LIRM \cite{li2025lirm}---which processes a maximum of 8 images ($64 \times 64 \times 8 \approx 32\text{K}$ image tokens) and uses a hexaplane representation ($48 \times 48 \times 6 \approx 14\text{K}$ object tokens)---LSRM scales to $>\mathbf{2\times}$ more image tokens and $>\mathbf{20\times}$ more object tokens. These three stages require 5, 7, and [REDACTED], respectively, on [REDACTED]. Across all stages, we optimize rendering, foreground mask, and depth losses, adding a numerical normal loss \cite{li2025lirm} during the final 500--1000 iterations to boost geometric fidelity.
+
+Because our goal is to evaluate context-window scaling, we reduce compute by initializing inverse rendering from the converged NVS weights. We apply two task-specific architectural changes: (1) we encode background images with a linear layer \cite{li2025lirm} to better disentangle lighting from materials, and (2) we initialize the BRDF prediction head with pre-trained weights from $\textbf{MLP}_\text{c}$. We reuse the same 600K 3D models, rendering them under real HDR environment maps with extensive augmentations. Fine-tuning mirrors the three-stage NVS schedule. For efficiency, we initialize the first two stages directly from their NVS counterparts and halve the training iterations, while the final stage initializes from the converged second stage. Additional training and loss details are provided in Appendix~\ref{sec:app_details}.
+
+All inference experiments are conducted on [REDACTED]. With 16 input images at the highest resolution, LSRM requires [REDACTED] peak [REDACTED] memory, and the sparse reconstruction transformer reconstructs an object in about 5 seconds on average. This remains orders of magnitude faster than optimization-based alternatives \cite{sun2023neural,munkberg2022extracting} and is comparable to LIRM's iterative refinement when using the same number of views.
+
+\section{Experiments}
+\label{sec:exp}
+
+\begin{figure}
+\caption{\textbf{Qualitative NVS Results on the GSO Dataset.} LSRM significantly improves texture fidelity over prior SOTA \cite{li2025lirm}. Zoomed-in comparisons show that our method successfully recovers legible text (bottom left), complex geometry (top left) and sharp facial structures (right), whereas the baseline produces blurred artifacts.}
+\end{figure}
+
+\paragraph{Object-centric Novel View Synthesis}
+
+We evaluate the NVS quality of LSRM on the GSO dataset \cite{downs2022google}. Inputs are 16 uniformly sampled 768 × 768 views rendered with the camera configuration of \cite{li2025lirm}, and we render 12 768 × 768 novel views for evaluation. Following standard practice, ground-truth novel views are rendered at 512×512, and we downsample our predictions to this resolution before computing metrics. We compute PSNR, SSIM and LPIPS on the rendered RGB images, averaging over all objects and target views, and we use identical evaluation scripts across methods. Quantitative and qualitative results are summarized in Tab. \ref{tab:gso_quan} and Fig. \ref{fig:gso_qual}, respectively. In Tab. \ref{tab:gso_quan}, we compare LSRM against state-of-the-art feed-forward baselines. LIRM \cite{li2025lirm} uses the same number of input images via iterative refinement, but operates at a lower 512 × 512 resolution. By contrast, LSRM increases the active image and volume token counts during reconstruction, yielding a substantial boost in overall fidelity. Our full model improves PSNR by > 2.4 dB and reduces LPIPS by > 40\% relative to the strongest baseline. These gains are also evident qualitatively: LSRM produces sharper textures and recovers recognizable facial structure (e.g., the Little Mermaid and the bee). Even for objects with complex geometry (transformers, top left and bottom right), zoomed-in crops are nearly indistinguishable from ground truth. We additionally perform ablations to validate key components, including context-window scaling via $S^\text{img}$ and $S^\text{vol}$, as well as our 3D-aware block routing. Results in Tab. \ref{tab:gso_quan} and Fig. \ref{fig:gso_qual_abla} show that enlarging the context window provides the largest gains, while 3D-aware routing further sharpens fine-grained structures and restores previously distorted faces. Separately scaling the image-token and volume-token context lengths with 3D-aware routing shows that both contribute to reconstruction quality, with volume-token scaling having the larger impact: reducing $S^\text{vol}$ from 64 to 48 drops PSNR to 31.68, compared to 31.82 when reducing $S^\text{img}$ from 64 to 48.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Quantitative NVS Results on the GSO Dataset.} We compare LSRM against SOTA feed-forward baselines \cite{wei2024meshlrm,zhang2025gs, li2025lirm}. Our ablations evaluate the dense representation, context-window scaling through the image and volume token resolutions $S^\text{img}$ and $S^\text{vol}$, and 3D-aware block routing. Best, second best, and third best results are highlighted in \textcolor{red}{\textbf{red}}, \textcolor{orange}{orange}, and \textcolor{yellow!90!orange}{yellow}, respectively.}
+\label{tab:gso_quan}
+\setlength{\tabcolsep}{6pt}
+{
+\setlength{\tabcolsep}{1pt}
+\fontsize{6pt}{7pt}\selectfont
+\begin{tabular}{r ccc ccccccc}
+\toprule
+& \multicolumn{3}{c}{\textbf{Baselines}} & \multicolumn{7}{c}{\textbf{Ours (LSRM Ablations)}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-11}
+\multirow{2}{*}{\textbf{Metric}} & Mesh & GS & \multirow{2}{*}{LIRM} & \multirow{2}{*}{Dense} & $S^\text{img}\!=\!64$ & $S^\text{img}\!=\!48$ & \multicolumn{2}{c}{$S^{\text{img}}\!=\!S^{\text{vol}}=64$} & \multicolumn{2}{c}{$S^{\text{img}}\!=\!S^{\text{vol}}=96$} \\
+\cmidrule(lr){8-9} \cmidrule(lr){10-11}
+& -LRM & -LRM &  & model & $S^\text{vol}\!=\!48$ & $S^\text{vol}\!=\!64$ & w/o routing & w/ routing & w/o routing & w/ routing \\
+\midrule
+\textbf{PSNR ($\uparrow$)}    & 28.13 & 30.52 & 30.65 & 28.45 & 31.68 & 31.82 & 31.34 & \cellcolor{yellow!15}31.93 & \cellcolor{orange!15}32.72 & \cellcolor{red!15}\textbf{33.08} \\
+\textbf{SSIM ($\uparrow$)}    & 0.923 & 0.952 & 0.949 & 0.934 & 0.958 & 0.959 & 0.956 & \cellcolor{yellow!15}0.962 & \cellcolor{orange!15}{0.968} & \cellcolor{red!15}\textbf{0.971} \\
+\textbf{LPIPS ($\downarrow$)} & 0.093 & 0.050 & 0.054 & 0.079 & 0.044 & 0.043 & 0.045 & \cellcolor{yellow!15}0.040 & \cellcolor{orange!15}0.032 & \cellcolor{red!15}\textbf{0.028} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}
+\caption{\textbf{Qualitative Ablation Study on the GSO Dataset.} Visual comparisons demonstrate that both our 3D-aware block routing and increased spatial resolutions independently enhance texture fidelity and overall rendering quality.}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Quantitative Inverse Rendering Results.} We evaluate our approach against optimization-based and feed-forward baselines across three benchmarks. Notably, LSRM consistently achieves the lowest LPIPS across all datasets, a metric highly sensitive to fine texture quality and perceptual fidelity.}
+\label{tab:inv_render_quan}
+{
+\setlength{\tabcolsep}{1pt}
+\fontsize{6pt}{7pt}\selectfont
+\begin{tabular}{l ccccc cccc ccc}
+\toprule
+\multirow{2}{*}{\textbf{Method}} & \multicolumn{5}{c}{\textbf{StanfordORB} \cite{kuang2024stanford}} & \multicolumn{4}{c}{\textbf{DTC} \cite{dong2025digital}} & \multicolumn{3}{c}{\textbf{OWL} \cite{ummenhofer2024objects}} \\
+\cmidrule(lr){2-6} \cmidrule(lr){7-10} \cmidrule(lr){11-13}
+& \shortstack{PSNR-H\\$\uparrow$}
+& \shortstack{PSNR-L\\$\uparrow$}
+& \shortstack{SSIM\\$\uparrow$}
+& \shortstack{LPIPS\\$\downarrow$}
+& \shortstack{CD\\$\downarrow$}
+& \shortstack{PSNR-H\\$\uparrow$}
+& \shortstack{PSNR-L\\$\uparrow$}
+& \shortstack{SSIM\\$\uparrow$}
+& \shortstack{LPIPS\\$\downarrow$}
+& \shortstack{PSNR\\$\uparrow$}
+& \shortstack{SSIM\\$\uparrow$}
+& \shortstack{LPIPS\\$\downarrow$} \\
+\midrule
+NVDiffrecMc             & 24.43 & 31.60 & \cellcolor{yellow!15}0.972 & 0.036 & 0.51 & \cellcolor{yellow!15}27.78 & 34.55 & 0.952 & 0.042 & 19.82 & 0.73 & 0.389 \\
+InvRender               & 23.76 & 30.83 & 0.970 & 0.046 & 0.44 & \cellcolor{orange!15}29.52 & \cellcolor{red!15}\textbf{35.98} & \cellcolor{orange!15}0.961 & \cellcolor{yellow!15}0.037 & \cellcolor{orange!15}23.77 & \cellcolor{orange!15}0.78 & \cellcolor{yellow!15}0.369 \\
+NeuralPBIR              & \cellcolor{red!15}\textbf{26.01} & \cellcolor{red!15}\textbf{33.26} & \cellcolor{red!15}\textbf{0.979} & \cellcolor{orange!15}0.023 & \cellcolor{yellow!15}0.43 &  N/A  &  N/A  &  N/A  &  N/A  &  N/A  &  N/A &  N/A  \\
+LIRM                    & \cellcolor{yellow!15}25.09 & \cellcolor{yellow!15}32.45 & \cellcolor{yellow!15}0.972 & \cellcolor{yellow!15}0.025 & \cellcolor{orange!15}0.38 & 27.65 & \cellcolor{yellow!15}34.84 & \cellcolor{yellow!15}0.960 & \cellcolor{orange!15}0.031 & \cellcolor{yellow!15}23.27 & \cellcolor{yellow!15}0.77 & \cellcolor{orange!15}0.322 \\
+\textbf{Ours (LSRM)}    & \cellcolor{orange!15}25.47 & \cellcolor{orange!15}32.85 & \cellcolor{orange!15}0.977 & \cellcolor{red!15}\textbf{0.022} & \cellcolor{red!15}\textbf{0.29} & \cellcolor{red!15}\textbf{29.67} & \cellcolor{orange!15}35.66 & \cellcolor{red!15}\textbf{0.964} & \cellcolor{red!15}\textbf{0.025} & \cellcolor{red!15}\textbf{24.88} & \cellcolor{red!15}\textbf{0.79} & \cellcolor{red!15}\textbf{0.269} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}
+\caption{\textbf{Qualitative Inverse Rendering Results.} Visual comparisons against optimization-based and feed-forward baselines demonstrate that LSRM consistently recovers higher-fidelity textures and finer geometric details.}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Qualitative Results with Fewer Input Views.} LSRM preserves high-fidelity geometry and texture when evaluated with reduced-view inputs for both novel-view synthesis and inverse rendering, even though it is trained with 12--16 views.}
+\end{figure}
+
+\begin{table}[t]
+    \centering
+
+    \begin{minipage}[c]{0.43\linewidth}
+        {
+        \setlength{\tabcolsep}{1pt}
+        \fontsize{6pt}{7pt}\selectfont
+        \begin{tabular}{r cc cc}
+            \toprule
+            \multirow{2}{*}{\textbf{Metric}} & \multicolumn{2}{c}{\textbf{LIRM} \cite{li2025lirm}} & \multicolumn{2}{c}{\textbf{Ours (LSRM)}} \\
+            \cmidrule(lr){2-3} \cmidrule(lr){4-5}
+            & 8 views & 16 views & 8 views & 16 views \\
+            \midrule
+            \textbf{PSNR ($\uparrow$)}    & 30.48 & \cellcolor{yellow!15}30.56 & \cellcolor{orange!15}32.46 & \cellcolor{red!15}\textbf{33.08} \\
+            \textbf{SSIM ($\uparrow$)}    & 0.947 & \cellcolor{yellow!15}0.948 & \cellcolor{orange!15}0.968 & \cellcolor{red!15}\textbf{0.971} \\
+            \textbf{LPIPS ($\downarrow$)} & 0.056 & \cellcolor{yellow!15}0.054 & \cellcolor{orange!15}0.031 & \cellcolor{red!15}\textbf{0.028} \\
+            \bottomrule
+        \end{tabular}
+        }
+    \end{minipage}\hfill
+
+    \begin{minipage}[c]{0.55\linewidth}
+        \caption{\textbf{Quantitative NVS Results with Fewer Input Views.} On GSO \cite{downs2022google}, LSRM maintains strong performance with 8 input views and substantially outperforms LIRM using either 8 or 16 views.}
+        \label{tab:gso_quan_fewviews}
+    \end{minipage}
+\end{table}
+
+\begin{table}[th!]
+\centering
+\caption{\textbf{Quantitative Inverse Rendering Results with Fewer Input Views.} With only 6 input views, LSRM outperforms feed-forward relighting and inverse-rendering baselines across the evaluated benchmarks.}
+\label{tab:inv_render_quan_fewviews}
+{
+\setlength{\tabcolsep}{1pt}
+\fontsize{6pt}{7pt}\selectfont
+\begin{tabular}{c l ccccc cccc ccc}
+\toprule
+\multirow{2}{*}{\textbf{Views}} & \multirow{2}{*}{\textbf{Method}} & \multicolumn{5}{c}{\textbf{StanfordORB} \cite{kuang2024stanford}} & \multicolumn{4}{c}{\textbf{DTC} \cite{dong2025digital}} & \multicolumn{3}{c}{\textbf{OWL} \cite{ummenhofer2024objects}} \\
+\cmidrule(lr){3-7} \cmidrule(lr){8-11} \cmidrule(lr){12-14}
+&
+& \shortstack{PSNR-H\\$\uparrow$}
+& \shortstack{PSNR-L\\$\uparrow$}
+& \shortstack{SSIM\\$\uparrow$}
+& \shortstack{LPIPS\\$\downarrow$}
+& \shortstack{CD\\$\downarrow$}
+& \shortstack{PSNR-H\\$\uparrow$}
+& \shortstack{PSNR-L\\$\uparrow$}
+& \shortstack{SSIM\\$\uparrow$}
+& \shortstack{LPIPS\\$\downarrow$}
+& \shortstack{PSNR\\$\uparrow$}
+& \shortstack{SSIM\\$\uparrow$}
+& \shortstack{LPIPS\\$\downarrow$} \\
+\midrule
+\multirow{3}{*}{\textbf{6}}
+& RelitLRM             & \cellcolor{yellow!15}24.67 & \cellcolor{yellow!15}31.52 & \cellcolor{yellow!15}0.969 & \cellcolor{yellow!15}0.032 & N/A & N/A & N/A & N/A & N/A & \cellcolor{orange!15}23.08 & \cellcolor{orange!15}0.79 & \cellcolor{orange!15}0.284 \\
+& LIRM                 & \cellcolor{orange!15}24.76 & \cellcolor{orange!15}32.11 & \cellcolor{orange!15}0.971 & \cellcolor{orange!15}0.027 & \cellcolor{orange!15}0.48 & \cellcolor{orange!15}28.03 & \cellcolor{orange!15}34.28 & \cellcolor{orange!15}0.959 & \cellcolor{orange!15}0.034 & \cellcolor{yellow!15}22.70 & \cellcolor{yellow!15}0.76 & \cellcolor{yellow!15}0.326 \\
+& \textbf{Ours} & \cellcolor{red!15}\textbf{25.57} & \cellcolor{red!15}\textbf{32.74} & \cellcolor{red!15}\textbf{0.975} & \cellcolor{red!15}\textbf{0.023} & \cellcolor{red!15}\textbf{0.32} & \cellcolor{red!15}\textbf{29.09} & \cellcolor{red!15}\textbf{35.16} & \cellcolor{red!15}\textbf{0.961} & \cellcolor{red!15}\textbf{0.028} & \cellcolor{red!15}\textbf{24.43} & \cellcolor{red!15}\textbf{0.80} & \cellcolor{red!15}\textbf{0.255} \\
+\midrule
+\textbf{18} & \textbf{Ours} & 25.47 & 32.85 & 0.978 & 0.022 & 0.29 & 29.67 & 35.66 & 0.965 & 0.025 & 24.88 & 0.79 & 0.269 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{Object-centric Inverse Rendering}  We evaluate LSRM’s inverse-rendering extension on three widely used benchmarks: StanfordORB \cite{kuang2024stanford}, DigitalTwinCatalogue (DTC) \cite{dong2025digital}, and ObjectsWithLighting (OWL) \cite{ummenhofer2024objects}. These datasets span diverse materials, illumination, and capture setups, offering a stringent test of relightability, texture fidelity, and geometric consistency. We focus our comparisons on optimization-based and feed-forward baselines with strong reported quantitative results or available qualitative comparisons. As summarized in Tab.~\ref{tab:inv_render_quan}, LSRM consistently outperforms prior feed-forward baselines. However, gains in pixel-wise metrics such as PSNR are comparatively modest. This reflects the inherently ill-posed nature of inverse rendering: although LSRM recovers high-fidelity geometry and texture details, global ambiguities—e.g., slight global shifts in albedo, roughness and metallicity maps—can disproportionately penalize PSNR. In contrast, on perceptual metrics like LPIPS, which emphasize high-frequency structure, LSRM shows substantial improvements, reaching performance comparable to SOTA optimization-based methods.
+
+Qualitative results in Fig.~\ref{fig:inv} corroborate these gains in texture fidelity. For example, LSRM recovers legible text (the ``Nutrition Facts'' and ``Calories 0'' label on the can, top right) and fine textures (the golden leaves and flowers on the teapot, top right and bottom left). Beyond appearance, LSRM also improves geometry, accurately recovering the small fence in front of the birdhouse. This geometric accuracy is reflected in StanfordORB Chamfer Distance (CD), which drops markedly relative to LIRM and optimization-based approaches.
+
+\paragraph{Generalization to Smaller Number of Views}
+Since the primary focus of LSRM is to significantly scale the context window for both image and volume tokens, we maintain the number of input images between 12 and 16 during training and do not fine-tune our models on fewer images. Surprisingly, both our feed-forward 3D reconstruction and inverse rendering models generalize well to a smaller number of input views, outperforming the prior state-of-the-art, LIRM \cite{li2025lirm}, which was explicitly trained on 4 to 8 images. We evaluate this generalization capability for novel-view synthesis on the GSO dataset \cite{downs2022google}. As summarized in Tab. \ref{tab:gso_quan_fewviews} and Fig. \ref{fig:qual_fewviews}, providing fewer views causes only a slight drop in texture sharpness compared to the full 16-view input. However, our results remain substantially superior to LIRM whether using 8 or 16 input views, as reflected in the quantitative metrics. Specifically, our 8-view results achieve close to a \textbf{2 dB} increase in PSNR compared to the 16-view LIRM, which corresponds to an approximate \textbf{37\%} drop in MSE loss, while the LPIPS loss drops by more than \textbf{40\%}. We observe a similar phenomenon in inverse rendering, where LSRM consistently outperforms LIRM using only 6 input views. Furthermore, evaluating on fewer views enables a fair comparison with RelitLRM \cite{zhang2024relitlrm}, another feed-forward relighting model. Unlike our approach, RelitLRM does not explicitly predict material reflectance; rather, it relies on a generative network to synthesize novel lighting appearances, resulting in slower inference. Nevertheless, LSRM outperforms both RelitLRM and LIRM across two popular relighting benchmarks (see Tab. \ref{tab:inv_render_quan_fewviews}), with qualitative results in Fig. \ref{fig:qual_fewviews} corroborating these improvements.
+
+\appendix
+\section*{Supplementary Material}
+
+This appendix provides additional implementation details and extended evaluations:
+\begin{itemize}
+    \item \textbf{Native Sparse Attention:} We describe the attention branches used by NSA and discuss the compressed KV layout required for efficient Triton kernels.
+    \item \textbf{Training details and losses:} We report stage-wise hyperparameters and the loss functions used for novel view synthesis and inverse rendering.
+    \item \textbf{Additional evaluation results:} We provide depth and normal comparisons, robustness analysis for Stage 1 geometric errors, and comparisons with 3D Gaussian optimization.
+\end{itemize}
+
+\section{Background: Native Sparse Attention}
+\label{sec:app_nsa}
+
+NSA is a hardware-friendly mechanism designed for highly efficient end-to-end training and inference on modern [REDACTED]. We adopt NSA to scale the context window because, unlike earlier sparse-attention schemes that impose fixed block-to-block patterns \cite{zaheer2020big,child2019generating}, NSA lets each query adaptively choose the sparse KV-blocks it attends to, which we find essential for high-fidelity reconstruction. Let $\mb{q} \in \mathbb{R}^{N_x \times h_q \times d_h}$ and $\mb{k}, \mb{v} \in \mathbb{R}^{N_y \times h_{kv} \times d_h}$ denote the query, key, and value tensors computed from the input token sequences $\mb{x} \in \mathbb{R}^{N_x \times d}$ and $\mb{y} \in \mathbb{R}^{N_y \times d}$, respectively. Note that in self-attention, $\mb{x}$ and $\mb{y}$ are the same tensor. Here, $N_x$ and $N_y$ represent the sequence lengths, $h_q$ and $h_{kv}$ denote the number of heads for queries and keys/values, and $d_h$ is the head dimension, so $d = h_q \times d_h$. NSA dynamically selects and recomputes keys $\mb{k}_i^{(\cdot)}$ and values $\mb{v}_i^{(\cdot)}$ for each query $\mb{q}_i \in \mathbb{R}^{h_q \times d_h}$ using specific strategies based on original $\mb{q}$, $\mb{k}$, and $\mb{v}$. The slightly simplified variant employed in LSRM is formulated as follows:
+
+\paragraph{Compressed} ($\mb{k}^\text{cmp}, \mb{v}^\text{cmp}$): We divide $\mb{k}$ and $\mb{v}$ into $B$ non-overlapping blocks, where $B \ll N_y$. The keys and values within each block are then compressed into a single key-value pair $\mb{k}^\text{cmp}, \mb{v}^\text{cmp}$. Note that because $\mb{k}^\text{cmp}$ and $\mb{v}^\text{cmp}$ are identical for all queries, we omit the subscript $i$ for them.
+
+\paragraph{Selected} ($\mb{k}_i^\text{sel}, \mb{v}_i^\text{sel}$): For each query $\mb{q}_i$, we compute its attention scores against the compressed keys $\mb{k}^\text{cmp}$ and select the top $B^\text{sel}$ KV-blocks (with $B^\text{sel} \ll B$). We then define $\mb{k}^\text{sel}_i, \mb{v}^\text{sel}_i$ as the set of all original keys and values contained within these $B^\text{sel}$ selected blocks.
+
+\paragraph{Window} ($\mb{k}_i^\text{win}, \mb{v}_i^\text{win}$): For each query $\mb{q}_i$, we define $\mb{k}^\text{win}_i, \mb{v}^\text{win}_i$ as all keys and values located in the same block as the original $\mb{k}_i$ and $\mb{v}_i$.
+
+Our NSACrossAttn layer outputs a gated combination of these three attention branches. Let $\mb{o}_i$ denote the output for query $\mb{q}_i$:
+\begin{align}
+\mb{o}_i &= \mb{w}_i^{\text{cmp}} \text{CmpAttn}(\mb{q}_i, \mb{k}^\text{cmp}, \mb{v}^\text{cmp}) + \mb{w}_i^{\text{sel}} \text{SelAttn}(\mb{q}_i, \mb{k}^\text{sel}_i, \mb{v}^\text{sel}_i) \nonumber \\
+&\quad + \mb{w}_i^{\text{win}} \text{WinAttn}(\mb{q}_i, \mb{k}^\text{win}_i, \mb{v}^\text{win}_i) \label{eq:nsa_1} \\
+\mb{w}_i^{\text{cmp}}, \mb{w}_i^{\text{sel}}, \mb{w}_i^{\text{win}} &= \text{Sigmoid}(\text{Linear}_{\text{gate}}(\mb{x}_i)) \label{eq:nsa_2}
+\end{align}
+Following Qiu et al. \cite{qiu2025gated}, we predict gating weights $\mb{w}_i^{\text{cmp}}, \mb{w}_i^{\text{sel}}, \mb{w}_i^{\text{win}}$ with the same dimension as $\mb{x}_i$ to ensure more stable training. These three attention branches are highly complementary: $\text{CmpAttn}$ efficiently captures global context due to its reduced sequence length ($B \ll N_y$), $\text{SelAttn}$ retrieves fine-grained details from the most relevant regions with low computational cost ($B^\text{sel} \ll B$), and $\text{WinAttn}$ models strictly local context with minimal overhead.
+
+Among the three branches, $\text{CmpAttn}$ and $\text{WinAttn}$ can be directly implemented with FlashAttn \cite{dao2023flashattention}. $\text{SelAttn}$, however, requires a custom Triton kernel \cite{tillet2021triton} because each query $\mb{q}_i$ attends to a dynamically chosen sparse set of KV-blocks. Instead of loading a full block of queries and KV pairs into SRAM, NSA leverages the high compression ratio of GQA \cite{ainslie2023gqa} to load multiple query heads together with a single shared head of $\mb{k}^{\text{sel}}_i$ and $\mb{v}^{\text{sel}}_i$. To fully utilize [REDACTED] Tensor Cores, the ratio $h_q / h_{kv}$ should be a multiple of 16 \cite{lai2025nativesparseattention}. In LSRM, we build on the PyTorch reference implementation \cite{wang2025nativesparseattentionpytorch} and adapt the Triton implementation \cite{lai2025nativesparseattention}, setting $h_q = 32$ and $h_{kv} = 2$. This high ratio also enables more efficient sequence parallelism, as discussed in Sec.~\ref{sec:seqp}.
+
+\section{Additional Training Details and Loss Functions}
+\label{sec:app_details}
+We optimize our model with AdamW \cite{loshchilov2018decoupled}, using $\beta_1=0.9$ and $\beta_2=0.95$. To improve training stability, we apply weight normalization and QK normalization \cite{henry2020query}. During training, we use Fully Sharded Data Parallel (FSDP) in fully sharded mode, wrapping the dense reconstruction transformer, the sparse reconstruction transformer, and the frozen DINOv3 \cite{simeoni2025dinov3} encoder to reduce [REDACTED] memory consumption. For NSA, we keep the block sizes fixed at $8^3$ for volume tokens and $8^2$ for image tokens across all resolutions, while adjusting the number of selected blocks according to the image and volume resolutions. Key hyperparameters---including learning rates, batch sizes, selected block counts, and crop sizes across training stages---are detailed in Tab.~\ref{tab:hyperpara_supp}.
+
+\begin{table}[t]
+    \centering
+    \caption{\textbf{Training details.} Hyperparameters across the three training stages. $M$ denotes the number of input images.}
+    \label{tab:hyperpara_supp}
+    {
+    \setlength{\tabcolsep}{1pt}
+    \fontsize{6pt}{7pt}\selectfont
+    \begin{tabular}{l c c c c c c}
+        \toprule
+        \multirow{2}{*}{\textbf{Stage}} & \multirow{2}{*}{Iterations} & Learning & Batch & Crop & \multicolumn{2}{c}{Top-$k$ Block Selection} \\
+        \cmidrule(lr){6-7}
+         &  & Rate & Size & Size & Vol $B^\text{i2v}, B^\text{v2v}$ & Img $B^\text{v2i}, B^\text{i2i}$ \\
+        \midrule
+        \textbf{Stage 1} & 16K & $4{\times}10^{-4} \rightarrow 1{\times}10^{-4}$ & 8 & 192 & N/A & N/A \\
+        \textbf{Stage 2} & 12K & $1{\times}10^{-4} \rightarrow 4{\times}10^{-5}$ & 4 & 384 & 8 & $2M$ \\
+        \textbf{Stage 3} & 3K & $4{\times}10^{-5} \rightarrow 1{\times}10^{-5}$ & 1 & 512 & 16 & $4M$ \\
+        \bottomrule
+    \end{tabular}
+    }
+\end{table}
+
+Inverse-rendering fine-tuning follows the same stage-wise hyperparameter schedule, with the first two stages initialized from their NVS counterparts and trained for half of the listed iterations.
+
+For novel view synthesis, we supervise rendered target views using appearance, foreground-mask, depth, and numerical normal losses from ground-truth synthetic 3D data. The appearance loss combines pixel-space MSE with LPIPS \cite{zhang2018unreasonable}, which we find important for preserving texture quality. All loss terms are evaluated by rendering the decoded volume representation into target views. To reduce the memory cost of LPIPS, we use deferred rendering \cite{zhang2022arf}, which caches full-image gradients and back-propagates through the MLP decoder and volume representation patch by patch. The novel-view synthesis objective is:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_\text{NVS} =
+{}&\mathcal{L}^\text{app}_\text{MSE} + 2\mathcal{L}^\text{app}_\text{LPIPS} + \mathcal{L}^\text{mask}_\text{MSE} \\
+&+ 10\mathcal{L}^\text{depth}_\text{MSE} + 2\mathcal{L}^\text{normal}_\text{MSE}.
+\end{aligned}
+\end{equation}
+We apply the numerical normal loss only during the final 500--1000 iterations to boost geometric fidelity, as it requires $3\times$ more samples during volume ray tracing. For inverse rendering, we replace the appearance loss with an albedo loss and further add MSE losses on the roughness and metallicity maps:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_\text{IR} =
+{}&\mathcal{L}^\text{albedo}_\text{MSE} + 2\mathcal{L}^\text{albedo}_\text{LPIPS} + \mathcal{L}^\text{rough}_\text{MSE} + \mathcal{L}^\text{metal}_\text{MSE} \\
+&+ \mathcal{L}^\text{mask}_\text{MSE} + 10\mathcal{L}^\text{depth}_\text{MSE} + 2\mathcal{L}^\text{normal}_\text{MSE}.
+\end{aligned}
+\end{equation}
+We compute all material losses in sRGB space, which empirically improves reconstruction quality compared to linear RGB space.
+
+\section{Additional Evaluation Results}
+\label{sec:app_evaluation}
+
+\paragraph{Depth and normal comparisons} We further evaluate our normal and depth predictions on the DTC \cite{dong2025digital} dataset.  Similar to recent feed-forward reconstruction methods \cite{li2025lirm}, LSRM demonstrates significantly greater robustness when handling highly specular surfaces compared to traditional optimization-based methods.
+
+\begin{table}[t]
+    \centering
+
+    \begin{minipage}[c]{0.55\linewidth}
+        \centering
+       \setlength{\tabcolsep}{1pt}
+        \fontsize{6pt}{7pt}\selectfont
+        {
+        \begin{tabular}{l cc}
+            \toprule
+            \textbf{Method} & \textbf{Normal} ($\downarrow$) & \textbf{Depth} ($\downarrow$) \\
+            \midrule
+            NVDiffrecMc          & \cellcolor{yellow!15}0.06 & \cellcolor{yellow!15}0.02 \\
+            InvRender            & \cellcolor{red!15}\textbf{0.03} & 0.22 \\
+            LIRM                 & \cellcolor{orange!15}0.05 & \cellcolor{orange!15}0.017 \\
+            \textbf{Ours (LSRM)} & \cellcolor{red!15}\textbf{0.03} & \cellcolor{red!15}\textbf{0.008} \\
+            \bottomrule
+        \end{tabular}
+        }
+    \end{minipage}\hfill
+
+    \begin{minipage}[c]{0.4\linewidth}
+        \caption{\textbf{Quantitative Geometry Evaluation.} Normal and depth reconstruction results on the DigitalTwinCatalogue \cite{dong2025digital} dataset.}
+        \label{tab:inv_render_depth_normal}
+    \end{minipage}
+\end{table}
+
+\paragraph{Robustness to Stage 1 geometric error:} The coarse geometric reconstruction not only provides the geometric cue for 3D-aware block routing, it also determines which tokens are activated in the Stage 2 sparse reconstruction transformer.
+
+\paragraph{Comparison with the 3D Gaussian baseline} We compared LSRM against 3DGS on 10 randomly selected GSO models. As shown in Tab. \ref{tab:optimization}, LSRM using 8 to 16 views remains competitive with 3DGS using 64 views, while requiring orders of magnitude less time. Furthermore, LSRM significantly outperforms 3DGS when constrained to 16 or 32 views. This demonstrates that LSRM effectively narrows the quality gap between feed-forward and optimization-based methods.
+
+\begin{table}[t]
+    \centering
+    \begin{minipage}[c]{0.5\linewidth}
+        \centering
+        \setlength{\tabcolsep}{1pt}
+        \fontsize{6pt}{7pt}\selectfont
+        {
+        \begin{tabular}{lcccccc}
+            \toprule
+            & \multicolumn{3}{c}{\textbf{3D Gaussian (3DGS)}} & & \multicolumn{2}{c}{\textbf{LSRM (Ours)}} \\
+            \cmidrule{2-4} \cmidrule{6-7}
+            \textbf{Metric} & 16 views & 32 views & 64 views & & 8 views & 16 views \\
+            \midrule
+            PSNR ($\uparrow$)  & 25.10 & 31.63 & \cellcolor{yellow!30}33.44 & & \cellcolor{orange!30}33.68 & \cellcolor{red!30}\textbf{34.17} \\
+            SSIM ($\uparrow$)  & 0.944 & \cellcolor{orange!30}0.980 & \cellcolor{red!30}\textbf{0.985} & & 0.970 & \cellcolor{yellow!30}0.973 \\
+            LPIPS ($\downarrow$) & 0.160 & 0.049 & \cellcolor{red!30}\textbf{0.022} & & \cellcolor{yellow!30}0.027 & \cellcolor{orange!30}0.025 \\
+            \bottomrule
+        \end{tabular}
+        }
+    \end{minipage}\hfill
+    \begin{minipage}[c]{0.44\linewidth}
+        \caption{\textbf{Quantitative NVS comparisons with optimization-based baselines.} Comparisons between 3DGS and LSRM on GSO show that LSRM narrows the quality gap between feed-forward and optimization-based methods.}
+        \label{tab:optimization}
+    \end{minipage}
+\end{table}

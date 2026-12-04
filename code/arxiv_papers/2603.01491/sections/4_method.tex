@@ -1,0 +1,90 @@
+
+In this section, we first introduce our novel physically-based regularization termed radiometric consistency. Building on this, we present our inverse rendering framework called Radiometrically Consistent Gaussian Surfels (RadioGS), followed by our efficient relighting method based on our radiometric consistency.
+
+\subsection{Radiometric Consistency for Gaussian Surfels}\label{sec:rad}
+Modeling accurate indirect illumination and inter-reflections between Gaussian surfels is crucial for robust decomposition of lighting and material information. Recent GS-based inverse rendering methods query indirect radiance directly from Gaussian surfels, but the surfel radiances are supervised only through reconstruction from the training images. As a result, surfel radiances along directions that are unseen by camera rays can lead to arbitrary values while still fitting the training images, degrading the stability and accuracy of indirect illumination (top-right diagram of Fig.~\ref{fig:framework}). 
+To address this issue, we introduce radiometric consistency, a novel physically-based constraint that guides Gaussian surfel radiances for unobserved directions based on the physically-based rendering process (bottom-right diagram of Fig.~\ref{fig:framework}).
+
+
+\begin{figure}[t]
+\begin{center}
+\includegraphics[trim=0cm 0cm 1cm 0cm,clip,width=0.95\linewidth]{figures_cam/framework.pdf}
+\end{center}
+\caption{
+\textbf{Overview of our RadioGS.} 
+\textbf{Left: }Our radiometric consistency loss $\mathcal{L}_{rad}$ provides physically-based supervision on indirect radiances from views unobserved by image reconstruction loss $\mathcal{L}_{recon}$, by enforcing consistency between surfel radiance $L_\mathbf{G}$ and physically-based rendered (PBR) radiance $L_\mathbf{G}^\mathbf{PBR}$ of Gaussian surfels. 
+Radiometric consistency is seamlessly integrated into the inverse rendering framework, guiding Gaussian surfels to obtain physically-based radiance for delivering realistic indirect radiance to other surfels. 2D Gaussian ray tracing is deployed to jointly optimize ray-traced Gaussian surfels with our radiometric consistency loss. \textbf{Right:} Black-dotted arrows show NVS supervision, which leaves the occluded green Gaussian unconstrained. Pink-dotted arrows show our radiometric consistency providing additional supervision on its outgoing radiance along unseen directions (e.g., towards other Gaussian surfels).
+}
+\label{fig:framework}
+\end{figure}
+
+
+\subsubsection{Formulation} 
+We consider a set of Gaussian surfels $\mathbf{G}=\{\mathcal{G}_j\}$ pretrained for novel-view synthesis (NVS) with each surfel $\mathcal{G}_j$. 
+Let us denote the surfel radiance at position $x$ towards direction $\omega_o$, as $L_\mathbf{G}(x,\omega_o)$, which is queried from spherical harmonics coefficients of the corresponding Gaussian surfel.
+Each surfel has optimizable parameters for albedo and roughness.
+Direct illumination $L_{dir}(\omega_i)$ is represented by an environment cubemap for inverse rendering.
+
+The core principle of our radiometric consistency is that the learned outgoing radiance of a surfel should match its physically-rendered radiance, as dictated by the rendering equation (Eq~\ref{eq:rend_eq}).
+We formulate our principle as a residual minimization problem.
+Following Eq.~\ref{eq:rend_eq}, the residual $r_\mathbf{G}$ can be expressed as the difference between the surfel radiance $L_{\mathbf{G}}$ and the physically-based rendered radiance $L_\mathbf{G}^\mathbf{PBR}$ as below:
+\begin{equation}\label{eq:pbr_rad}
+    L_\mathbf{G}^\mathbf{PBR}(x,\omega_o) = \int_{\Omega}{f_r\left(x,\omega_o,\omega_i;\mathbf{G}\right)\left(V(x,\omega_i;\mathbf{G})L_{dir}(\omega_i)+L_{ind}(x,\omega_i;\mathbf{G})\right)(\omega_i\cdot n_{x})d\omega_{i}},
+\end{equation}
+\begin{equation}\label{eq:residual}
+\mathcal{R}_\mathbf{G}(x,\omega_o)=L_\mathbf{G}(x,\omega_o) - L_\mathbf{G}^\mathbf{PBR}(x,\omega_o),
+\end{equation}
+where $L_\mathbf{G}^\mathbf{PBR}$ is the radiance calculated by physically-based rendering,
+$f_r(\cdot;\mathbf{G})$, $V(\cdot;\mathbf{G})$, and $L_{ind}(\cdot;\mathbf{G})$ are the BRDF, visibility, and indirect light induced by Gaussian surfels $\mathbf{G}$ based on Eq.~\ref{eq:brdf} and Eq.~\ref{eq:illum}, respectively.
+
+Our radiometric consistency aims to reduce the $l_1$-norm of the residual over all Gaussian surfels and all possible directions $\omega_o$ denoted as $\mathcal{L}_{rad}$:
+\begin{equation}
+\label{eq:opt.rad}
+\mathcal{L}_{rad}(\mathbf{G})=\mathbb{E}_{j,\omega_o}\left[\lVert \mathcal{R}_\mathbf{G}\rVert_1 \right].
+\end{equation}
+
+Minimizing the residual norm $\lVert \mathcal{R}_\mathbf{G} \rVert_1$ establishes a self-correcting feedback loop based on the rendering equation. On one hand, the physically-rendered radiance $L_\mathbf{G}^\mathbf{PBR}$ serves as a physically grounded target, guiding the surfel radiance $L_\mathbf{G}$ to represent global illumination for unobserved viewpoints, based on the rendering equation. On the other hand, the well-constrained surfel radiances $L_\mathbf{G}$ towards camera viewpoints provide a strong supervisory signal that is propagated to the surfel radiances contributing to the indirect illumination term $L_{ind}$ of Eq.~\ref{eq:pbr_rad}. This synergistic process allows the Gaussian surfels to obtain physically grounded radiances, thereby providing physically-induced illumination for other surfels.
+
+\subsubsection{2D Gaussian Ray Tracing and Monte Carlo Sampling}\label{sec:2dgrt}
+Obtaining the visibility $V(\cdot;\mathbf{G})$ and indirect radiance $L_{ind}(\cdot;\mathbf{G})$ from Gaussian surfels is critical for creating our self-correcting feedback loop based on the inter-reflection among surfels.
+Point-based ray tracing has been applied to precompute visibility~\citep{gao2024r3dg, guo2024prtgs} and to query indirect radiance~\citep{sun2025svgir} from Gaussian primitives, but lacks the differentiability and speed required for use during optimization.
+Inspired by recent works leveraging differentiable Gaussian ray tracing~\citep{moenne20243dgrt, xie2024envgs}, we deploy a 2D Gaussian ray tracer from IRGS~\citep{gu2024irgs} to leverage optimization through ray-traced surfels for radiometric consistency. 
+2D Gaussian ray tracing brings seamless integration with our Gaussian surfels by sharing the same ray-splat intersection that defines the contribution of Gaussian surfels.
+
+\rev{Given a ray with the origin $x$ and the direction $\omega_i$, our ray tracer $\mathrm{Trace}(x,\omega_i;\mathbf{G})=\left(L_{trace},T_{trace}\right)$ gathers Gaussian surfels intersecting the ray and returns accumulated radiance $L_{trace}$ and the final transmittance $T_{trace}$ following the alpha-blending process of Eq.~\ref{eq:2dgs-raster}. We use ray-traced radiance $L_{trace}$ directly as indirect radiance $L_{ind}(x,\omega_i;\mathbf{G})$ and the complement of transmittance $1-T_{trace}$ as visibility $V(x,\omega_i;\mathbf{G}))$, respectively.}
+Using our ray tracer, we acquire the Monte Carlo estimate of the integral in Eq.~\ref{eq:residual} as below:
+\begin{equation}\label{eq:MC_rend}
+L_\mathbf{G}^\mathbf{PBR}(x, \omega_o) \approx \frac{2\pi}{N_s}\sum^{N_s}_{i=1}{f_r(x,\omega_o,\omega_i;\mathbf{G})\left(V(x,\omega_i;\mathbf{G})L_{dir}(\omega_i)+L_{ind}(x,\omega_i;\mathbf{G})\right)(\omega_i\cdot n_x)},
+\end{equation}
+where we uniformly sample $N_s$ incident directions $\omega_i$ over the hemisphere defined by the surfel normal $n_x$.
+
+We also perform Monte Carlo sampling on Gaussian surfels $\mathbf{G}$ and direction $\omega_o$ for residual estimation. We randomly sample $N_g$ surfels for each optimization step, and also sample random directions on the hemisphere defined by the normal of each sampled surfel to generate guidance towards unobserved directions. In addition, we additionally sample the directions towards camera viewpoint to propagate well-constraint supervisory signal to ray-traced Gaussian surfels. 
+In conclusion, our design for residual estimation allows us to efficiently deploy radiometric consistency, generating self-correcting training signals explicitly for surfel radiance $L_\mathbf{G}$ and PBR radiance $L_\mathbf{G}^\mathbf{PBR}$ to satisfy the physical constraint of the rendering equation. 
+
+\subsection{Inverse rendering with Radiometrically Consistent Gaussian Surfels}
+\label{sec:inv-rendering-rad}
+In this section, we introduce our inverse rendering framework RadioGS, optimizing Gaussian surfels for inverse rendering under the \rev{physically-based} constraints from our radiometric consistency.
+Our framework operates in two stages to ensure both stable training and accuracy. We then introduce our efficient relighting strategy based on radiometric consistency.
+
+\textbf{Initialization.}
+Existing works initialize geometry via NVS pre-training prior to tackling inverse rendering. To incorporate our \rev{physically-based} constraint during initialization, we additionally introduce a simplified version of our radiometric consistency loss, using an efficient split-sum approximation~\citep{munkberg2022extracting} instead of the Monte Carlo estimate. Our approximation avoids training instability from oscillating geometry during the early optimization stage, resulting in a robust geometric foundation that is efficiently regularized based on our \rev{physically-based} constraint (see the table of Figure~\ref{fig:ablation} for ablation).
+Following 2DGS~\citep{huang20242dgs}, we apply image reconstruction loss $\mathcal{L}_{recon}$ to images rasterized by surfel radiance $L_\mathbf{G}$, depth distortion loss $\mathcal{L}_{dist}$, normal-depth consistency loss $\mathcal{L}_{n}$, normal smoothing loss $\mathcal{L}_{ns}$, and mask-entropy loss $\mathcal{L}_{mask}$. We also add image reconstruction loss $\mathcal{L}_{recon}^{\mathbf{PBR}}$ to images rasterized by physically-rendered radiance $L_\mathbf{G}^\mathbf{PBR}$, which is approximated using the split-sum approximation.
+Thus, the total loss for the initialization stage is a weighted sum of the loss components as below:
+\begin{equation} \label{eq:init_loss}
+\mathcal{L}_{init} = \mathcal{L}_{recon} + \mathcal{L}_{recon}^{\mathbf{PBR}}+ \lambda_{rad}\mathcal{L}_{rad}+\lambda_{dist}\mathcal{L}_{dist}+\lambda_{n}\mathcal{L}_{n} + \lambda_{ns}\mathcal{L}_{ns} + \lambda_{m}\mathcal{L}_{m}.    
+\end{equation}
+
+\textbf{Inverse Rendering.}
+With our initialized Gaussian surfels, we proceed to the main inverse rendering stage by leveraging the full Monte Carlo-estimated radiometric consistency loss $\mathcal{L}_{rad}$ to accurately model complex inter-reflections. 
+We additionally use smoothing losses for rasterized albedo and roughness, denoted as $\mathcal{L}_{as}$ and $\mathcal{L}_{rs}$, to encourage spatial coherence of material features. Finally, a light prior loss $\mathcal{L}_{light}$~\citep{liu2023nero} is applied to encourage the rendered incident diffuse illumination to adopt a natural white appearance.
+Thus, the total optimization objective for inverse rendering is a weighted sum of loss components as below:
+\begin{equation}\label{eq:inv_loss}
+\mathcal{L}_{inv} = \mathcal{L}_{init}+\lambda_{as}\mathcal{L}_{as}+\lambda_{rs}\mathcal{L}_{rs} + \lambda_{light}\mathcal{L}_{light}.
+\end{equation}
+Please refer to \ref{appx:impl_details} for the details of additional loss functions $\mathcal{L}_{recon}$, $\mathcal{L}_{recon}^{\mathbf{PBR}}$, $\mathcal{L}_{ns}$, $\mathcal{L}_{m}$, $\mathcal{L}_{as}$, $\mathcal{L}_{rs}$, and $\mathcal{L}_{light}$, and the learning rates of Gaussian surfel parameters.
+
+\textbf{Relighting.}
+Once the lighting condition changes, surfel radiances cannot provide indirect illumination, since they are specifically optimized for the previous lighting condition. Instead, we query indirect radiances following IRGS~\citep{gu2024irgs} by alpha-blending the normal, albedo, and roughness towards the incident direction using Gaussian ray tracing, and applying a split-sum approximation to efficiently estimate the incident radiance. 
+However, storing numerous incident radiances per surfel and re-estimating outgoing radiances based on Eq.~\ref{eq:MC_rend} consumes additional rendering time.
+
+To this end, we introduce a finetuning-based relighting approach that leverages radiometric consistency. Radiometric consistency allows surfel radiances to rapidly adapt to new lighting conditions. Given a new lighting condition, we perform a few finetuning iterations exclusively on the surfel radiances by minimizing our radiometric consistency loss $\mathcal{L}_{rad}$. Once finetuning is complete, the scene can be rendered from any viewpoint using only surfel radiances. Please refer to Figure~\ref{fig:finetune_illust} of Appendix.\ref{appx:additional_finetuning} for additional illustration on our finetuning method.

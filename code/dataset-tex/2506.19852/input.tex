@@ -1,0 +1,651 @@
+% paper_id: 2506.19852
+% compute information is masked as [REDACTED]
+\title{Radial Attention\xspace: $\bigO{n \log n}$ Sparse Attention\\with Energy Decay for Long Video Generation}
+
+\begin{quote}\end{quote}
+
+\begin{figure}
+\caption{
+
+        We present Radial Attention\xspace, a sparse attention mechanism with $\bigO{n \log n}$ computational complexity. Radial Attention\xspace accelerates pre-trained HunyuanVideo~\cite{kong2024hunyuanvideo} by 1.9× at its default video length while maintaining comparable video quality. When generating 4× longer videos, it reduces tuning costs by up to 4.4× and speeds up inference by up to 3.7× versus dense attention.
+    }
+\end{figure}
+
+\begin{abstract}
+    Recent advances in diffusion models have enabled high-quality video generation, but the additional temporal dimension significantly increases computational costs, making training and inference on long videos prohibitively expensive. In this paper, we identify a phenomenon we term \textit{Spatiotemporal Energy Decay} in video diffusion models: post-softmax attention scores diminish as spatial and temporal distance between tokens increase, akin to the physical decay of signal or waves over space and time in nature.   Moreover, it allows pre-trained video diffusion models to extend their generation length with efficient LoRA-based fine-tuning.  With minimal tuning, it enables video generation up to 4× longer while reducing training costs by up to 4.4× compared to direct fine-tuning and accelerating inference by up to 3.7× compared to dense attention inference.
+\end{abstract}
+
+\section{Introduction}
+
+\looseness=-1
+Diffusion models have achieved remarkable success in generating high-quality images~\cite{ho2020denoising, rombach2022high}.
+
+ Unlike image synthesis, the temporal dimension in video synthesis greatly increases token counts compared to images, and the quadratic scaling of self-attention with context length renders training and inference on long videos computationally prohibitive, restricting model scalability.
+
+ For instance, as illustrated in \fig{idea}(a), Sparse VideoGen (SVG)~\cite{xi2025sparse} employs an online profiling strategy that classifies each attention head as either spatial or temporal and then applies the corresponding sparse mask.  The profiling may misclassify attention heads on unseen data distributions, whose error can be reinforced during optimization, leading to degraded performance. Other approaches replace the softmax attention with linear alternatives~\cite{wang2024lingen,xie2025sana}, but these often require substantial architectural changes, where modest fine-tuning is typically insufficient to recover the original video quality.
+
+   Based on this model, we unify spatial and temporal attention heads in SVG~\cite{xi2025sparse} into \textbf{Radial Attention\xspace}, a scalable sparse attention mechanism with $\bigO{n \log n}$ computational complexity (see \fig{complexity}).
+
+Moreover, since Radial Attention\xspace only prunes unimportant token relations without modifying the underlying softmax attention mechanism, it enables efficient adaptation of pre-trained video diffusion models to longer sequences using lightweight fine-tuning, such as LoRA~\cite{hulora}. Compared to full-parameter fine-tuning with dense attention, it achieves better video quality, as LoRA focuses on updating parameters most critical for temporal coherence and visual fidelity. The length-extension LoRA is also compatible with existing style LoRAs (see \sect{Main Results}).
+
+\begin{figure}
+\caption{
+    Attention pipelines of SVG~\cite{xi2025sparse} and our Radial Attention\xspace. Softmax is omitted for clarity. \textbf{(a)} SVG dynamically selects either a spatial or temporal attention for each head to speed up inference. However, it does not overcome the original model's length limitation and cannot be trained on unseen distributions like longer videos. \textbf{(b)} Our Radial Attention\xspace uses a static mask that unifies spatial and temporal attention with $\bigO{n \log n}$ computational complexity. This static design enables efficient longer-video adaptation.
+    }
+\end{figure}
+
+When generating videos at the default length, Radial Attention\xspace accelerates leading video diffusion models of Wan2.1-14B~\cite{wan2025}, HunyuanVideo~\cite{kong2024hunyuanvideo} by up to 1.9× speedup.
+
+\section{Preliminary}
+\lblsect{Preliminary}
+
+Diffusion models synthesize videos by sampling Gaussian noise ${\bm{X}}_T \sim \mathcal{N}(\mathbf{0}, {\bm{I}})$ in a latent space and progressively denoising it through a neural network to produce a clear latent ${\bm{X}}_0$, which is subsequently decoded into the final video using a pre-trained decoder. Compared to images, videos introduce an additional temporal dimension, significantly increasing the number of latent tokens. For instance, generating a 5-second 720p video in HunyuanVideo~\cite{kong2024hunyuanvideo} requires approximately 110K tokens. Excessive latent compression degrades video quality~\cite{rombach2022high}, limiting token reduction.
+
+To capture spatiotemporal correlation in video generation, recent models~\cite{wan2025,kong2024hunyuanvideo,genmo2024mochi,yang2024cogvideox} use 3D dense attention, which computes interactions between all token pairs. Given $n$ tokens with embedding dimension $d$, attention is computed as:
+\begin{equation}
+\text{Attention}({\bm{Q}}, {\bm{K}}, {\bm{V}}) = \text{softmax}\left(\frac{{\bm{Q}} {\bm{K}}^\top}{\sqrt{d}}\right){\bm{V}}, \lbleqn{attn}
+\end{equation}
+where ${\bm{Q}}, {\bm{K}}, {\bm{V}} \in \mathbb{R}^{n \times d}$ are the query, key, and value matrices. The computation of ${\bm{Q}}{\bm{K}}^T$ incurs $\mathcal{O}(n^2)$ time and memory complexity. While  FlashAttention~\cite{dao2022flashattention,dao2023flashattention2} series reduce memory overhead, the quadratic time complexity remains a bottleneck, especially for long or high-resolution videos. Thus, designing more efficient attention mechanisms is vital for scaling video diffusion models.
+
+To mitigate this computational burden, sparse attention restricts interactions to a subset of token pairs. Formally, this is achieved by adding a sparsity mask ${\bm{M}} \in \{-\infty, 0\}^{n \times n}$ to the attention logits:
+\begin{equation}
+    \text{SparseAttention}({\bm{Q}}, {\bm{K}}, {\bm{V}}) = \text{softmax}\left(\frac{{\bm{Q}} {\bm{K}}^\top + {\bm{M}}}{\sqrt{d}}\right){\bm{V}}. \lbleqn{sparseattn}
+\end{equation}
+Entries set to $-\infty$ are ignored in the softmax computation. Various schemes have been proposed to construct the mask. Static methods, such as STA~\cite{zhang2025fast}, use fixed sparsity patterns but are less expressive. In contrast, dynamic schemes like SVG~\cite{xi2025sparse} does dynamic sparse pattern based on input content to improve fidelity. However, dynamic masking introduces online mask decision overhead and does not apply to training. Can we design a static attention pattern that matches the expressiveness of dynamic methods and can also be used in training?
+
+\section{Method}
+\lblsect{Method}
+
+\looseness=-1
+The key insight of Radial Attention\xspace is that attention scores between tokens decay with increasing spatial and temporal distance. This motivates us to allocate computation based on the inherent spatiotemporal correlations. In \sect{Spatiotemporal Energy Decay in Attention}, we characterize the spatiotemporal energy decay phenomenon in attention. In \sect{Radial Attention}, we formally define Radial Attention\xspace, which translates energy decay into corresponding compute density reduction, enabling speedup. We also analyze its complexity and approximation error, showing that the complexity is $\bigO{n \log n}$ and the effectiveness of our mask. Finally, in \sect{Low-Rank Adaptation for Long Videos}, we show how to extend pre-trained models to longer videos using Radial Attention\xspace.
+
+\begin{figure}
+\caption{
+        \looseness=-1
+        \textbf{(a)} Example spatial and temporal attention maps from HunyuanVideo (defined in \sect{Spatiotemporal Energy Decay in Attention}). \textbf{(b)} Attention score distributions.
+        (b1): Average score between tokens at the same spatial location decreases with temporal distance (b2): Average attention score within a frame decreases with spatial distance.
+        \textit{Spatial} and \textit{Temporal Attention} refer to the distributions derived from the corresponding maps in (a). \textit{Average} means averaging over multiple random maps and diffusion steps. The plots indicate that spatial attention shows a high temporal decay and relatively low spatial decay, while temporal attention exhibits the opposite.
+    }
+\end{figure}
+
+\subsection{Spatiotemporal Energy Decay in Attention}
+\lblsect{Spatiotemporal Energy Decay in Attention}
+
+\looseness=-1
+In \fig{decay}(a), we show two post-softmax attention maps from HunyuanVideo~\cite{kong2024hunyuanvideo}. Following the terminology in SVG~\cite{xi2025sparse}, the left map is referred to as spatial attention, where each token primarily attends to nearby tokens within adjacent frames. The right map represents temporal attention, where each token focuses on tokens at the same spatial location across different frames. \fig{decay}(b) illustrates the attention score distributions of these two maps, along with a third curve of averaged attention scores over multiple heads and diffusion steps. In \fig{decay}(b1), we show the average attention score between tokens at the same spatial location but with increasing temporal distance. In \fig{decay}(b2), we show the average score between tokens in the same frame as spatial distance increases. In both cases, attention scores exhibit a clear decay pattern with increasing distance between the query and key tokens. We refer to this phenomenon as Spatiotemporal Energy Decay. Moreover, regression analysis suggests that this decay closely follows an exponential distribution (see \sect{Ablation Study}).
+
+Specifically, following the notation from \sect{Preliminary}, assume the video latent consists of $f$ frames, each containing $s$ tokens (in total $n = fs$ tokens). Consider a query token located at the $k_0$-th spatial position of the $i_0$-th frame. The corresponding attention score after applying softmax, denoted by ${\bm{p}} \in [0,1]^n$, is given by ${\bm{p}} = \text{softmax}({\bm{Q}}_{i_0s+k_0} {\bm{K}}^\top)$. Then there exist constants $\alpha, \beta > 0$ and $C_{\text{rel}} > 0$, for each key token at spatial position $l$ in frame $j$ satisfying
+\begin{equation}
+    p_{js+l} \le C_{\text{rel}}e ^{-\alpha |j-i_0|-\beta|l-k_0|} p_{i_0s+k_0}. \lbleqn{decay}
+\end{equation}
+
+Parameters $\alpha$ and $\beta$ control temporal and spatial decay, respectively. High $\beta$ (strong spatial locality) and low $\alpha$ model temporal attention, while high $\alpha$ and low $\beta$ capture spatial attention, as shown in the empirical plots in \fig{decay}(b). This motivates our unified sparsity pattern that leverages both spatial and temporal decay in a principled manner.
+
+\subsection{Radial Attention\xspace: Convert the Energy Decay to Compute Density Decay}
+\lblsect{Radial Attention}
+
+Radial Attention\xspace simulates energy decay through compute density decay to save computation.
+
+\myparagraph{Temporal density decay.} Along the temporal dimension, Radial Attention\xspace applies an exponential decay rule: the compute density between tokens in frame $i$ and frame $j$ is $(\frac{1}{2})^{\lfloor\log_2(\max(|i-j|,1))\rfloor}$. This forms a structured pattern as illustrated in \fig{patterns}(a) with $2\lceil \log_2(\max(f, 2)) \rceil - 1$ diagonal bands centered on the main diagonal (band 0).
+Bands above and below the diagonal are indexed as $1, 2, 3, \ldots$ and $-1, -2, -3, \ldots$, respectively. Each band's width doubles relative to the previous one, ensuring that the total computation per band remains bounded by a constant.
+The attention from tokens in frame $i$ to frame $j$ lies in band $\text{sign}(j-i) \cdot \lfloor\log_2\max(|i-j|, 1)\rfloor$.
+The central band (band 0) retains 100\% compute density, while each successive band moving outward has half the compute density of the preceding one -- producing a radial decay effect with progressively lighter colors.
+
+\looseness=-1
+\myparagraph{Spatial density decay.} As observed in \fig{decay} and formalized in \eqn{decay}, most attention energy is concentrated on tokens at similar spatial locations across frames. We preserve these high-energy interactions, which yield diagonal-like structures within each frame-to-frame attention block. Due to temporal decay, the computed diagonal width of these blocks shrinks as the temporal distance between frames increases.
+Specifically, as shown in \fig{patterns}(b), the diagonal width for attention between frame $i$ and frame $j$ is given by $\lfloor\dfrac{s}{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}\rfloor$. If it falls below 1, instead of further narrowing the diagonal, we reduce the frequency of diagonals. Specifically, we only retain diagonals in those blocks where $|i - j| \bmod \lceil\dfrac{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}{s}\rceil = 0$ to keep the same amortized attention density decay.
+
+\begin{figure}
+\caption{
+        \textbf{(a)} The compute density pattern. The attention map is divided into $2\lceil\log_2(\max(f, 2))\rceil - 1$ bands (here, the number of frames $f = 12$) based on the temporal distance between tokens. The central band has full compute density, while each successive outer band has half the density of the previous one. Except for band $\pm1$, each band also doubles the diagonal width of its predecessor. \textbf{(b)} The corresponding attention mask for (a). The compute density is reflected in the compute diagonal width of each frame-to-frame block. When the diagonal width drops below 1, we reduce the frequency of diagonals. We additionally add an attention sink. \textbf{(c)} An example mask used in HunyuanVideo, illustrating the final sparsity pattern in practice.
+    }
+\end{figure}
+
+\looseness=-1
+\myparagraph{Formal definition.} Here we formally define the Radial Attention\xspace mask. We construct a 4D attention mask $\tilde {\bm{M}} \in \{-\infty, 0\}^{f \times f \times s \times s}$, where each element $\tilde M_{i,j,k,l} = 0$ indicates that the token at spatial position $k$ in frame $i$ is permitted to attend to the token at position $l$ in frame $j$. Conversely, $\tilde M_{i,j,k,l} = -\infty$ denotes that attention between the token pair is suppressed. The mask is constructed according to:
+\begin{equation}
+\tilde M_{i,j,k,l} = \begin{cases}
+    0, & \text{if }2^{\lfloor \log_2\max(|i-j|,1) \rfloor} \le s \text{ and } |k - l| + 1 \le \frac{s}{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}} \\
+    0, & \text{if }  |i-j| \bmod \lceil\frac{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}{s}\rceil =0 \text{ and }k = l\\
+    -\infty. & \text{otherwise}
+\end{cases}
+\end{equation}
+The final attention mask ${\bm{M}} \in \{-\infty, 0\}^{n \times n}$ used in the attention operation of \eqn{sparseattn} is obtained by flattening frame and spatial indices: $M_{is + k, js + l} = \tilde M_{i,j,k,l}$. For better quality, we incorporate an attention sink~\cite{xiaoefficient,xi2025sparse} as the first frame's attention is crucial. \fig{patterns}(c) shows a example mask we use in HunyuanVideo for generating a 253-frame 720p video.
+This strategy keeps spatial interactions with high temporal proximity while using sparse sampling for distant frames to maintain efficiency.
+
+\myparagraph{Relation to SVG.} Radial Attention\xspace unifies spatial and temporal attention in SVG~\cite{xi2025sparse} using a single attention mask. Specifically, the central band (band 0 in \fig{patterns}(a)) of our mask already captures dense spatial interactions, effectively subsuming the spatial attention in SVG. For temporal attention, SVG overlooks temporal decay, allocating unnecessary computation to distant frames with low relevance. In contrast, Radial Attention\xspace reduces attention to these regions and reallocates the budget toward tokens nearer in time, achieving both improved efficiency and enhanced modeling.
+
+\myparagraph{Complexity analysis.}
+The computational cost of our method is proportional to the number of zeros in the attention mask $\tilde {\bm{M}}$. When the number of frames $f$ is large, we derive the following upper bound:
+\begin{align}
+     \text{\#zeros in }\tilde {\bm{M}} &\le \underbrace{4s^2f}_{\text{central band and sink}} + \underbrace{\sum_{r=1}^{\lfloor\log_2 s\rfloor}2^{r+1}f\frac{2s^2}{2^r}}_{\text{diagonal width}\ge 1} + \underbrace{\sum_{r=\lfloor\log_2 s\rfloor+1}^{\lceil\log_2f\rceil-1}2^{\lfloor \log_2 s\rfloor+1}fs}_{\text{diagonal width}<1} \lbleqn{derivation} \\
+    & \le 4s^2f \log_2{f} = 4sn(\log_2n - \log_2s). \lbleqn{complexity}
+\end{align}
+A detailed derivation of \eqn{derivation} can be found in \app{Complexity}. From \eqn{complexity}, we find that for long videos (i.e., large $f$) with fixed resolution $s$, the computational complexity scales as $\bigO{n \log n}$. Empirical results on HunyuanVideo, shown in \fig{complexity}, confirm this trend. Notably, our Radial Attention\xspace reduces attention computation by 9× compared to dense attention for 4$\times$ longer videos.
+
+\myparagraph{Error analysis.}
+Following \eqn{decay}, we derive an error bound for the attention score corresponding to a query token at position $k_0$ in the $i_0$-th frame. $\tilde {\bm{p}} = \text{softmax}({\bm{Q}}_{i_0s + k_0} {\bm{K}}^\top + \tilde {\bm{M}}_{i_0s + k_0})$ denotes the masked attention score. The $\ell_1$ attention error of our approximated attention is bounded as follows:
+\begin{equation}
+    \bigl\|\tilde p-p\bigr\|_1
+     \;\le\;
+     C_{\mathrm{rel}}\,
+     \Biggl[
+       \frac{8\,e^{-\beta\bigl(\frac{s}{2}+1\bigr)}}
+            {(1-e^{-\alpha})(1-e^{-\beta})}
+       \;+\;
+       4\,\frac{1+e^{-\beta}}{1-e^{-\beta}}\,
+          \frac{e^{-\alpha(s+1)}}{1-e^{-\alpha}}
+     \Biggr] = O(C_{\mathrm{rel}}e^{-\min(\beta/2,\alpha)s}). \lbleqn{error bound}
+\end{equation}
+Proof details are provided in \app{Error Bound}. As \eqn{error bound} shows, the error decreases exponentially with larger decay rates $\alpha$ and $\beta$. In \sect{Ablation Study}, we further empirically compare this error bound to that of SVG, showing that Radial Attention\xspace achieves smaller errors, thereby validating its effectiveness.
+
+\myparagraph{Hardware-friendly block sparsity.} To ensure efficient execution on modern hardware, attention is computed over $128\times 128$ blocks rather than individual $1 \times 1$ tokens~\cite{li2022efficient,xi2025sparse,jiang2024minference,xu2025xattention,yang2025lserve,dao2022flashattention}.
+
+\subsection{Low-Rank Adaptation for Long Videos}
+\lblsect{Low-Rank Adaptation for Long Videos}
+
+\looseness=-1
+Although we employ an efficient attention mechanism, the pre-trained model was originally trained on short videos. Recent works~\cite{zhao2025riflex} have explored training-free methods for extending generation to longer videos, but their performance remains limited due to length distribution mismatch. Training directly on long videos, meanwhile, is computationally prohibitive. Radial Attention\xspace alleviates this challenge by reducing the training time complexity to $\bigO{n \log n}$. Importantly, it preserves critical inter-token relations in the softmax attention, allowing the original pre-trained weights to remain largely intact. Thus, only minimal fine-tuning is required. To further minimize training overhead, we incorporate low-rank adapters (LoRA)~\cite{hulora,chenlonglora} into the attention mechanism. Specifically, LoRA is applied to the query, key, value, and output projections of the attention layers, enabling efficient fine-tuning with significantly reduced memory and computational costs. Empirically, we find that LoRA fine-tuning with Radial Attention\xspace not only minimizes overhead but also improves video quality by refining only the most critical weights and attention more effectively. See \sect{Ablation Study} for detailed results.
+
+\section{Experiments}
+\subsection{Setups}
+\lblsect{Setups}
+\myparagraph{Models.} We benchmark our method on three popular text-to-video diffusion models: Mochi 1~\cite{genmo2024mochi}, HunyuanVideo~\cite{kong2024hunyuanvideo}, and Wan2.1~\cite{wan2025}, which contain 10, 13, and 14 billion parameters, respectively. Mochi 1 can generate up to a 5-second video with 480p resolution and 162 frames. HunyuanVideo can generate up to a 5-second video with 720p resolution and 125 frames. Wan2.1-14B can generate up to a 5-second video with 720p and 81 frames.
+
+\begin{table}[t]
+    \setlength{\tabcolsep}{4pt}
+
+    \caption{
+        Quantitative results at the default video length. Under the same computation budget, our method consistently outperforms STA and PA in PSNR, SSIM, and LPIPS, matches the video fidelity of SVG, and achieves 1.8× speedup on HunyuanVideo and Wan2.1-14B on [REDACTED].
+    }
+    \lbltbl{inference}
+    \scriptsize \centering
+    \begin{tabular}{lcccccccc}
+    \toprule
+    Model & Method  & PSNR ($\uparrow$) & SSIM ($\uparrow$) & LPIPS ($\downarrow$) & Vision Reward ($\uparrow$) & PFLOPs & Latency (s) & Speedup  \\
+    \midrule
+     & Original & -- & -- & -- & 0.141 & 612 & 1649 & -- \\
+    Hunyuan & STA (FA3) & 26.7 & 0.866 & 0.167 & 0.132 & 331 & 719 & 2.29× \\
+    Video & PA & 22.1 & 0.764 & 0.256 & 0.140 & 339 & 1002 & 1.65× \\
+    (117 frames) & SVG & 27.2 & \textbf{0.895} & \textbf{0.114} & \textbf{0.144} & 340 & 867 & 1.90× \\
+    & \cellcolor{mitblue}Ours & \cellcolor{mitblue}\textbf{27.3} & \cellcolor{mitblue}0.886 & \cellcolor{mitblue}\textbf{0.114} & \cellcolor{mitblue}0.139 & \cellcolor{mitblue}339 & \cellcolor{mitblue}876 & \cellcolor{mitblue}1.88× \\
+    \midrule
+    \multirow{5}{*}{\makecell{Wan2.1-14B\\(69 frames)}}& Original & -- & -- & -- & \textbf{0.136} & 560 & 1630 & -- \\
+    & STA (FA3) & 22.9 & 0.830 & 0.171 & 0.132 & 322 & 812 & 2.01× \\
+    & PA & 22.4 & 0.790 & 0.176 & 0.126 & 324 & 978 & 1.67× \\
+    & SVG & 23.2 & 0.825 & 0.202 & 0.114 & 324 & 949 & 1.71×  \\
+    & \cellcolor{mitblue}Ours & \cellcolor{mitblue}\textbf{23.9} & \cellcolor{mitblue}\textbf{0.842} & \cellcolor{mitblue}\textbf{0.163} & \cellcolor{mitblue}0.128 & \cellcolor{mitblue}323 & \cellcolor{mitblue}917 & \cellcolor{mitblue}1.77× \\
+    \bottomrule
+\end{tabular}
+
+\end{table}
+
+\begin{table}[t]
+    \setlength{\tabcolsep}{4pt}
+
+    \caption{
+        Quantitative results at the extended (2× and 4$\times$) video lengths. With minimal fine-tuning, our method maintains the quality regarding Vision Reward and multiple VBench dimensions (Subject Consistency, Aesthetic Quality, and Image Quality) when the length grows. It also achieves high sparsity, reducing training costs by up to 4.4× and delivering up to 3.7× inference speedup.
+    }
+    \lbltbl{long_video}
+    \scriptsize \centering
+
+    \begin{tabular}{lcccccccccccc}
+    \toprule
+    \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{Model} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\#Frames} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{Method} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{Sparsity} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Training\\Time (h)}} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Training\\Speedup}} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Inference\\Time (s)}} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Inference\\Speedup}} & \multirow{2}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Vision\\Reward ($\uparrow$)}} & \multicolumn{3}{c}{VBench} \\
+    \cmidrule(lr){10-12}
+    & & & & & & & & & S.C. & A.Q. & I.Q. \\
+    \midrule
+    \multirow{17}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Hunyuan\\Video}}
+    & 125 (1$\times$) & Original & 0.00\% & -- & -- & 225 & -- & 0.119 & 0.959 & 0.643 & 0.672 \\
+    \cmidrule(lr){2-12}
+    & \multirow{9}{*}{253 (2$\times$)}
+    & Original & 0.00\% & -- & -- & 797 & 1.00$\times$ & 0.122 & 0.953 & 0.603 & 0.611 \\
+    & & RIFLEx & 0.00\% & -- & -- & 797 & 1.00$\times$ & \textbf{0.128} & 0.969 & 0.622 & 0.614 \\
+    & & Spatial & 80.5\% & 16.0 & 2.81$\times$ & 335 & 2.38$\times$ & 0.054 & \textbf{0.979} & 0.607 & 0.670 \\
+    & & Temporal & 80.7\% & 16.2 & 2.78$\times$ & 338 & 2.36$\times$ & 0.104 & 0.963 & 0.620 & 0.658 \\
+    & & Long LoRA & 80.6\% & 16.6 & 2.71$\times$ & 363 & 2.20$\times$ & 0.112 & 0.958 & 0.620 & \textbf{0.685} \\
+    & & PA~\cite{chen2025powerattention} & 80.4\% & 16.7 & 2.69$\times$ & 334 & 2.39$\times$ & 0.109 & 0.967 & 0.608 & 0.653 \\
+    & & SANA & -- & 12.8 & 3.52$\times$ & 285 & 2.80$\times$ & -0.205 & 0.907 & 0.300 & 0.442 \\
+    & & Full & 0.00\% & 45.0 & 1.00$\times$ & 797 & 1.00$\times$ & 0.124 & 0.955 & 0.616 & 0.648 \\
+    & & \cellcolor{mitblue}Ours & \cellcolor{mitblue}80.8\% & \cellcolor{mitblue}16.2 & \cellcolor{mitblue}\textbf{2.78$\times$} & \cellcolor{mitblue}339 & \cellcolor{mitblue}\textbf{2.35$\times$} & \cellcolor{mitblue}0.126 & \cellcolor{mitblue}0.968 & \cellcolor{mitblue}\textbf{0.623} & \cellcolor{mitblue}0.663 \\
+
+    \cmidrule(lr){2-12}
+
+    & \multirow{8}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{509 (4$\times$)}}
+    & Original & 0.00\% & -- & -- & 2895 & 1.00$\times$ & 0.054 & 0.988 & 0.545 & 0.451 \\
+    & & RIFLEx & 0.00\% &-- & -- & 2895 & 1.00$\times$ & 0.037 & \textbf{0.989} & 0.539 & 0.456 \\
+    & & Spatial & 88.3\% & 20.7 & 4.52$\times$ & 755 & 3.83$\times$ & 0.112 & 0.922 & 0.598 & 0.664 \\
+    & & Temporal & 88.2\% & 21.1 & 4.44$\times$ & 774 & 3.74$\times$ & 0.083 & 0.972 & 0.597 & 0.646 \\
+    & & Long LoRA & 88.4\% & 20.9 & 4.48$\times$ & 803 & 3.61$\times$ & 0.130 & 0.936 & 0.618 & \textbf{0.689} \\
+    & & PA~\cite{chen2025powerattention} & 88.2\% & 21.8 & 4.29$\times$ & 766 & 3.78$\times$ & 0.128 & 0.950 & 0.590 & 0.648 \\
+    & & Full & 0.00\% & 93.6 & 1.00$\times$ & 2895 & 1.00$\times$ & 0.133 & 0.977 & 0.590 & 0.635 \\
+    & & \cellcolor{mitblue}Ours & \cellcolor{mitblue}88.3\% & \cellcolor{mitblue}21.4 & \cellcolor{mitblue}\textbf{4.37$\times$} & \cellcolor{mitblue}781 & \cellcolor{mitblue}\textbf{3.71$\times$} & \cellcolor{mitblue}\textbf{0.134} & \cellcolor{mitblue}0.973 & \cellcolor{mitblue}\textbf{0.623} & \cellcolor{mitblue}0.672 \\
+    \midrule
+    \multirow{15}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{Mochi 1}
+    & 163 (1$\times$)
+    & Original & 0.00\% & -- & -- & 112 & -- & 0.071 & 0.973 & 0.623 & 0.672 \\
+    \cmidrule(lr){2-12}
+    & \multirow{8}{*}{331 (2$\times$)}
+    & Original & 0.00\% & -- & -- & 302 & 1.00$\times$ & 0.040 & 0.937 & 0.551 & 0.466 \\
+    & & Spatial & 76.1\% & 8.57 & 1.75$\times$ & 186 & 1.62$\times$ & 0.088 & 0.935 & 0.596 & 0.595 \\
+    & & Temporal & 76.3\% & 8.54 & 1.76$\times$ & 189 & 1.60$\times$ & 0.075 & 0.936 & 0.591 & 0.593 \\
+    & & Long LoRA & 76.0\% & 9.07 & 1.65$\times$ & 210 & 1.44$\times$ & 0.095 & 0.950 & 0.596 & \textbf{0.630} \\
+    & & PA~\cite{chen2025powerattention} & 77.8\% & 8.53 & 1.76$\times$ & 183 & 1.65$\times$ & 0.101 & 0.946 & 0.610 & 0.626 \\
+    & & SANA & -- & 8.22 & 1.82$\times$ & 166 & 1.82$\times$ & -0.201 & 0.905 & 0.334 & 0.568 \\
+    & & Full & 0.00\% & 15.0 & 1.00$\times$ & 302 & 1.00$\times$ & 0.095 & 0.923 & 0.610 & 0.594 \\
+    & & \cellcolor{mitblue}Ours & \cellcolor{mitblue}76.4\% & \cellcolor{mitblue}8.43 & \cellcolor{mitblue}\textbf{1.78$\times$} & \cellcolor{mitblue}185 & \cellcolor{mitblue} \textbf{1.63$\times$} & \cellcolor{mitblue}\textbf{0.110} & \cellcolor{mitblue}\textbf{0.951} & \cellcolor{mitblue}\textbf{0.615} & \cellcolor{mitblue}0.602 \\
+    \cmidrule(lr){2-12}
+    & \multirow{7}{*}{667 (4$\times$)}
+    & Original & 0.00\% & -- & -- & 992 & 1.00$\times$ & -0.091 & 0.916 & 0.383 & 0.322 \\
+    & & Spatial & 85.2\% & 17.4 & 2.83$\times$ & 382 & 2.60$\times$ & 0.091 & 0.930 & 0.611 & 0.585 \\
+    & & Temporal & 85.4\% & 17.6 & 2.80$\times$ & 393 & 2.52$\times$ & 0.028 & 0.931 & 0.556 & 0.536 \\
+    & & Long LoRA & 86.0\% & 19.0 & 2.59$\times$ & 426 & 2.33$\times$ & 0.086 & 0.944 & 0.584 & 0.543 \\
+    & & PA~\cite{chen2025powerattention} & 86.5\% & 17.3 & 2.84$\times$ & 381 & 2.60$\times$ & 0.107 & 0.956 & \textbf{0.633} & \textbf{0.650} \\
+    & & Full & 0.00\% & 49.2 & 1.00$\times$ & 992 & 1.00$\times$ & 0.099 & 0.934 & 0.613 & 0.613 \\
+    & & \cellcolor{mitblue}Ours & \cellcolor{mitblue}85.5\% & \cellcolor{mitblue}17.4 & \cellcolor{mitblue}\textbf{2.83$\times$} & \cellcolor{mitblue}386 & \cellcolor{mitblue} \textbf{2.57$\times$} & \cellcolor{mitblue}\textbf{0.113} & \cellcolor{mitblue}\textbf{0.958} & \cellcolor{mitblue}0.618 & \cellcolor{mitblue}0.638 \\
+    \midrule
+    \multirow{4}{*}[-0.5\dimexpr \aboverulesep + \belowrulesep + \cmidrulewidth]{\makecell{Wan2.1\\-14B}}
+    & 81 (1$\times$) & Original & 0.00\% & -- & -- & 1630 & -- & 0.135 & 0.973 & 0.623 & 0.672 \\
+    \cmidrule(lr){2-12}
+    & \multirow{3}{*}{161 (2$\times$)}
+    & Original & 0.00\% & -- & -- & 5735 & 1.00$\times$ & 0.109 & 0.946 & 0.598 & 0.614 \\
+    & & Full & 0.00\% & 28.0 & 1.00$\times$ & 5735 & 1.00$\times$ & \textbf{0.150} & 0.966 & 0.590 & \textbf{0.689} \\
+    & & \cellcolor{mitblue}Ours & \cellcolor{mitblue}73.6\% & \cellcolor{mitblue}14.5 & \cellcolor{mitblue}\textbf{1.93$\times$} & \cellcolor{mitblue}2847 & \cellcolor{mitblue}\textbf{2.01$\times$} & \cellcolor{mitblue}0.145 & \cellcolor{mitblue}\textbf{0.981} & \cellcolor{mitblue}\textbf{0.607} & \cellcolor{mitblue}0.677 \\
+    \bottomrule
+\end{tabular}
+
+\end{table}
+
+\myparagraph{Benchmarks.} We use Vision Reward~\cite{xu2024visionreward} (higher is better) to approximate the human rating of the generated videos. For pre-trained models evaluated at their default video lengths, we further report PSNR and SSIM to quantify numerical similarity, and LPIPS~\cite{zhang2018perceptual} to assess perceptual differences between the outputs of the original models and the benchmarked methods. For longer-video generation, we additionally use VBench-long\cite{zheng25vbench2} to evaluate our fine-tuned models. Specifically, we report metrics of subject consistency, aesthetic quality, and imaging quality, where the original models exhibit notable degradation.
+
+\myparagraph{Baselines.} We compare Radial Attention\xspace against the following methods:
+\begin{itemize}[leftmargin=*]
+
+\item \textbf{SVG~\cite{xi2025sparse}:} Accelerates video models with sparse attention by dynamically classifying attention heads as spatial or temporal and applying corresponding masks.
+\item \textbf{Spatial/Temporal:} The respective attention masks used in SVG’s spatial and temporal heads, as described in \sect{Spatiotemporal Energy Decay in Attention}.
+\item \textbf{STA~\cite{zhang2025fast}:} Applies sliding window attention to capture spatially and temporally local dependencies.
+\item \textbf{PowerAttention (PA)~\cite{chen2025powerattention}:} A sparse attention mechanism with $\bigO{n \log n}$ complexity for LLMs, attending only to tokens at power-of-two distances.
+\item \textbf{\looseness=-1 LongLoRA~\cite{chenlonglora}:} Uses shifted local attention to efficiently extend the context window of LLMs.
+\item \textbf{\looseness=-1 SANA\cite{xie2025sana}:} An efficient diffusion model backbone with linear attention. We replace softmax attention with SANA's for adapting to longer videos.
+\item \textbf{\looseness=-1 RIFLEx\cite{zhao2025riflex}:} Training-free video length extrapolation by adjusting the frequency of RoPE~\cite{su2024roformer}.
+\end{itemize}
+
+\myparagraph{Implementation details.}
+In terms of Radial Attention\xspace implementation, we use FlashInfer~\cite{ye2025flashinfer} for inference and Block-Sparse-Attention~\cite{guo2024blocksparse} with FlashAttention-2~\cite{dao2023flashattention2} backend during training. For default-length inference, we evaluate HunyuanVideo on 117 frames at 768p resolution (768×1280), and Wan2.1 on 69 frames at the same resolution. Following SVG, we apply dense attention during the first 12 steps as a warm-up phase for all models. Additionally, we keep dense attention in the first DiT block to maintain quality. We measure all the latencies with [REDACTED].
+
+For longer-video generation, we fine-tune the model with videos that are 2$\sim$4× longer than the default length from OpenVid-1M~\cite{nan2024openvid-1m}. Specifically, we sample 2k top-scoring videos in aesthetic and motion scores for each extended length. We use [REDACTED] for training, which takes around 16$\sim$[REDACTED] for HunyuanVideo, 8$\sim$[REDACTED] for Mochi 1, and [REDACTED] for Wan 2.1. Inference latency for Wan 2.1 is measured on [REDACTED], while HunyuanVideo and Mochi 1 are evaluated using [REDACTED]. See \app{Additional Implementation Details} for more details.
+
+\subsection{Main Results}
+
+Under the same compute budget (measured in PFLOPs), Radial Attention\xspace preserves the video quality of dense attention while consistently outperforming STA and PA on similarity metrics (PSNR, SSIM, LPIPS), and matches the quality of SVG.
+
+Regarding efficiency, we adopt the same system optimization used in SVG~\cite{xi2025sparse}. Specifically, on [REDACTED], our Radial Attention\xspace achieves 1.9× and 1.8× end-to-end speedups for HunyuanVideo and Wan 2.1, respectively, matching the theoretical compute budget savings (1.8× and 1.7× fewer PFLOPs).
+
+\begin{figure}
+\caption{
+        \looseness=-1
+        Visual comparison of HunyuanVideo with 4× length extension (509 frames). LoRA fine-tuned models using Radial Attention\xspace achieve higher vision rewards, outperforming dense attention baselines, while achieving a 3.7× speedup and reducing tuning costs by 4.4×.
+    }
+\end{figure}
+
+Spatial and temporal sparse attentions suffer from limited reception fields; on the other hand, LongLoRA and PA, though with a global reception field, fail to capture spatial-temporal correlations, resulting in degraded quality.
+Interestingly, PA exhibits a large gain in Vision Reward after fine-tuning, suggesting that its original sparse pattern misaligns with the pre-trained attention distribution. Fine-tuning allows the model to adapt to the imposed attention sparsity, improving alignment and quality.
+SANA, which replaces softmax attention with linear attention, requires massive retraining and fails under fine-tuning-based video length extension.
+In contrast, Radial Attention\xspace achieves quality on par with LoRA fine-tuned dense attention models. Notably, it even slightly improves the Vision Reward over the pre-trained model at the default video length.
+
+\myparagraph{Compatibility with existing LoRAs.}
+A key advantage of Radial Attention\xspace is its seamless compatibility with pre-trained task-specific LoRAs (\emph{e.g}\futurelet\@let@token\@onedot, artistic style transfer). We observe that Radial Attention\xspace is compatible with existing style LoRAs in both the default length settings, and the longer video settings by directly merging the LoRA weights of Radial Attention\xspace in long videos and the style LoRAs. Visualizations and further analysis can be found in \app{LoRA Visual Results}.
+
+\subsection{Ablation Study \& Analyses}
+\lblsect{Ablation Study}
+
+\myparagraph{Effectiveness of Low-Rank Adaptation.} \fig{lora-and-curve}(a) compares Vision Reward between full fine-tuning and LoRA as video length increases. For dense attention, LoRA fine-tuning lags behind full fine-tuning until 4× length extension. However, with our proposed Radial Attention\xspace, LoRA fine-tuning matches or even outperforms full fine-tuning, suggesting that Radial Attention\xspace not only scales better computationally, but also makes the model easier to adapt to longer-video generation.
+
+\begin{figure}
+\caption{
+    \textbf{(a)} Radial Attention\xspace outperforms dense attention in generation quality. When combined with LoRA, it further improve the quality while significantly reducing training costs. \textbf{(b)} We model the attention decay curves using the exponential function  $ y = \exp{(-ax+b)}$. It fits the data well, achieving $R^2 > 0.985$.
+    }
+\end{figure}
+
+\myparagraph{Attention error.} We evaluate the average attention output Mean Squared Error (MSE, lower is better) of Radial Attention\xspace on Wan2.1-14B, comparing it to SVG~\cite{xi2025sparse} and STA~\cite{zhang2025fast}. Radial Attention\xspace achieves an MSE of $3.9 \times 10^{-3}$, significantly lower than $4.4 \times 10^{-3}$ for SVG and $1.5 \times 10^{-2}$ for STA, demonstrating the effectiveness of our mask in preserving attention fidelity.
+
+\myparagraph{Regression results.} We perform regression analysis using the model $y = \exp(-ax + b)$ to fit the average attention decay curves in \fig{decay}. As illustrated in \fig{lora-and-curve}, the fitted curves achieve an $R^2$ value of over 0.985, indicating that the exponential functions can well model the decay.
+
+\myparagraph{More ablations on Radial Attention\xspace design choice.} Please refer to \app{More Ablations} for more details.
+
+\appendix
+\section{Derivations and Proofs}
+\lblapp{Derivations and Proofs}
+
+\subsection{Complexity}
+\lblapp{Complexity}
+In this section, we provide the detailed complexity derivation in \eqn{derivation}, which scales as $\mathcal{O}(n\log n)$. Since the computational cost of masked attention is proportional to the number of zeros in the attention mask $\tilde {\bm{M}}$, we only need to derive an $\mathcal{O}(n\log n)$ upper bound for the latter.
+
+\myparagraph{Central band\&attention sink.}
+Firstly, recall from \fig{patterns}(a) that we apply dense attention on these frame-to-frame attention blocks within the central band and attention sink. The attention sink refers to the pattern that every token attends to all tokens in the first frame. Using the same notation as in \sect{Method}, where $n$ is the total number of tokens, $s$ is the number of tokens per frame, and $f$ is the number of frames (so $n = fs$), we define the attention mask for this region as $\tilde {\bm{M}}^{(1)} \in \{-\infty, 0\}^{f\times f \times s \times s}$:
+\begin{equation}
+    \tilde M^{(1)}_{i,j,k,l} = \begin{cases}
+    0, & \text{if }|i-j|\le1 \text{ or }j=0 \\
+    -\infty. & \text{otherwise}
+    \end{cases}
+\end{equation}
+Here, $\tilde M^{(1)}_{i,j,k,l}$ indicates whether the $k$-th token in frame $i$ is allowed to attend to the $l$-th token in frame $j$, with $0$ denoting allowed attention and $-\infty$ indicating disallowed attention. Since the attention sink spans $f$ blocks and the central band includes at most $3f$ blocks, the total number of nonzero entries in this region is bounded by:
+\begin{equation}
+    \text{\#zeros in }\tilde {\bm{M}}^{(1)} \le 4\cdot f\cdot s^2=4s^2f\lbleqn{first region}.
+\end{equation}
+
+\myparagraph{Bands with diagonal width $\ge 1$.} The second part is those bands with diagonal width $\ge1$, except the central band. The mask for this region can be defined as ${\bm{M}}^{(2)}\in \{-\infty, 0\}^{f\times f \times s \times s}$:
+\begin{equation}
+    \tilde M^{(2)}_{i,j,k,l} = \begin{cases}
+    0, & \text{if }2^{\lfloor \log_2\max(|i-j|,1) \rfloor} \le s \text{ and } |k - l| + 1 \le \frac{s}{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}} \\
+    -\infty. & \text{otherwise}
+\end{cases}
+\end{equation}
+
+Thus, since there are at most $\lfloor \log_2s \rfloor$ bands in this region, the number of zeros in these bands is bounded by:
+
+\begin{align}
+     \text{\#zeros in }\tilde {\bm{M}}^{(2)} & \le \sum_{r=1}^{\lfloor \log_2s\rfloor}\underbrace{2^{r+1}sn}_{\text{area bound for band $\pm r$}}\cdot \underbrace{{2}/{2^r}}_{\text{compute density bound of band }\pm r} \\
+     & \le \sum_{r=1}^{\lfloor\log_2 s\rfloor} \frac{2^{r+2}s^2f}{2^r} \\
+     & = 4s^2f\cdot\lfloor\log_2s\rfloor\lbleqn{second region}.
+\end{align}
+
+\myparagraph{Bands with diagonal width $< 1$.} The last part is those bands with $\frac{s}{2^{\lfloor\ \log_2{\max(|i-j|, 1)} \rfloor}}<1$, where we reduce the frequency of diagonals. The mask for this region ${\bm{M}}^{(3)} \in \{-\infty, 0\}^{f\times f \times s \times s}$ is given by:
+
+\begin{equation}
+    \tilde M^{(3)}_{i,j,k,l} = \begin{cases}
+    0, & \text{if }  |i-j| \bmod \lceil\frac{2^{\lfloor \log_2\max(|i-j|,1) \rfloor}}{s}\rceil =0 \text{ and }k = l\\
+    -\infty. & \text{otherwise}
+\end{cases}
+\end{equation}
+
+Since there are at most $(\lceil\log_2{f}\rceil - 1) -(\lfloor{\log_2{s}}\rfloor + 1)$ bands satisfying this condition, we have the number of zeros in these bands bounded by:
+
+\begin{align}
+     \text{\#zeros in }\tilde {\bm{M}}^{(3)}
+     & \le \sum_{r=\lfloor\log_2 s\rfloor+1}^{\lceil\log_2f\rceil-1}\underbrace{2^{\lfloor \log_2 s\rfloor+1}}_{\text{number of diagonals}}\cdot\underbrace{n}_{\text{area bound of each diagonal}}\\
+     & \le (\lfloor\log_2f\rfloor-\lfloor\log_2{s}\rfloor)4s^2f\lbleqn{third region}.
+\end{align}
+
+Combining \eqn{first region}, \eqn{second region}, and \eqn{third region} together, we have the aggregate upper bound of the number of zeros in Radial Attention\xspace's mask:
+
+\begin{align}
+     \text{\# of zeros in }\tilde {\bm{M}} &\le 4s^2f\cdot \lfloor\log_2f\rfloor\le4s\cdot n(\log_2n-\log_2s),
+\end{align}
+which scales $\bigO{n \log n}$ with the number of frames $f$ for long video generation.
+
+\subsection{Error Bound}
+\lblapp{Error Bound}
+The design of Radial Attention\xspace is inspired by the spatial-temporal structure in video. In this section, we formulate this intuition by theoretically bounding the asymptotic approximation error of Radial Attention\xspace with respect to the decay speed of the attention value in the spatial and temporal dimensions.
+
+We focus on bounding the approximation error of a single row of the attention matrix. We fix a reference query token at position $k_0$ of frame $i_0$, and write the unnormalized row of the attention matrix as
+\[
+    a_{j,l}\;=\;\exp({\bm{Q}}_{i_0s+k_0}\,{\bm{K}}_{js+l}^\top).
+\]
+where ${\bm{Q}}_{i_0s+k_0}$ refers to the query vector at position $k_0$ in frame $i_0$, ${\bm{K}}_{js+l}$ refers to the key vector at position $l$ in frame $j$, and $s$ refers to the number of tokens per frame.
+\paragraph{Assumptions}
+\begin{enumerate}[label=(A\arabic*)]
+\item \textbf{Relative exponential decay.} To capture the intuition that the closer frames have a stronger correlation and each token typically attends to tokens in other frames at similar spatial positions, we assume there exist $C_{\mathrm{rel}}>0$ and $(\alpha,\beta)>0$ such that
+      \[
+            0\;\le\;a_{j,l}\;\le\;
+               C_{\mathrm{rel}}\,
+               e^{-\alpha|j-i_0|-\beta|l-k_0|}\,a_0,
+            \quad
+            a_0 := a_{i_0,k_0}>0.
+      \]
+where $\alpha$ characterizes the temporal decay rate and $\beta$ characterizes the spatial decay rate.
+
+\looseness=-1
+\item \textbf{Infinite temporal grid \& finite spatial grid.}
+To conduct asymptotic analysis, we let $j\in\mathbb Z$ (temporal) but keep $l\in\{1,\dots ,s\}$ (spatial). Extending $j$ to $\mathbb Z$ only enlarges the sums we bound.
+\end{enumerate}
+
+\paragraph{Notation}
+
+\[
+   Z   := \sum_{j\in\mathbb Z}\;\sum_{l=1}^{s} a_{j,l},
+   \qquad
+   Z_{\mathrm{keep}}
+      := \!\!\sum_{\substack{(j,l)\;:\;\tilde {\bm{M}}_{i_0,j,k_0,l}=0}}\!\! a_{j,l},
+   \qquad
+   Z_{\mathrm{out}} := Z-Z_{\mathrm{keep}} .
+\]
+Exact and masked softmax rows:
+\(p_{j,l}=a_{j,l}/Z,\;
+  \tilde p_{j,l}=a_{j,l}\mathbf 1_{\{\tilde {\bm{M}}=0\}}/Z_{\mathrm{keep}}\).
+The total variation error can be calculated as follows by standard algebraic argument,
+\[
+   \bigl\|\tilde p-p\bigr\|_1
+   \;=\;2\,\dfrac{Z_{\mathrm{out}}}{Z}.
+   \tag{1}
+\]
+Because $a_0$ itself is in the sum, \(Z\ge a_0\).  Hence
+\[
+   \frac{Z_{\mathrm{out}}}{Z}
+   \;\le\;
+   \frac{Z_{\mathrm{out}}}{a_0}.
+   \tag{2}
+\]
+
+\paragraph{Mask geometry}
+
+For a temporal offset $\Delta t:=|j-i_0|\ge0$,
+define the bandwidth
+\[
+    w(\Delta t)
+    \;:=\;
+    \frac{s}{2^{\lfloor\log_2\max(\Delta t,1)\rfloor}}
+    \;\in\{1,2,4,\dots ,s\}.
+\]
+The mask keeps a spatial index $l$ iff
+\(|l-k_0|\le w(\Delta t)\) and the frame is one of the
+sub‑sampled frames; otherwise
+\(\tilde {\bm{M}}_{i_0,j,k_0,l}=-\infty\).
+
+Two kinds of approximation errors, therefore, appear:
+
+(i) Spatial tails inside kept frames
+
+For each \(\Delta t\), the discarded spatial part satisfies
+\[
+   \sum_{d>w(\Delta t)} e^{-\beta d}
+   \;\le\;
+   \frac{e^{-\beta(w(\Delta t)+1)}}{1-e^{-\beta}}.
+\]
+Because \(w(\Delta t)\ge \tfrac{s}{2}\) when \(\Delta t\le s\),
+\[
+   T_1
+   := 2C_{\mathrm{rel}}a_0
+      \sum_{\Delta t\ge0}
+        e^{-\alpha\Delta t}\!
+        \sum_{d>w(\Delta t)} e^{-\beta d}
+   \;\le\;
+   \frac{4C_{\mathrm{rel}}a_0}{(1-e^{-\alpha})(1-e^{-\beta})}\,
+   e^{-\beta\bigl(\frac{s}{2}+1\bigr)}.
+   \tag{3}
+\]
+
+(ii) Frames skipped by the subsampling rule
+
+For \(\Delta t>s\), only every
+\(K(\Delta t)=\left\lceil2^{\lfloor\log_2\Delta t\rfloor}/s\right\rceil\)
+frame is kept; the remainder contributes
+
+\[
+   T_2
+   := 2C_{\mathrm{rel}}a_0
+      \frac{1+e^{-\beta}}{1-e^{-\beta}}
+      \sum_{\Delta t>s} e^{-\alpha\Delta t}
+   \;\le\;
+   \frac{2C_{\mathrm{rel}}a_0\,(1+e^{-\beta})}{(1-e^{-\beta})(1-e^{-\alpha})}\,
+   e^{-\alpha(s+1)}.
+   \tag{4}
+\]
+
+\paragraph{Total variation error}
+
+Combine all equations above:
+
+\[
+   \boxed{
+     \bigl\|\tilde p-p\bigr\|_1
+     \;\le\;
+     C_{\mathrm{rel}}\,
+     \Biggl[
+       \frac{8\,e^{-\beta\bigl(\frac{s}{2}+1\bigr)}}
+            {(1-e^{-\alpha})(1-e^{-\beta})}
+       \;+\;
+       4\,\frac{1+e^{-\beta}}{1-e^{-\beta}}\,
+          \frac{e^{-\alpha(s+1)}}{1-e^{-\alpha}}
+     \Biggr] = O(C_{\mathrm{rel}}e^{-\min\{\beta/2,\alpha\}s})
+   }.
+\]
+This characterizes how the decay rates affect the approximation error.
+
+\section{Additional Implementation Details}
+\lblapp{Additional Implementation Details}
+
+In terms of our LoRA fine-tuning for longer-video generation, we fine-tune HunyuanVideo~\cite{kong2024hunyuanvideo} and Mochi 1~\cite{genmo2024mochi} at a global batch size of 1 with sequence parallelism, and train Wan 2.1~\cite{wan2025} with a global batch size of 8. All tuning experiments are conducted on [REDACTED]. During training, we keep the first two DiT blocks with dense attention. Since there are 60, 48, and 40 blocks for HunyuanVideo, Mochi 1, and Wan2.1-14B, this only incurs negligible overhead. We train HunyuanVideo for 2× and 4× length video generation for 2400 and 1200 steps, respectively. We train Mochi 1 for 5000 steps for both 2× and 4× length video generation. We train Wan2.1-14B for 2500 steps for 2× length video generation. The LoRA rank is 128 for all training tasks.
+
+\section{Visualization of the generated videos}
+
+In this section we compare Radial Attention\xspace against various baselines in video quality, and list our speedup in both training and inference.
+
+\subsection{Default Video Length}
+\lblapp{Visual Results}
+
+We provide a visual comparison between the original dense attention, STA~\cite{zhang2025fast}, and our Radial Attention\xspace on HunyuanVideo~\cite{kong2024hunyuanvideo} and Wan2.1-14B~\cite{wan2025}. We conduct experiments under 768p, 117 frames settings for HunyuanVideo, and 768p, 69 frames settings for Wan2.1-14B. As shown in \fig{hunyuan_1x} and \fig{wan_1x}, Radial Attention\xspace has higher PSNR compared to STA~\cite{zhang2025fast}, effectively maintaining the high fidelity of the original videos.
+
+\subsection{Longer-video Length}
+\lblapp{Long Visual Results}
+We provide a visual comparison between the aforementioned baselines and Radial Attention\xspace on HunyuanVideo~\cite{kong2024hunyuanvideo}, Mochi 1~\cite{genmo2024mochi}, and Wan2.1-14B~\cite{wan2025}. We conduct experiments under the default resolution settings, which are 720p for HunyuanVideo and Wan2.1-14B, and 480p for Mochi 1. Moreover, we generate videos at 4× longer length for HunyuanVideo (21 seconds, 509 frames) and Mochi 1(22 seconds, 667 frames), and 2× longer length for Wan2.1-14B (10 seconds, 161 frames). We use Vision Reward~\cite{xu2024visionreward} to evaluate the generated videos. \fig{hunyuan_4x}, \fig{mochi_4x}, and \fig{wan_2x} demonstrate that Radial Attention\xspace achieves the highest average Vision Reward score compared to the baselines, well preserving the video quality even at longer-video settings.
+
+\subsection{LoRA Compatibility Visual Results}
+\lblapp{LoRA Visual Results}
+As illustrated in \fig{lora_compat}, combining our extended-length LoRA with existing style LoRAs preserves visual quality while enabling longer-video generation. We observe that the content style generated by the merged LoRA exhibits subtle differences from the original LoRAs. This discrepancy is primarily attributed to the relatively small dataset used for training the extended-length LoRA, which may introduce a slight style bias that interacts with the style LoRA. We expect that training the length-extension LoRA on a more comprehensive dataset would help mitigate this issue.
+
+\section{Ablations on Initial Dense-Attention Layers and Steps}
+\lblapp{More Ablations}
+We provide additional ablation studies to justify our design choices, including how many dense-attention timesteps and blocks we use to deliver the best video quality with the same computation budget, as well as the design of our $\mathcal{O}(n\log n)$ attention mask.
+
+\subsection{Ablation on Initial Dense-Attention Steps}
+
+For default-length video generation, we follow SVG~\citep{xi2025sparse} to apply full attention to the first 25\% of timesteps (12 steps) as a warmup for all methods. We ablate this setting in Table~\ref{tab:warmup_steps_default}. For fair comparison, we match the overall computation of all settings by adjusting the sparsity of our Radial Attention\xspace mask. The 12-step warmup achieves the best video quality across all metrics.
+
+\begin{table}[t]
+    \setlength{\tabcolsep}{4pt}
+    \caption{
+        Ablation on the number of initial full-attention (warmup) steps for default-length video generation of Wan2.1-14B model. The 12-step warmup achieves the best performance across all metrics.
+    }
+    \label{tab:warmup_steps_default}
+    \scriptsize \centering
+    \begin{tabular}{llccc}
+    \toprule
+    Model & \#Warmup Steps & PSNR ($\uparrow$)  & SSIM ($\uparrow$) & LPIPS ($\downarrow$) \\
+    \midrule
+    \multirow{6}{*}{Wan2.1-14B (69 frames)}
+    & 0              & 12.8  & 0.486 & 0.522 \\
+    & 4              & 18.5  & 0.693 & 0.267 \\
+    & 8              & 21.7  & 0.778 & 0.183 \\
+    & 11             & 23.2  & 0.813 & 0.151 \\
+    & \cellcolor{mitblue}\textbf{12 (Ours)} & \cellcolor{mitblue}\textbf{23.6} & \cellcolor{mitblue}\textbf{0.823} & \cellcolor{mitblue}\textbf{0.146} \\
+    & 13             & 23.5  & 0.819 & 0.150 \\
+    \bottomrule
+    \end{tabular}
+
+\end{table}
+
+For 4$\times$ longer video generation, we apply full attention to the first 2 steps as a warmup during inference. The impact of different warmup steps on HunyuanVideo is shown in Table~\ref{tab:warmup_steps_long}. Computation is matched across all configurations. Using 2 warmup steps achieves the highest Vision Reward.
+
+\subsection{Ablation on Initial Dense-Attention Layers}
+
+To better capture global information, we keep the first two layers as full attention during training. Table~\ref{tab:dense_layers} reports results on HunyuanVideo when using 0, 1, 2, or 3 dense layers, under the same computation budget. Our choice of using 2 full-attention layers delivers the best video quality.
+
+\noindent
+\begin{minipage}{0.48\linewidth}
+
+\begin{table}[H]
+    \setlength{\tabcolsep}{4pt}
+    \caption{
+        Ablation on the number of warmup steps for 4$\times$ longer video generation. Two warmup steps yield the best Vision Reward.
+    }
+    \label{tab:warmup_steps_long}
+    \scriptsize \centering
+    \begin{tabular}{llc}
+    \toprule
+    Model & \#Warmup Steps & Vision Reward ($\uparrow$) \\
+    \midrule
+    \multirow{4}{*}{HunyuanVideo (117 frames)}
+    & 0              & 0.154 \\
+    & 1              & 0.160 \\
+    & \cellcolor{mitblue}\textbf{2 (Ours)} & \cellcolor{mitblue}\textbf{0.163} \\
+    & 3              & 0.157 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+\end{minipage}
+\hfill
+\begin{minipage}{0.48\linewidth}
+
+\begin{table}[H]
+    \setlength{\tabcolsep}{4pt}
+    \caption{
+        Ablation on the number of initial full-attention (dense) layers during training. Using two full-attention layers yields the highest Vision Reward.
+    }
+    \label{tab:dense_layers}
+    \scriptsize \centering
+    \begin{tabular}{llc}
+    \toprule
+    Model & \#Dense Layers & Vision Reward ($\uparrow$) \\
+    \midrule
+    \multirow{4}{*}{HunyuanVideo (117 frames)}
+    & 0              & 0.139 \\
+    & 1              & 0.156 \\
+    & \cellcolor{mitblue}\textbf{2 (Ours)} & \cellcolor{mitblue}\textbf{0.163} \\
+    & 3              & 0.157 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+\end{minipage}
+
+\subsection{Comparison with Other $\bigO{n \log n}$ Sparsity Patterns}
+We additionally conduct an ablation study to validate the effectiveness of the sparsity pattern in our proposed $\mathcal{O}(n\log n)$ attention mask. Specifically, we compare Radial Attention\xspace with the Harmonic Series Decay Attention (HS), which features a computed diagonal width inversely proportional to its distance from the main diagonal. \tbl{ablation_1x} presents quantitative results comparing Radial Attention\xspace with HS, demonstrating the superiority of Radial Attention\xspace.
+
+\section{License}
+\lblapp{License}
+
+Here, we show all the licenses for our used assets. \href{https://github.com/Wan-Video/Wan2.1/}{Wan 2.1}~\cite{wan2025}, \href{https://github.com/genmoai/mochi}{Mochi 1}~\cite{genmo2024mochi}, \href{https://github.com/huggingface/diffusers}{Diffusers}, and \href{https://github.com/hao-ai-lab/FastVideo}{STA}~\cite{zhang2025fast} are under \href{https://www.apache.org/licenses/LICENSE-2.0}{Apache-2.0 license}. The license of \href{https://github.com/Tencent-Hunyuan/HunyuanVideo}{HunyuanVideo}~\cite{kong2024hunyuanvideo} is \href{https://github.com/Tencent-Hunyuan/HunyuanVideo?tab=License-1-ov-file#readme}{here}. \href{https://github.com/svg-project/Sparse-VideoGen}{SVG}~\cite{xi2025sparse} and \href{https://github.com/NJU-PCALab/OpenVid-1M}{OpenVid-1M} do not have an explicit license.
+
+\begin{figure}
+\caption{
+        Comparison of Dense Attention and Radial Attention\xspace on HunyuanVideo Text-to-Video generation at the default length (5 seconds, 117 frames, 768p).
+    }
+\end{figure}
+
+\begin{figure}
+\caption{
+        Comparison of Dense Attention and Radial Attention\xspace on Wan2.1-14B Text-to-Video generation at the default length (4 seconds, 69 frames, 768p).
+    }
+\end{figure}
+
+\begin{figure}
+\caption{
+        Comparison of all baselines and Radial Attention\xspace at 4× default length (21 seconds, 509 frames) Text-to-Video video generation from HunyuanVideo. Radial Attention\xspace achieves the best Vision Reward score with good visual quality and consistency. In contrast, Original HunyuanVideo and RIFLEx generate blurred videos with poor visual quality. Temporal Head generates distorting figures. Spatial Head, Long LoRA, and PowerAttention generate temporally inconsistent video backgrounds. Dense Attention generates less dynamic videos.
+    }
+\end{figure}
+
+\begin{figure}
+\caption{
+        Comparison of all baselines and Radial Attention\xspace at 4× default length (22 seconds, 667 frames) Text-to-Video video generation from Mochi 1. Radial Attention\xspace achieves the highest Vision Reward score because it has excellent visual quality and consistency. In contrast, Original Mochi 1 generates blurred videos with poor visual quality. Spatial Head, Temporal Head, Long LoRA, PowerAttention, and Dense Attention generate videos with either inconsistent backgrounds or inconsistent figures.
+    }
+\end{figure}
+
+\begin{figure}
+\caption{
+    Comparison of all baselines and Radial Attention\xspace at 2× default length (10 seconds, 161 frames) Text-to-Video video generation from Wan2.1-14B. Radial Attention\xspace achieves the highest Vision Reward score original Wan2.1-14B generates blurred videos and Dense Attention generates videos with inconsistent figures.    }
+\end{figure}
+\begin{figure}
+\caption{
+        Radial Attention\xspace LoRA is compatible with existing style LoRAs. On HunyuanVideo, it extends video length by 4× while maintaining a vision reward comparable to that of the original-length LoRA video.
+    }
+\end{figure}

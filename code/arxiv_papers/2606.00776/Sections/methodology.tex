@@ -1,0 +1,98 @@
+\section{Proposed Methodology : \our{}}
+\label{sec:method}
+% In this section, we presented our proposed framework \our{}, which integrates a Variational Autoencoder (VAE) with a Latent Diffusion Model (LDM) for pretraining, followed by a finetuning stage. The VAE and LDM jointly capture structural and chemical patterns of crystals, while the finetuning stage leverages these representations for accurate property prediction with limited labeled data.
+\subsection{Problem Statement}
+\label{sec:prob_statement}
+The goal of the crystal property prediction task is, given any material $\mathcal{M} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$, to predict a downstream target property value $y$. Our proposed framework, \our{} (Figure~\ref{fig:prilims}), addresses this problem through latent diffusion–based pretraining followed by finetuning. Specifically, we first leverage all available \textit{unlabeled crystal data} $\mathcal{D}_{u} = \{\mathcal{M} \}_i$ to pretrain \our{}, enabling it to capture intrinsic structural and chemical patterns of crystal graphs. Subsequently, we utilize a training set of \textit{property-tagged crystal data} $\mathcal{D}_{p} = {(\mathcal{M}_i, y_i)}$ to finetune the model on the target property prediction task. During finetuning the pretrained representations are further refined and optimized for the specific downstream property. 
+% Next, in this section, we present the details of \our{}'s pretraining framework, followed by the fine-tuning strategy.
+
+
+\subsection{\our{} Pretraining}
+\label{sec:crysldnet_pt}
+The objective of the pretraining stage is to enable the model to effectively learn and capture the structural and chemical characteristics of crystal materials from a large corpus of unlabeled data. To achieve this, we introduce a latent space diffusion pretraining strategy. The framework consists of two core components: a Variational Autoencoder (VAE), which produces the latent representation of the crystal 3D structure and a Diffusion Model (DM), operating in a smoother, lower-dimensional latent space.
+
+\subsubsection{Variational Autoencoder (VAE)}
+\label{sec_vae}
+Our first objective is to encode the 3D crystal geometry into a lower-dimensional latent space that is both meaningful and preserves the physical symmetries inherent to crystal structures. To accomplish this, we employ a Variational Autoencoder (VAE) framework consisting of an encoder $\mathcal{E}_\phi$ and a decoder $\mathcal{D}_\psi$. The encoder module takes the crystal material $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ as input and encodes atomic types, coordinates and lattice structure into the latent space:
+\begin{equation}
+    \label{eq:enc}
+       \textbf{\textit{Z}} = \mathcal{E}_\phi(\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})
+\end{equation}
+where $\textbf{\textit{Z}} = \{ \bm{z}_\textbf{h} \} \in \mathbb{R}^{N \times d}$, where $N$ is the number of atoms, is the set of node embeddings of the crystal materials. A key criterion in designing this encoder is that the learned latent space must preserve the physical symmetries of the crystal structure and invariance properties. Hence as encoder, we employ the PDDFormer network~\cite{ijcai2025p859}, which ensures that the learned representations satisfy invariance to translation, rotation, and periodic transformations. Further, the decoder \(\mathcal{D}_\psi\) is trained to reconstruct the 3D crystal structure from \textbf{\textit{Z}}. Specifically, we utilize three separate MLPs: one dedicated to reconstructing atomic types, another for atomic coordinates, and a third for the lattice structure from the latent representations:
+\begin{equation}
+    \label{eq:dec}
+       \tilde{\textbf{\textit{A}}}, \tilde{\textbf{\textit{X}}}, \tilde{\textbf{\textit{L}}}  = 
+       \mathcal{D}_\psi(\textbf{\textit{Z}})
+\end{equation}
+The whole network is trained end-to-end using a regularized reconstruction loss:
+\begin{equation}
+    \begin{split}
+    \label{eq:ae_loss}
+        \mathcal{L}_\text{VAE} = \mathcal{L}^{\textbf{\textit{A}}}_\text{recon} + \mathcal{L}^{\textbf{\textit{X}}}_\text{recon} + \mathcal{L}^{\textbf{\textit{L}}}_\text{recon} + \alpha \mathcal{L}_\text{reg} 
+        % \mathcal{L}_{reg} = {d}_{KL} \{ q_{\phi}( \textbf{\textit{Z}} \: | \: \textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}}) \: || \: p(\textbf{\textit{Z}}) \}
+    \end{split}
+\end{equation}
+Here, $\mathcal{L}^{\textbf{\textit{A}}}_\text{recon}$, $\mathcal{L}^{\textbf{\textit{X}}}_\text{recon}$ and $\mathcal{L}^{\textbf{\textit{L}}}_\text{recon}$ represent the reconstruction losses for atom types, coordinates and lattice structure, respectively. By design, we use cross-entropy loss for $\textbf{\textit{A}}$ and $l_2$ loss for $\textbf{\textit{X}}$ and $\textbf{\textit{L}}$. $\mathcal{L}_\text{reg} = {d}_\text{KL} \{ q_{\phi}( \textbf{\textit{Z}} \: | \: \textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}}) \: || \: p(\textbf{\textit{Z}}) \}$ denotes KL divergence that measures how much the learned latent distribution $q_{\phi}( \textbf{\textit{Z}} \: | \: \textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ differs from the prior distribution $p(\textbf{\textit{Z}})$ (commonly a standard Gaussian distribution). This regularization term constrains the variance of latent embeddings, making them more stable and suitable for learning latent diffusion models.
+
+\input{Algo/training_algo}
+
+\subsubsection{Latent Diffusion Model (LDM)}
+\label{sec_ldm}
+The VAE encoder $\mathcal{E}_\phi$ projects crystal materials into a smoother, lower-dimensional latent space. To further enhance these latent representations, we apply a diffusion model over this space. Following~\cite{joshi2025all}, we adopt flow matching~\citep{lipman2022flow} or Gaussian diffusion (both formulations are the same~\citep{gao2024diffusion}), where noise is iteratively added to the latent embeddings produced by $\mathcal{E}_\phi$ over multiple time ($t$) steps to transform them toward a base distribution, and a denoising process is then employed to recover the original latent representations. 
+% We formulate our approach by using linear interpolation between a standard gaussian base distribution and the target distribution given by the VAE encoder’s latent representations of 3D crystal structure. In specific, during training this latent diffusion model, given the material structure $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ we first encode it into lower dimensional latent representation $\textbf{\textit{Z}}$ using the VAE encoder $\mathcal{E}_\phi$. For ease of notation, we denote $\textbf{\textit{Z}}$ as $\textbf{\textit{Z}}^1$ as a ‘clean’ training sample at time t = 1. Further a noisy latent variable $\textbf{\textit{Z}}^0$ is sampled  at time t = 0 from a d-dimensional standard gaussian distribution $\mathcal{N}(0,1)^d$  and perform zero-centering by subtracting the per-channel mean of $\textbf{\textit{Z}}^0$. We then use linear interpolation to construct a ‘noisy’ interpolated sample $\textbf{\textit{Z}}^t$ at a randomly sampled time step $t \sim \mathcal{U}(0,1)$ : 
+
+We formulate our approach by employing linear interpolation between a standard Gaussian base distribution and the target distribution defined by the VAE encoder’s latent representations of 3D crystal structures. Specifically during training, given a material structure $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$, we first encode it into a lower-dimensional latent representation $\textbf{\textit{Z}}$ using the VAE encoder $\mathcal{E}_\phi$. For convenience, we denote $\textbf{\textit{Z}}$ as $\textbf{\textit{Z}}^1$, representing a clean training sample at time $t=1$. Next, we sample a noisy latent variable $\textbf{\textit{Z}}^0$ at time $t=0$ from a $d$-dimensional standard Gaussian distribution $\mathcal{N}(0,1)^d$, followed by zero-centering through subtraction of its per-channel mean. Finally, we construct an interpolated noisy sample $\textbf{\textit{Z}}^t$ at a randomly sampled time step $t \sim \mathcal{U}(0,1)$ using linear interpolation: $\textbf{\textit{Z}}^t = (1-t) \: \textbf{\textit{Z}}^0 + t \: \textbf{\textit{Z}}^1$.
+% \begin{equation}
+%     \label{eq:linear_interpolation}
+%         \textbf{\textit{Z}}^t = (1-t) \: \textbf{\textit{Z}}^0 + t \: \textbf{\textit{Z}}^1
+% \end{equation}
+Therefore, along the trajectory from the noisy latent at step $t$ to the clean latent, we define the ground-truth conditional vector field $u_t(\textbf{\textit{Z}}^t \:| \: \textbf{\textit{Z}}^1)$ as:
+\begin{equation}
+    \label{eq:cvf}
+        u_t( \: \textbf{\textit{Z}}^t \: | \:\textbf{\textit{Z}}^1) = \frac{\textbf{\textit{Z}}^1 - \textbf{\textit{Z}}^t}{1-t}
+\end{equation}
+By integrating this vector field $u_t(\textbf{\textit{Z}}^t \:| \: \textbf{\textit{Z}}^1)$ over time, latent samples drawn from the noisy Gaussian distribution are transformed into the true latent representations from the target distribution. We train a denoising network $\mathcal{F}_\theta$ to approximate the conditional vector field $u_t(\textbf{\textit{Z}}^t \:| \: \textbf{\textit{Z}}^1)$. The network takes as input the intermediate noisy latent $\textbf{\textit{Z}}^t$ along with the time step $t$ and predicts the corresponding clean latent representation as: $\bar{\textbf{\textit{Z}}}^1 = \mathcal{F}_\theta (\textbf{\textit{Z}}^t, t )$. The denoiser is optimized by minimizing the mean squared error (MSE) loss between the predicted conditional vector field and the ground-truth conditional vector field, formulated as:
+\begin{equation}
+\label{eq:ldm_loss}
+\begin{aligned}
+\mathcal{L}_{\text{LDM}}
+&= \frac{1}{N} \sum_{i=0}^{N}
+\left\|
+\frac{\textbf{\textit{z}}^{1}_{i} - \textbf{\textit{z}}^{t}_{i}}{1 - t}
+-
+\frac{\bar{\textbf{\textit{z}}}^{1}_{i} - \textbf{\textit{z}}^{t}_{i}}{1 - t}
+\right\|^{2} \\
+&= \frac{1}{(1 - t)^2}
+\frac{1}{N}
+\sum_{i=0}^{N}
+\left\|
+\textbf{\textit{z}}^{1}_{i}
+-
+\bar{\textbf{\textit{z}}}^{1}_{i}
+\right\|^{2}
+\end{aligned}
+\end{equation}
+As $\mathcal{F}_\theta$, we employ the Diffusion Transformer (DiT)~\citep{peebles2023scalable} architecture. During training, both the VAE encoder and the Diffusion Transformer are optimized jointly using the loss in Eq.~\ref{eq:ldm_loss}. The role of the encoder is to map 3D crystal structures into latent representations, while the Diffusion Transformer is trained to predict the noise given the noisy latent input. Since the VAE encoder (PDDFormer~\citep{ijcai2025p859} network) has already been pretrained with the autoencoding loss in Eq.~\ref{eq:ae_loss}, it is further refined at this stage, leading to latent representations that are more enriched and expressive, which will enhance property prediction performance.
+\input{Table_Defs/all_results}
+\subsection{Backbone-Agnostic Design}
+\label{sec_backbone_agnostic}
+A key strength of our CrysLDNet pretraining framework is that it is fully agnostic to the choice of backbone encoder architecture. The crystal graph encoder used in the VAE and the downstream property predictor can be replaced with any crystal-GNN,  EGNN, or transformer architecture without modifying the rest of the pipeline. All other components, like the latent diffusion model, decoder, and task-specific heads, remain unchanged regardless of the encoder choice. This modular design enables seamless substitution of existing backbones (e.g., CGCNN, ALIGNN, DimeNet++, Matformer, Equiformer) by simply plugging them into the encoder slot. Looking ahead, any future, more powerful transformer models can be seamlessly integrated into our pretrain–finetune paradigm, and we expect them to improve performance further. (Empirical evidence at \ref{sec:results_backbone})
+
+\subsection{\our{} Fine-tuning}
+\label{sec:crysldnet_ft}
+During the pretraining phase, first through the VAE and subsequently via the LDM, the encoder $\mathcal{E}_\phi$ progressively captures meaningful chemical and structural semantics. Building on this, we design a property predictor tailored to specific material properties, leveraging the knowledge learned by the encoder. The property predictor is composed of the previously pretrained encoder, followed by several multi-layer perceptron (MLP) layers, and is fine-tuned for downstream property prediction tasks using property labeled dataset. We begin by generating node-level representations using the encoder, as described in Eq.~\ref{eq:enc}. Next, a symmetric \text{READOUT} function is applied to obtain a graph-level representation $\textbf{\textit{Z}}_g$, ensuring invariance to node orderings. Finally, this aggregated representation is passed through an MLP, which predicts the desired material property. Formally, the property predictor can be expressed as:
+\begin{equation}
+    \hat{y} = \text{MLP}_\lambda \big( \text{READOUT} \{ \mathcal{E}_\phi(\mathcal{M}) \} \big),
+\end{equation}
+where  $\hat{y}$ is the predicted property value. The network is fine-tuned end-to-end using mean square error (MSE) objective function between predicted $\hat{y}$ and true property values $y$:
+\begin{equation}
+\label{eq:mse_loss}
+                \underset{\phi,\lambda}{min} \ \mathcal{L}_\text{MSE}=  \lVert 
+                {\hat{y}} - {y} 
+                \rVert^2
+\end{equation}
+By leveraging the pretrained encoder, we transfer its rich encoded knowledge into the property predictor, allowing it to benefit directly from the representations learned during the pre-training stage. During fine-tuning the pretrained representations are further refined and optimized for the specific downstream property. This significantly reduces the reliance on large-scale property-labeled datasets, enabling effective property prediction even with limited labeled data.
+
+
+% \input{iclr2026/Algo/training_algorithm}
+

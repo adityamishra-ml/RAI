@@ -1,0 +1,44 @@
+\section{Additional Training Details and Loss Functions}
+\label{sec:app_details}
+We optimize our model with AdamW \cite{loshchilov2018decoupled}, using $\beta_1=0.9$ and $\beta_2=0.95$. To improve training stability, we apply weight normalization and QK normalization \cite{henry2020query}. During training, we use Fully Sharded Data Parallel (FSDP) in fully sharded mode, wrapping the dense reconstruction transformer, the sparse reconstruction transformer, and the frozen DINOv3 \cite{simeoni2025dinov3} encoder to reduce GPU memory consumption. For NSA, we keep the block sizes fixed at $8^3$ for volume tokens and $8^2$ for image tokens across all resolutions, while adjusting the number of selected blocks according to the image and volume resolutions. Key hyperparameters---including learning rates, batch sizes, selected block counts, and crop sizes across training stages---are detailed in Tab.~\ref{tab:hyperpara_supp}.
+
+\begin{table}[t]
+    \centering
+    \caption{\textbf{Training details.} Hyperparameters across the three training stages. $M$ denotes the number of input images.}
+    \label{tab:hyperpara_supp}
+    {
+    \setlength{\tabcolsep}{1pt}  
+    \fontsize{6pt}{7pt}\selectfont
+    \begin{tabular}{l c c c c c c}
+        \toprule
+        \multirow{2}{*}{\textbf{Stage}} & \multirow{2}{*}{Iterations} & Learning & Batch & Crop & \multicolumn{2}{c}{Top-$k$ Block Selection} \\
+        \cmidrule(lr){6-7}
+         &  & Rate & Size & Size & Vol $B^\text{i2v}, B^\text{v2v}$ & Img $B^\text{v2i}, B^\text{i2i}$ \\
+        \midrule
+        \textbf{Stage 1} & 16K & $4{\times}10^{-4} \rightarrow 1{\times}10^{-4}$ & 8 & 192 & N/A & N/A \\
+        \textbf{Stage 2} & 12K & $1{\times}10^{-4} \rightarrow 4{\times}10^{-5}$ & 4 & 384 & 8 & $2M$ \\
+        \textbf{Stage 3} & 3K & $4{\times}10^{-5} \rightarrow 1{\times}10^{-5}$ & 1 & 512 & 16 & $4M$ \\
+        \bottomrule
+    \end{tabular}
+    }
+\end{table}
+
+Inverse-rendering fine-tuning follows the same stage-wise hyperparameter schedule, with the first two stages initialized from their NVS counterparts and trained for half of the listed iterations.
+
+For novel view synthesis, we supervise rendered target views using appearance, foreground-mask, depth, and numerical normal losses from ground-truth synthetic 3D data. The appearance loss combines pixel-space MSE with LPIPS \cite{zhang2018unreasonable}, which we find important for preserving texture quality. All loss terms are evaluated by rendering the decoded volume representation into target views. To reduce the memory cost of LPIPS, we use deferred rendering \cite{zhang2022arf}, which caches full-image gradients and back-propagates through the MLP decoder and volume representation patch by patch. The novel-view synthesis objective is:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_\text{NVS} =
+{}&\mathcal{L}^\text{app}_\text{MSE} + 2\mathcal{L}^\text{app}_\text{LPIPS} + \mathcal{L}^\text{mask}_\text{MSE} \\
+&+ 10\mathcal{L}^\text{depth}_\text{MSE} + 2\mathcal{L}^\text{normal}_\text{MSE}.
+\end{aligned}
+\end{equation}
+We apply the numerical normal loss only during the final 500--1000 iterations to boost geometric fidelity, as it requires $3\times$ more samples during volume ray tracing. For inverse rendering, we replace the appearance loss with an albedo loss and further add MSE losses on the roughness and metallicity maps:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_\text{IR} =
+{}&\mathcal{L}^\text{albedo}_\text{MSE} + 2\mathcal{L}^\text{albedo}_\text{LPIPS} + \mathcal{L}^\text{rough}_\text{MSE} + \mathcal{L}^\text{metal}_\text{MSE} \\
+&+ \mathcal{L}^\text{mask}_\text{MSE} + 10\mathcal{L}^\text{depth}_\text{MSE} + 2\mathcal{L}^\text{normal}_\text{MSE}.
+\end{aligned}
+\end{equation}
+We compute all material losses in sRGB space, which empirically improves reconstruction quality compared to linear RGB space.

@@ -1,0 +1,276 @@
+% paper_id: 2502.11079
+% compute information is masked as [REDACTED]
+\title{\textbf{Phantom}: Subject-Consistent Video Generation via Cross-Modal Alignment}
+
+\begin{abstract}
+The continuous development of foundational models for video generation is evolving into various applications, with subject-consistent video generation still in the exploratory stage.
+
+Building on existing text-to-video and image-to-video architectures, we redesign the joint text-image injection model and drive it to learn cross-modal alignment via text-image-video triplet data.
+
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+The rise of diffusion models \cite{peebles2023scalable, ho2020denoising} is rapidly reshaping the field of generative modeling at an astonishing pace. Among them, the advancements in video generation brought by diffusion models are particularly remarkable.
+
+Inspired by the scaling laws of large language models \cite{GPT4, touvron2023llama, yang2024qwen2}, the focus of video generation has shifted towards investigating foundational large models, similar to Sora \cite{OpenAI2023Sora, polyak2024movie, yang2024cogvideox, kong2024hunyuanvideo, zheng2024open}, which have demonstrated promising visual effects and are paving the way for a new era in Artificial Intelligence Generated Content.
+
+As text-to-image (T2I) foundation models \cite{flux2024, esser2024scaling} have matured, subject-to-image (S2I) has evolved from parameter optimization methods \cite{ huang2024context, ruiz2023dreambooth} to adapter-based training approaches \cite{ye2023ip, huang2024realcustom}, to unified image editing approaches \cite{chen2024unireal, xiao2024omnigen, wanx_ace}, achieving impressive results (refer to Sec \ref{sec:related_work:image}).
+
+Thus, we redesigned the image-text joint injection model based on pre-trained T2V and I2V models \cite{lin2025diffusion} to ensure effective cross-modal learning.
+Specifically, our method is built on the MMDiT \cite{esser2024scaling} architecture.
+
+Additionally, we introduced a dynamic information injection strategy during attention calculation, allowing the insertion of one or more reference images without affecting the window size and position encoding \cite{su2024roformer}, achieving a unified model architecture for single- and multi-subject consistent video generation.
+
+In addition, for the S2V task, we constructed evaluation datasets for portrait IDs, single subjects, and multiple subjects, and developed corresponding evaluation metrics.
+
+\begin{figure}
+\caption{Overview of the \textbf{\textit{Phantom}} architecture. Triplet data is encoded into latent space at the input head, and after combination, it is processed through modified MMDiT blocks to learn the alignment of different modalities. }
+\end{figure}
+
+\section{Phantom}
+\label{sec:phantom}
+
+This section introduces the specific implementation of \textbf{\textit{Phantom}}. The first subsection describes how to construct cross-modal alignment training data, emphasizing the creation of cross-pair text-image-video triplets to address the "copy-paste" issue. The second subsection presents the design and considerations of the \textit{Phantom} architecture, focusing on how single and multiple subject features are dynamically injected into the framework. The third subsection introduces some key training settings and inference techniques to ensure the efficient implementation of S2V capabilities.
+
+\subsection{Data Pipeline}
+\label{sec:method:data_pipeline}
+
+\begin{figure}
+\caption{\textbf{Dynamic injection strategy} and attention calculation for single or multiple reference subjects in each MMDiT block.}
+\end{figure}
+
+To achieve subject-to-video (S2V) generation, we constructed a triplet data structure of text-image-video for cross-modal learning (Figure \ref{fig:data_pipeline}), ensuring that videos are paired with both images and text.
+First, we sampled long videos from Panda70M \cite{chen2024panda70m} and in-house sources. These videos were cut into single-scene segments using AutoShot \cite{zhu2023autoshot} and PySceneDetect \cite{pyscenedetect}, and any clips with low quality, aesthetics, or motion levels were filtered out.
+Next, we used Gemini \cite{team2023gemini} to generate captions for the filtered video clips, focusing on describing the subjects' appearance, behavior, and the scene.
+Further, the LLM \cite{GPT4} is utilized to analyze the caption and extract the subject words with appearance descriptions, which are used as prompts for the VLM \cite{Qwen2.5-VL} to obtain the subject detection boxes of the reference frames.
+At this point, the descriptions of the subjects in the captions can be exactly aligned with the subject elements detected in the reference images.
+
+Although the reference images and text are aligned, the reference images are taken from specific frames within the videos. These image-video pairs are termed "in-pair" data. Some existing methods \cite{chen2025multi,huang2025conceptmaster} use in-pair data to train S2V models, ensuring subject consistency between images and videos. However, high visual similarity might cause the model to disregard text prompts, resulting in generated videos that simply copy-paste the input images. To address this issue, we undertake an additional effort to further establish pairings between cross-video clips. We employ the image embedder \cite{shao20221st} of the improved CLIP architecture to score and pair subjects detected across different videos. Pairs with scores that are excessively high (indicating a likelihood of copy-pasting) or too low (indicating different subjects) are eliminated.
+
+After constructing the cross-paired data pipeline, further segmentation is required based on application scenarios.
+These primary elements include people, animals, objects, backgrounds, and more. Additionally, interactions between multiple elements can further categorize scenarios, such as multi-person interactions, human-pet interactions, and human-object interactions.
+By segmenting the data sources according to these application scenarios, we can quantitatively supplement missing data types. For example, virtual try-on applications require specific collections of model images and garment layouts.
+Ultimately, we obtained cross-pair data on the order of one million, among which the data containing human subjects accounted for the largest proportion. In addition, we also added a portion of paired image data to increase diversity. The data sources are Subject200k \cite{chen2024unireal} and OmniGen \cite{xiao2024omnigen}.
+
+\subsection{Framework}
+\label{sec:method:framework}
+
+\begin{figure}
+\caption{Video quality evaluation (left) and user study results for multi-subject consistency (right).}
+\end{figure}
+
+The \textbf{\textit{Phantom}} architecture, shown in Figure \ref{fig:framework}, consists of an untrained input head and a trained MMDiT module. The input head includes a 3D VAE \cite{yang2024cogvideox}  encoder and an LLM \cite{yang2024qwen2} inherited from the video foundation model \cite{lin2025diffusion, wang2025seedvr}, which encode the input video and text, respectively.
+The vision encoder, critically, comprises both a Variational Autoencoder (VAE) \cite{esser2021taming} and CLIP \cite{zhai2023sigmoid, radford2021learning}. The image features $F_{\text{ref\_v}}$ concatenated with the video latents $F_{\text{vid}}$ reuse the 3D VAE to maintain consistency in the visual branch input. Meanwhile, the image CLIP features $F_{\text{ref\_c}}$ concatenated with the text features $F_{\text{text}}$ provide high-level semantic information, compensating for the low-level features from the VAE. Feature merging involves dimensional alignment, as detailed below,
+\begin{equation}
+	F_{T}^{l_1 + l_2, c} =F_{\text{text}}^{l_1,c}\oplus F_{\text{ref\_c}}^{l_2,c},
+\end{equation}
+\begin{equation}
+	F_{V}^{t+n,h,w,c} = F_{\text{vid}}^{t,h,w,c}\oplus F_{\text{ref\_v}}^{n,h,w,c},
+	\label{eq:fV}
+\end{equation}
+where $\oplus$ denotes concatenation. The concatenated features $F_T$ and $F_V$ are fed into the visual and text branches of MMDiT, and the model only separates the injected features during the calculation of attention.
+
+Specifically, the MMDiT block is based on \cite{lin2025diffusion, wang2025seedvr} and improved for reference image input, primarily modifying the Attention \cite{vaswani2017attention} block, as shown in Figure \ref{fig:attention}.
+First, the $Q_{\text{vid}}$, $K_{\text{vid}}$, $V_{\text{vid}}$ features calculated from $F_{\text{vid}}$ are divided into windows of size 9.
+Then, the $Q_{\text{ref\_v}}$, $K_{\text{ref\_v}}$, $V_{\text{ref\_v}}$ features calculated from $F_{\text{ref\_v}}$
+
+are dynamically concatenated to the end of each window, while the in-situ features are sequentially shifted to the start of the next window.
+This approach maintains the window structure while ensuring interaction between video and subject features within each window, as well as adaptive input for single- or multi-subject.
+Meanwhile, the $Q_{\text{text}}$, $K_{\text{text}}$, $V_{\text{text}}$ features calculated from $F_{\text{text}}$ and the $Q_{\text{ref\_c}}$, $K_{\text{ref\_c}}$, $V_{\text{ref\_c}}$ features calculated from $F_{\text{ref\_c}}$ are dynamically concatenated. After collecting all reference information, self-attention is calculated within each window. Then, the dynamically injected reference image features (including $\text{ref\_v}$ and $\text{ref\_c}$) and the text features within each window are extracted from the output features and averaged. This process ensures that the dimensions of the input and output features within the current block remain consistent, thereby facilitating subsequent block computations.
+
+\begin{figure}
+\caption{Comparison results showing, from top to bottom, single subject, multi-subject, and facial ID-consistent video generation, with four uniformly sampled frames displayed in each case.}
+\end{figure}
+
+\subsection{Training and inference}
+\label{sec:method:train}
+
+\textbf{Training setup.}
+We employ rectified flow (RF) \cite{liu2022flow,lipman2022flow} to construct the training objective and adjust the noise distribution sampling \cite{esser2024scaling}. RF aims to learn an appropriate flow field, enabling the model to efficiently and high-quality generate meaningful data samples from noise.
+In the forward process of training, noise is added to clean data $x_0$ to generate $x_t = (1-t) \cdot x_0 + t \cdot \epsilon $, where $\epsilon$ is Gaussian noise with the distribution $\mathcal{N}(0, \text{I})$ and $t$ is a randomly sampled step scaled to a value between 0 and 1 based on the total steps (T=1000).
+The model predicts velocity $v_t$ to regress velocity $u_t = dx_t/dt$, and $v_t$ is represented by,
+\begin{equation}
+v_t = \mathcal{G}_\theta (x_t, t, F_T, F_V).
+\end{equation}
+Thus, the RF training loss is given by,
+\begin{equation}
+\mathcal{L}_{\text{mse}} = {\left \| v_t  - u_t \right \|}^{2}.
+\end{equation}
+
+Notably, $v_t$ includes additional (n)-dimensional features at the tail (refer to Eq.\ref{eq:fV}), which does not participate in the loss calculation.
+The model training is conducted in two phases: the first phase trains for 50k iterations at 256p/480p resolution, and the second phase incorporates mixed 720p data, training for an additional 20k iterations to enhance higher resolution generation capabilities. Additionally, since one of the training objectives of VAE is pixel-level reconstruction, the CLIP features can be overshadowed when trained together with VAE features. Therefore, we set a relatively high dropout rate (0.7) for VAE during training to achieve balance. The total computational resources consumed [REDACTED] on [REDACTED].
+
+\noindent \textbf{Inference settings.}
+\textit{Phantom} inference can accept 1 to 4 reference images and generate corresponding videos by describing the reference subjects using a given text prompt. Note that generating with more reference subjects may lead to unstable results.
+To align with the training data, the text prompt used in inference must first be adjusted by a rephraser to ensure it accurately describes the appearance and behavior of each reference subject, avoiding confusion between similar subjects (see supplementary materials).
+The Euler method is used for sampling over 50 steps, and the classifier-free guidance \cite{ho2022classifier} separates the image and text conditions. The denoised output at each step is given by,
+\begin{equation}
+	\begin{split}
+		x_{t-1} = & x_{t-1}^{\oslash} + \omega_1 ( x_{t-1}^I - x_{t-1}^{\oslash} ) \\
+		& + \omega_2 ( x_{t-1}^{TI} - x_{t-1}^{I} ),
+	\end{split}
+	\label{eq:inference}
+\end{equation}
+where $x_{t-1}^{\oslash}$ is the unconditional denoising output, $x_{t-1}^I$ is the image-conditioned denoising output, and $x_{t-1}^{TI}$ is the joint text-image conditioned denoising output. The weights $\omega _1$ and $\omega _2$ are set to 3 and 7.5, respectively.
+
+\section{Experiments}
+\label{sec:exps}
+
+\subsection{Evaluation materials}
+\label{sec:exp:eval_mat}
+
+\textit{Phantom} can be fine-tuned from any video generation base model \cite{lin2025diffusion, wang2025seedvr}. The T2V and I2V pre-training stages are excluded from this evaluation. We focus on assessing the subject consistency generation capability, with additional independent evaluations for face ID-based video generation. Due to the lack of an established benchmark for subject-to-video, we constructed a specific test set and defined evaluation metrics accordingly.
+
+We collected 50 reference images from different scenarios, covering humans, animals, products, environments, and clothing. Each reference image is paired with 3 different text prompts. To ensure confidence in each case, each text-image pair is generated with three random seeds, resulting in a total of 450 videos. For scenarios with multiple reference images, we mixed the aforementioned reference images and rewrote the text prompts to obtain a test set of 50 groups. Additionally, considering the unique value of portrait scenarios, we collected an additional 50 portrait reference images, including both celebrities and ordinary individuals, for independent evaluation of ID consistency.
+
+For the S2V task, the existing available state-of-the-art (SOTA) methods are closed-source commercial tools. Therefore, we evaluated and compared the latest capabilities of Vidu \cite{Vidu}, Pika \cite{Pika}, and Kling \cite{Keling}. For the ID-preserving video generation task, the commercial tool Hailuo \cite{Hailuo} demonstrated impressive results. We also evaluated an excellent open-source algorithm ConsisID \cite{yuan2024identity}.
+
+\subsection{Quantitative results}
+\label{sec:exp:quant}
+
+    For single subject consistency, we uniformly sampled 10 frames from each video and calculated the CLIP \cite{cherti2023reproducible} and DINO \cite{oquab2023dinov2} feature Direction Scores with the reference image.
+
+   We surveyed 20 users, who rated the methods on a scale of 1 to 3 (1: unusable, 2: usable, 3: satisfactory).
+
+\subsection{Qualitative results}
+\label{sec:exp:qual}
+
+           Our results are balanced across all dimensions, with particular advantage in ID consistency.
+
+\subsection{Ablation study}
+\label{sec:exp:ablation}
+
+\begin{table}[t]
+	\centering
+	\resizebox{\columnwidth}{!}{
+	\small
+	\begin{tabular}{lcccccc}
+		\toprule
+		\multirow{2}{*}{\vtop{\hbox{\strut Methods}}} & \multicolumn{2}{c}{Subject Consistency} & \multicolumn{1}{c}{Prompt Following} & \multicolumn{2}{c}{Video Quality} \\
+		\cmidrule(lr){2-3} \cmidrule(lr){4-4} \cmidrule(lr){5-6}
+		& CLIP-I $\uparrow$ & DINO-I $\uparrow$ & ViCLIP-T $\uparrow$ & Aes score $\uparrow$ & Clarity score $\uparrow$ \\
+		\midrule
+		w/o CLIP & 0.693 & 0.519 & \textbf{23.63} & 62.03 & 71.40 \\
+		w/o VAE & 0.512 & 0.302 & 22.79 & 48.82 & 70.76 \\
+		w/ All & \textbf{0.714} & \textbf{0.523} & \underline{23.40} & \textbf{64.32} & \textbf{71.72} \\
+		\bottomrule
+	\end{tabular}}
+	\caption{The ablation experiment results of VAE and CLIP.}
+	\label{tab:vae_clip}
+\end{table}
+
+\begin{figure}
+\caption{Qualitatively display the ablation of VAE and CLIP.}
+\end{figure}
+
+\noindent \textbf{Selection of visual encoder.}
+Due to differences in training methods, CLIP aligns image-text pairs and tends to extract semantic information, while VAE aims for lossless reconstruction and focuses on detailed information. As shown in Figure \ref{fig:vae_clip}, faces generated using only CLIP features are smoother and more refined but show decreased similarity. In contrast, faces generated using VAE features are sharper but may amplify undesirable details, making them contain more artifacts.
+In general object scenarios, CLIP is inadequate at reproducing details like text and patterns, thus primarily serving to supplement VAE's high-level information. Quantitative results in Table \ref{tab:vae_clip} show that combining VAE and CLIP features is more advantageous. Additional ablation studies are given in supplementary materials.
+
+\appendix
+\section*{Supplementary Materials}
+\label{sec:supp}
+
+\subsection*{1. S2I+I2V \textbf{\textit{vs}} S2V}
+\label{sec:supp:s2i2v}
+\begin{figure}
+\caption{Comparison of subject-to-image-to-video \cite{dreamina} and subject-to-video (ours).}
+\end{figure}
+
+As mentioned in the main text, combining subject-to-image (S2I) and image-to-video (I2V) can achieve similar effects to subject-to-video (S2V), but there are some difficult limitations. Firstly, existing methods \cite{guo2024pulid, huang2024realcustom, dreamina} for generating subject-consistent images or ID-consistent images still exhibit noticeable artificial artifacts, and there is significant room for improvement in the dimension of subject consistency. Equally important, I2V cannot ensure consistency of the subject during motion. As illustrated in Figure \ref{fig:s2i2v}, when inputting a reference portrait, S2I first generates a reference image for the initial frame of I2V. If the initial frame includes a back view or occlusions, I2V may "imagine" a false ID during the process of removing the occlusion, leading to a failure in maintaining consistency.
+
+\subsection*{2. Copy-paste problem}
+\label{sec:supp:copypaste}
+
+\begin{figure}
+\caption{Intuitive cases of copy-paste problems. The red font in the text prompt does not function as intended.}
+\end{figure}
+
+In the field of video generation, the copy-paste issue is particularly prominent, manifesting as the leakage of image content into the generated video. Some methods sample keyframes from a video and use them as image conditions to reconstruct the video. However, this approach allows the model to employ shortcut learning strategies, simplifying the content understanding process. Figure \ref{fig:copypaste} shows examples of the copy-paste issue, sampling from the initial, middle, and final frames: In the first row, the girl's expression remains unchanged, ignoring the text prompt. In the second row, the cartoon character's movements remain stiff and identical to the reference. The third row illustrates a common case where the generated video is too similar to I2V, diminishing the effectiveness of scene-related text and reducing content diversity. To address this, we focus on constructing cross-video multi-subject pairings, ensuring subjects match in content while allowing for non-rigid deformations and changes in color distribution, thereby avoiding the copy-paste problem.
+
+\begin{figure}
+\caption{Distribution of object frequencies and class.}
+\end{figure}
+
+\subsection*{3. Ablation study supplement}
+\begin{figure}
+\caption{Examples of multi-subject confusion: On the left are the multi-subject reference images, while the right columns present the cases of confusion and the successful cases after improvement.}
+\end{figure}
+
+\begin{table}[b]
+	\centering
+	\resizebox{\columnwidth}{!}{
+	\begin{tabular}{lcc}
+		\toprule
+		& \textbf{\textit{w/o}} text-image alignment & \textbf{\textit{w/}} text-image alignment \\
+		\midrule
+		Success rate & 65\% & 95\% \\
+		\bottomrule
+	\end{tabular}
+	}
+	\caption{Success rate of multi-subject generation with and without text-image alignment.}
+	\label{tab:success_rate}
+\end{table}
+
+\textbf{Multi-subject confusion issue.} When multiple reference subjects are input simultaneously, appearance confusion may occur. Our solution aligns text descriptions with video subjects during training, ensuring distinct descriptions for each subject. During inference, a rephraser adjusts the input text prompts to align with the training data format. For example, in the first row of Figure \ref{fig:confused}, the original prompt "A family of three is having a meal at the table" caused confusion. The rephrased prompt "a woman in black, a young girl in white, and an elderly man in a suit eating together at the table" resolved this issue. In the second row of Figure \ref{fig:confused}, the original prompt "a girl in casual clothes walking by the beach" failed to match the reference. The rephrased prompt "a girl in a white T-shirt and jeans walking by the beach" successfully matched the reference.
+Quantitative analysis, shown in Table \ref{tab:success_rate}, indicates a significant increase in the success rate of subject-consistent generation with this method.
+Aligning image and text is crucial for multi-subject generation tasks. This approach, which requires no additional complex data structures or model designs, significantly optimizes the multi-subject confusion problem.
+
+\subsection*{4. Data pipeline for face ID }
+\label{sec:supp:facedata}
+
+\begin{figure}
+\caption{Facial data processing pipeline for constructing ID cross-pair}
+\end{figure}
+
+To enhance facial ID consistency, we developed an additional data pipeline for processing facial data. As shown in Figure \ref{fig:facepipe}, the facial data pipeline reuses the scene segmentation, video filtering, and annotation steps from the general subject pipeline. During the detection stage, we use an internal facial detection tool to identify each face in the video reference frames and calibrate it with the VLM \cite{Qwen2.5-VL} results from the captions using IOU (Intersection Over Union). In the matching stage, we calculate facial similarity using Arcface \cite{deng2019arcface} features and add a deduplication operator \cite{idealods2019imagededup} to further calibrate the recognition results.
+
+\subsection*{5. Data distribution}
+\textbf{Distribution of video object quantities.} We sample three frames at [0.05, 0.5, 0.95] of the video timeline and perform object detection on these frames. We filter out objects that meet the following criteria: (1) objects that are small in size or occupy a small proportion of the frame; (2) objects with a high degree of overlap with other objects; and (3) incomplete objects judged by the VLM \cite{Qwen2.5-VL}. The final distribution of the number of objects per video is shown in the table on the left side of Figure \ref{fig:data_dist}.
+
+\noindent \textbf{Distribution of video object types.} We use LLM \cite{GPT4} to classify the noun fields in all captions into the following categories: human, animal, clothes, product, landmark, IP character, and others. The distribution is shown in the accompanying Figure \ref{fig:data_dist}, with human, clothes, and product categories accounting for the majority.
+
+\subsection*{6. Model architecture}
+\label{sec:supp:model}
+
+\begin{figure}
+\caption{The supplementary diagram of the Phantom framework.}
+\end{figure}
+The architecture of the \textit{Phantom} model is shown in Figure \ref{fig:architecture}, which supplements the missing details in the main text. As illustrated, it integrates the VAE and CLIP encoders to process reference images, while the text encoder handles captions. The encoded features are combined with added noise and processed through multiple MMDiT blocks, resulting in the final output. This design ensures a balance between detailed reconstruction and high-level information alignment while also guaranteeing a unified training paradigm for single and multiple subject inputs.
+
+\subsection*{7. Qualitative analysis}
+\label{sec:supp:qualitative}
+
+Qualitative comparison results of single-subject consistency generation are shown in Figure \ref{fig:supp_sip}. Firstly, Vidu \cite{Vidu} performs well in both image consistency and text following for the first two cases but fails in the third shoe case with two different seeds. The effectiveness of Pika \cite{Pika} is evident, as the first two cases show significant disadvantages in maintaining subject consistency, tending towards a cartoonish appearance. The major issue with Kling \cite{Keling} is that most cases resemble the I2V mode, where the initial frame directly replicates the reference image (as indicated by the red box in Figure \ref{fig:supp_sip}), followed by subject motion generated based on text, thereby limiting the effectiveness of textual descriptions.
+
+Figure \ref{fig:supp_mip} displays some qualitative comparisons of multi-subject consistency generation. Firstly, Kling still reflects the I2V pattern, appearing unnatural transitions in the first few frames of the video. Additionally, in the second example with three reference images of persons, confusion issues are evident in all methods except ours. Vidu shows the first man's clothes and the second man's face, and includes a person unrelated to the reference images. Pika misses one person, and Kling also lacks one person and shows the same issue as Vidu. The final case demonstrates that Vidu and Pika appear more realistic, indicating that their text responsiveness is stronger than their subject consistency.
+
+\begin{figure}
+\caption{Comparative results of single reference subject-to-video generation.}
+\end{figure}
+
+\begin{figure}
+\caption{Comparative results of multi-reference subject-to-video generation.}
+\end{figure}
+
+\subsection*{8. Limitations and future work}
+\label{sec:supp:limitations}
+\textbf{Limitations.} While \textit{Phantom} demonstrates strong performance in subject-consistent video generation, several challenges persist. First, handling uncommon subjects (e.g., rare animals or niche objects) remains difficult due to biases in training data coverage. Second, complex multi-subject interactions (e.g., overlapping movements or fine-grained spatial relationships) often lead to partial confusion or inconsistent relative subject sizes. Third, generating videos that strictly adhere to intricate text responses (e.g., precise spatial layouts or nuanced temporal dynamics) is limited by the current cross-modal alignment mechanism. These issues stem from three core factors: (1) gaps in dataset diversity, particularly for non-human-centric scenarios; (2) the inherent rigidity of the reference image injection strategy, which struggles to disentangle entangled features from multiple subjects; and (3) biases inherited from pre-trained base models and visual encoders, such as CLIP’s semantic oversimplification and VAE’s over-referenced details.
+
+\noindent \textbf{Future work.} Addressing these limitations will require multi-faceted innovations, and we propose the following directions:
+
+\begin{itemize}
+    \item Enhanced Cross-Modal Alignment: Develop adaptive injection mechanisms that dynamically prioritize text or image conditions based on task requirements, reducing content leakage and improving text responsiveness.
+
+    \item Spatiotemporal Disentanglement: Integrate spatial-aware attention modules and physics-inspired motion priors to better model multi-subject interactions and enforce consistent relative scales.
+
+    \item Bias-Aware Training: Mitigate dataset and model biases through adversarial debiasing techniques and synthetic data augmentation for underrepresented subjects.
+
+    \item Granular Control: Explore auxiliary control signals (e.g., depth maps, segmentation masks) to complement text prompts, enabling precise alignment with complex instructions.
+
+    \item Foundation Model Adaptation: Fine-tune pre-trained encoders on domain-specific data (e.g., medical imaging, animation) to broaden \textit{Phantom}’s applicability while preserving generalization.
+\end{itemize}
+
+By advancing these areas, \textit{Phantom} could evolve into a versatile tool for industrial applications such as virtual try-ons, interactive storytelling, and educational content creation, ultimately narrowing the gap between academic research and real-world demands.

@@ -1,0 +1,113 @@
+\section{Method}
+\label{sec:3}
+
+% 使用 figure* 环境使其跨越双栏（匹配页宽）
+\begin{figure}[t]
+\centering 
+% width=1\linewidth 现在会相对于整个页面的行宽
+\includegraphics[width=0.95\linewidth]{figures/gdp.pdf}
+\caption{\textbf{The pipeline of our proposed method.} Our approach begins with a VLM predicting a sparse set of 3D waypoints directly in the camera frame, preserving its vision-centric knowledge. These sparse points are then transformed and interpolated via a B-spline into a continuous and smooth pose trajectory to provide dense guidance for a low-level action expert.}
+\label{fig:gdp}
+\end{figure}
+
+% Figure~\ref{fig:gdp} illustrates the overall pipeline of our method, which uses 3D pose trajectories as an interface between the high-level VLM and the low-level action expert. The process begins with the VLM reasoning over 2D keypoints and their corresponding depth information to produce two outputs: a sparse set of 3D waypoints and a final end-effector pose associated with the target keypoint. We adopt Qwen2.5VL~\citep{bai2025qwen2} as our VLM backbone; comparisons with alternative VLM backbones and model scales are provided in the Appendix~\ref{app:model}.
+
+Figure~\ref{fig:gdp} illustrates the overall pipeline of our method, which employs 3D pose trajectories as an interface between the high-level VLM and the low-level action expert. The VLM reasons over 2D keypoints together with their depth values, and outputs a sparse set of 3D waypoints as well as a final end-effector pose associated with the target keypoint. We adopt Qwen2.5VL~\citep{bai2025qwen2} as the VLM backbone; comparisons with alternative backbones and model scales are provided in Appendix~\ref{app:model}.
+
+% The predicted waypoints and target pose are transformed from the camera frame to the robot base frame, after which B-spline interpolation is applied to obtain a continuous and smooth end-effector trajectory. This interpolation enables efficient sampling of guidance poses at regular intervals; in our experiments, we sample one guidance pose every 8 steps. These sampled poses are then provided to the Action Expert. Additional implementation details are described in Sections~\ref{sec:3.1} and~\ref{sec:3.3}.
+The predicted waypoints and target pose are transformed from the camera frame to the robot base frame, followed by B-spline interpolation to obtain a smooth continuous trajectory. We sample one guidance pose every 8 steps along this trajectory and feed these poses to the Action Expert. Additional implementation details are provided in Sections~\ref{sec:3.1} and~\ref{sec:3.3}.
+
+Most existing Vision-Language-Action (VLA) models predict action coordinates directly in the robot base frame. While effective in controlled settings, this formulation places the burden of learning camera-to-robot transformations largely on the VLM, often with limited explicit geometric supervision. As a consequence, the model may rely on dataset-specific spatial correlations rather than developing robust, transferable spatial representations, which can negatively impact generalization. In contrast, our approach predicts waypoints in the camera frame, which aligns naturally with the VLM’s image-centric pre-training. This design simplifies the spatial reasoning problem faced by the VLM and allows it to focus on interpreting visual observations and instructions, while leaving geometric grounding and motion refinement to the action expert.
+
+\subsection{Lightweight Finetuning of VLM}
+\label{sec:3.1}
+
+% 使用 figure* 环境使其跨两栏显示（匹配页面宽度）
+\begin{figure}[t]
+\centering
+% 在 figure* 环境下，1\linewidth 会自动扩展为整个页面的宽度
+\includegraphics[width=1\linewidth]{figures/annotation_new.pdf}
+\caption{\textbf{Overview of our data annotation pipeline.} We construct our SFT dataset by first selecting keyframes based on gripper state changes. $L_{n}$ means the ${n}$th keyframe of left hand, and $R_{n}$ means the ${n}$th keyframe of right hand. For Single Arm dataset, the annotation pipeline is same.}
+\label{fig:annovlm}
+\end{figure}
+
+
+Recent studies show that vision-language models pre-trained on internet-scale data exhibit strong performance in 2D localization and coarse spatial reasoning. However, directly inferring target robot poses from images and instructions remains non-trivial. To enable this capability while preserving the VLM’s general-purpose knowledge, we lightly fine-tune the VLM using a small amount of carefully constructed supervision.
+
+Specifically, we identify keyframes at moments when the gripper’s kinematic state changes (e.g., opening or closing), as these often correspond to meaningful interaction events. Based on these keyframes, we build a supervised fine-tuning (SFT) dataset that provides sparse pose-level supervision. The overall annotation pipeline is illustrated in Figure~\ref{fig:annovlm}. This design supplies explicit spatial grounding signals without requiring dense trajectory-level supervision, thereby limiting the extent of task-specific adaptation.
+
+For each selected keyframe, the VLM is first prompted to predict a 2D anchor point corresponding to the target grasping or placing location. Using depth information, we recover the associated 3D coordinate \((u, v, d)\). The VLM then predicts a sparse set of intermediate waypoints along the motion path, together with a final target end-effector pose. These waypoints and the target pose are subsequently interpolated using a spline to form a continuous end-effector pose trajectory, which serves as guidance for the action expert.
+
+As shown in Table~\ref{tab:vlm_finetuning_performance}, after this lightweight fine-tuning, the VLM retains strong language understanding and general reasoning capabilities, indicating that our supervision preserves the model’s general-purpose knowledge.
+% Recent work has demonstrated that visual-language models pre-trained on internet-scale data exhibit strong abilities in 2D object localization and spatial reasoning. However, enabling VLMs to reason about the target robot poses in a zero-shot manner remains challenging. To address this, we fine-tune a VLM with a small amount of carefully annotated data. Specifically, we identify and select keyframes for annotation at moments where the gripper's kinematic state changes, such as during opening or closing, as these signify critical points of interaction. This annotation pipeline, described in Figure~\ref{fig:annovlm}, allows the model to estimate 3D spatial poses while preserving its original linguistic and reasoning capabilities.
+
+% We annotate data based on gripper states, selecting keyframes where the state changes to construct a supervised fine-tuning (SFT) dataset. The process is as follows: First, the VLM predicts the 2D anchor point coordinates for grasping or placing a target object. Using depth information, we obtain the corresponding 3D coordinates \((u, v, d)\) of the target. This information is then fed into the VLM to infer waypoints along the motion path, along with a target end-effector pose. Finally, we apply spline interpolation to these waypoints and the target pose, generating a continuous end-effector pose trajectory that provides guidance for the subsequent action expert.
+\subsection{Closed-Loop Trajectory Update}
+To handle external disturbances during execution, we make our VLM performs asynchronous secondary inference while executing the current trajectory. When updated waypoints from the VLM become available, we merge the new plan with the executing trajectory at a future time step.
+
+Let $\boldsymbol{T}_0(t_2)$ denote the predicted robot pose at the merge time and $\mathcal{P}'=\{\boldsymbol{p}_i'\}_{i=1}^{n'}$ the new waypoint sequence. We first select the closest waypoint
+\begin{equation}
+k^* = \arg\min_{1\le i\le n'} \big\|\boldsymbol{p}_i' - \boldsymbol{T}_0(t_2)\big\|_2 .
+\end{equation}
+To avoid backtracking, we require directional consistency with the local path direction $\hat{\boldsymbol{v}}_{\text{path}}$:
+\begin{equation}
+\gamma = (\boldsymbol{p}_{k^*}' - \boldsymbol{T}_0(t_2))^\top \hat{\boldsymbol{v}}_{\text{path}}, \qquad \gamma>0 .
+\end{equation}
+All earlier waypoints are discarded, and a transition spline connects $(\boldsymbol{T}_0(t_2), \dot{\boldsymbol{T}}_0(t_2))$ to the remaining trajectory to ensure smooth position and velocity continuity.
+
+This closed-loop merging enables online correction of execution deviations without stopping motion.
+
+
+\subsection{Directly Using IK for Manipulation}
+
+Given that our VLM predicts sparse 3D end-effector waypoints, a natural question is whether these waypoints can be directly converted into joint trajectories using inverse kinematics (IK), without learning an additional action expert. Indeed, for simple tasks in uncluttered environments, we find that applying IK to the interpolated end-effector trajectory can already produce reasonable motions.
+
+However, relying solely on IK presents several practical limitations. First, IK-based execution does not account for environmental geometry beyond the target pose, and therefore cannot adapt trajectories to avoid obstacles or reason about contact-rich interactions. This becomes particularly problematic for tasks requiring fine-grained manipulation or complex motion patterns, such as inserting objects into tight spaces, stacking multiple blocks. Second, IK is highly sensitive to errors in the predicted end-effector poses. When the depth estimation or waypoint prediction is noisy, even small geometric inaccuracies can lead to infeasible joint solutions or unstable motions.
+
+We empirically evaluate direct IK-based execution in both simulation Tab~\ref{tab:main_performance_comparison_centered} and real-world experiments Tab~\ref{tab:horizon_task_performance_ood}, and observe a substantial performance gap compared to our full system. These results indicate that sparse pose guidance alone is insufficient for robust manipulation.
+
+Motivated by these observations, we introduce a geometry-aware action expert that refines the sparse end-effector trajectory using real-time point cloud observations. This learned refinement enables the system to adjust motions based on local geometry, improve robustness to pose noise, and handle contact-rich and cluttered scenarios, while still benefiting from the high-level guidance provided by the VLM.
+
+
+
+\subsection{Training Generalizable Action Expert}
+\label{sec:3.3}
+Developing a generalizable action expert presents two main challenges: obtaining high-quality point cloud data at scale, and efficiently training a model that conditions on both guidance poses and point clouds. We describe our solutions to these challenges respectively.
+
+\textbf{Data Preparation.} Training a generalizable action expert requires large-scale high-quality point cloud annotations from both simulation and real-world environments. In simulation~\cite{mu2025robotwin,mees2022calvin,liu2023libero,james2019rlbench}, accurate depth and camera parameters allow us to directly replay trajectories and obtain reliable point clouds. 
+
+Real-world datasets, however, often lack dense and accurate depth annotations, which limits their usefulness for learning geometry-conditioned policies. To address this issue, we re-annotate several large-scale real-world robot datasets~\cite{khazatsky2025droidlargescaleinthewildrobot,agibot-world-contributors2025agibot,walke2023bridgedata} with improved depth and point cloud estimates, enabling the construction of a unified pointcloud--trajectory dataset spanning both simulation and real-world settings.
+
+We further standardize all point clouds through foreground cropping and uniform downsampling, and use exclusively uncolored point clouds to encourage the action expert to focus on geometric structure rather than visual semantics. Detailed dataset sources, annotation pipelines, and statistics are provided in Appendix~\ref{app:detail}.
+
+
+\textbf{Action Pre-training, Pointcloud Fine-tuning (APPF).}
+\label{sec:3.2.2}
+Training our generalized action expert with extensive point cloud and trajectory data concurrently poses a significant efficiency challenge. We identified that the expert's role can be decomposed into two core skills: basic trajectory-following and environment-aware trajectory refinement using point clouds. To avoid the high cost and suboptimal learning that can result from training these coupled skills together, we introduce the ``Action Pre-training, Pointcloud Fine-tuning'' (\textbf{APPF}) paradigm. We first pre-train the expert on large batches of pure trajectory data (up to a batch size of 31,824) to master motion following, and then fine-tune it with point cloud data to learn refinement. Our experiments confirm this decoupled approach achieves faster convergence and substantially improves data utilization efficiency. Now we detail the architecture of our proposed model and its training process:
+
+\textbf{Model Architecture.} Our action expert's architecture is inspired by the design of 3D Diffusion Policy~\citep{ze20243d}. It integrates multimodal sensory inputs to guide the action generation process. The full set of conditioning inputs $\mathcal{C}_A$ for the action expert at any given timestep $t$ is defined as:
+\begin{equation}
+    \mathcal{C}_A = \{S_t, \mathcal{P}_g, O_{pcd}\}
+\end{equation}
+where $S_t$ represents the robot's proprioceptive state, including information like joint positions and gripper state. $\mathcal{P}_g$ is the guidance pose, which is sampled from the continuous trajectory $\mathcal{T}(t)$ generated by the high-level VLM. $O_{pcd}$ is the cropped point cloud observation of the local environment, which is \textbf{uncolored}.
+
+Each component of $\mathcal{C}_A$ is processed by a dedicated encoder (MLPs for $S_t$ and $\mathcal{P}_g$, and a PointNet-based encoder for $O_{pcd}$) to produce a final conditioning feature vector $f_t^A$.
+\begin{equation}
+    f_t^A = \text{concat}(f_t^s, f_t^g, f_t^{pc})
+\end{equation}
+
+\textbf{Conditional Diffusion Model Training.}
+We model the action expert as a conditional diffusion policy. Instead of directly predicting an action, the policy learns to reverse a Gaussian diffusion process, iteratively refining a noisy action into a clean one, conditioned on $f_t^A$. The policy is parameterized as a noise prediction network $\epsilon_\theta$.
+
+During training, we sample a ground-truth action $a_t^0$ from the expert demonstration dataset $\mathcal{D}$. We then create a noisy action $a_t^k$ by adding $k$ steps of Gaussian noise according to the noise schedule $\bar{\alpha}_k$:
+\begin{equation}
+    a_t^k = \sqrt{\bar{\alpha}_k}a_t^0 + \sqrt{1-\bar{\alpha}_k}\epsilon
+\end{equation}
+where $\epsilon \sim \mathcal{N}(0, \mathbf{I})$ is random Gaussian noise. The noise prediction network $\epsilon_\theta$ is trained to predict the added noise $\epsilon$ based on the noisy action $a_t^k$, the diffusion step $k$, and the conditioning feature $f_t^A$. The learning objective is to minimize the L2 error on the predicted noise:
+\begin{equation}
+    \mathcal{L}_{AE} = \mathbb{E}_{k \sim [1, K], a_t^0 \sim \mathcal{D}, \epsilon \sim \mathcal{N}(0, \mathbf{I})} \left[ \| \epsilon - \epsilon_\theta(a_t^k, k, f_t^A) \|^2 \right]
+\end{equation}
+
+At inference time, an action is generated by starting with a random noise vector $a_t^K \sim \mathcal{N}(0, \mathbf{I})$ and iteratively applying the learned network $\epsilon_\theta$ to denoise it over $K$ steps, finally yielding a clean action $a_t^0$. In our experiments, the action chunk is set to 8, the action space is end-effector space.
+
+This formulation fits our ``Action Pre-training, Point Cloud Fine-tuning'' paradigm. During pre-training, the point cloud feature within $f_t^A$ is masked out, training the diffusion model to follow trajectories. During fine-tuning, the full conditioning vector is used, enabling the model to refine its actions based on environmental context. More training details can be found in Appendix~\ref{app:train}.

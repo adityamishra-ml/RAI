@@ -1,0 +1,65 @@
+\section{Additional Details on Multi-Turn RL}
+Here we elaborate on design choices for our RL Training as described in Section \ref{baseline:single-turn} and Section \ref{method:multi-turn}, along with some ablation results.
+
+\subsection{Motivation for Turn-wise Reward}
+In our multi-turn RL training setup, within each training step we have a trajectory with $n$ refinement turns. A possible approach would be to compute the reward based on the kernel at the last turn, similar to what is used in RLEF \cite{rlef}. However, for the GPU kernel optimization setting, using just the last kernel might not be optimal at times: for example, as shown earlier in Figure \ref{fig:intro-multi-turn-fig}, kernel 3 is correct but kernel 4 is incorrect as the model attempts more aggressive optimizations.
+
+In this setting, computing reward based on the best kernel among the trajectory instead (max speedup) is a more natural choice. However, using only the max kernel score forces us to discard all turns in a trajectory after the max turn, possibly wasting a significant amount of inference rollouts: In the previous example, we would have to completely discard the reasoning trace, code, and evaluation for kernel 4. Thus, we arrived at our approach in Section \ref{method:reward}, which uses a discounted look-ahead max or sum, enabling more sample-efficient training. 
+
+\begin{figure}[ht]
+  \centering
+  % Left panel: 48% of text width
+  \begin{minipage}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/correctness_1_0_reward.png}
+    \captionof{figure}{Training reward with correctness weighting of 1, performance / speedup weighting of 1. Concretely, $S = \mathbf{1}_{\{\text{correct}\}} +  \frac{T_{\text{baseline}}}{T_{\text{kernel}}}\cdot  \mathbf{1}_{\{\text{correct}\}}
+$ .}
+    \label{fig:correctness-weight-1-0}
+  \end{minipage}%
+  % Add 4% of \textwidth as gap
+  \hspace{0.04\textwidth}%
+  % Right panel: another 48%
+  \begin{minipage}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/performance_reward.png}
+    \captionof{figure}{Training reward with no correctness weighting, performance / speedup weighting of 1. (speedup is 0 if kernel is incorrect). Concretely, $S = \mathbf{1}_{\{\text{correct}\}}\cdot \frac{T_{\text{baseline}}}{T_{\text{kernel}}}$.}
+    \label{fig:correctness-weight-0-0}
+  \end{minipage}
+\end{figure}
+
+\subsection{Weighting for Score}
+In Section \ref{baseline:kernel-score}, we explain our score design, which assigns a scalar value (score $S$) based on a kernel's correctness and speedup. We explore score design and how to balance the correctness-performance trade-off, after series of small-scale ablations on \texttt{QwQ-32B} \cite{qwq-32b}.
+
+We decided on a weighting of \texttt{0.3} on correctness and using speedup for performance (raw speedup itself, no weighting), which is $S = 0.3 \cdot \mathbf{1}_{\{\text{correct}\}} +  \mathbf{1}_{\{\text{correct}\}}\cdot \frac{T_{\text{baseline}}}{T_{\text{kernel}}}
+$.
+
+Here we present some ablation studies we ran with different weighting configurations for score design, particularly focusing on adjusting the weighing for correctness, in the context of single-turn RL (GRPO) training (as shown in Section \ref{baseline:single-turn}). As show an example in Figure \ref{fig:correctness-weight-1-0}, where we set the weighting to 1.0 for correctness, the reward plateaus and eventually decreased; concretely, we observed that the model over-optimizes for generating correct kernels and does not explore speedup as much, causing the reward to plateau during training. In another experiment in Figure \ref{fig:correctness-weight-0-0}, we set the weighting to 0 for correctness, only rewarding the model for generating performant (and correct) kernels. We again observed the reward plateau. Thus, we hypothesize that it is still important to reward the model for correct kernels, as long as the correctness reward is not too significant, balancing the correctness-performance tradeoff.
+
+
+\subsection{Number of Trajectories during Training}
+We vary the number of parallel trajectories during Multi-Turn RL training (Section \ref{method:multi-turn}), using 64 parallel trajectories instead of 16 for each task during each training step. We note that best@16 correctness slightly increases, but the overall performance does not show significant improvements. Due to the high-compute requirements of doing more generations during training, we chose to train with 16 parallel trajectories. 
+
+\subsection{Length Penalty}
+We explore incorporating response length as a part of the reward design to incentivize the model to use its reasoning tokens more efficiently. We attempted a run using the length penalty from Kimi \cite{kimi} on \texttt{DeepSeek-R1-Distill-Qwen-14B}. As shown in Figures \ref{fig:length-penalty-reward} and \ref{fig:length-penalty-response-length-minipage}, we found that the response length of the responses collapses, with the model no longer outputting CoT after 10 training steps, suggesting that the addition of a length penalty is counterproductive for our setting. 
+
+\begin{figure}[ht]
+  \centering
+  % Left panel (48%)
+  \begin{minipage}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/length_penalty_reward.png}
+    \captionof{figure}{Training Reward collapses when including length penalty as part of reward}
+    \label{fig:length-penalty-reward}
+  \end{minipage}%
+  % 4% gap
+  \hspace{0.04\textwidth}%
+  % Right panel (48%)
+  \begin{minipage}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/length_penalty_response_length.png}
+    \captionof{figure}{Response length of generations collapses when including length penalty as part of reward. }
+    \label{fig:length-penalty-response-length-minipage}
+  \end{minipage}
+\end{figure}
+
+

@@ -1,0 +1,70 @@
+\section{Experiments}
+\subsection{Setups}
+\lblsect{Setups}
+\myparagraph{Models.} We benchmark our method on three popular text-to-video diffusion models: Mochi 1~\cite{genmo2024mochi}, HunyuanVideo~\cite{kong2024hunyuanvideo}, and Wan2.1~\cite{wan2025}, which contain 10, 13, and 14 billion parameters, respectively. Mochi 1 can generate up to a 5-second video with 480p resolution and 162 frames. HunyuanVideo can generate up to a 5-second video with 720p resolution and 125 frames. Wan2.1-14B can generate up to a 5-second video with 720p and 81 frames. 
+
+\input{table_texts/inference.tex}
+
+\input{table_texts/long_video.tex}
+
+
+\myparagraph{Benchmarks.} We use Vision Reward~\cite{xu2024visionreward} (higher is better) to approximate the human rating of the generated videos. For pre-trained models evaluated at their default video lengths, we further report PSNR and SSIM to quantify numerical similarity, and LPIPS~\cite{zhang2018perceptual} to assess perceptual differences between the outputs of the original models and the benchmarked methods. For longer-video generation, we additionally use VBench-long\cite{zheng25vbench2} to evaluate our fine-tuned models. Specifically, we report metrics of subject consistency, aesthetic quality, and imaging quality, where the original models exhibit notable degradation.
+
+\myparagraph{Baselines.} We compare \method against the following methods:
+\begin{itemize}[leftmargin=*]
+\vspace{-5pt}
+\item \textbf{SVG~\cite{xi2025sparse}:} Accelerates video models with sparse attention by dynamically classifying attention heads as spatial or temporal and applying corresponding masks.
+\item \textbf{Spatial/Temporal:} The respective attention masks used in SVG’s spatial and temporal heads, as described in \sect{Spatiotemporal Energy Decay in Attention}.
+\item \textbf{STA~\cite{zhang2025fast}:} Applies sliding window attention to capture spatially and temporally local dependencies.
+\item \textbf{PowerAttention (PA)~\cite{chen2025powerattention}:} A sparse attention mechanism with $\bOnlogn$ complexity for LLMs, attending only to tokens at power-of-two distances.
+\item \textbf{\looseness=-1 LongLoRA~\cite{chenlonglora}:} Uses shifted local attention to efficiently extend the context window of LLMs.
+\item \textbf{\looseness=-1 SANA\cite{xie2025sana}:} An efficient diffusion model backbone with linear attention. We replace softmax attention with SANA's for adapting to longer videos.
+\item \textbf{\looseness=-1 RIFLEx\cite{zhao2025riflex}:} Training-free video length extrapolation by adjusting the frequency of RoPE~\cite{su2024roformer}.
+\end{itemize}
+
+\myparagraph{Implementation details.} 
+In terms of \method implementation, we use FlashInfer~\cite{ye2025flashinfer} for inference and Block-Sparse-Attention~\cite{guo2024blocksparse} with FlashAttention-2~\cite{dao2023flashattention2} backend during training. For default-length inference, we evaluate HunyuanVideo on 117 frames at 768p resolution (768×1280), and Wan2.1 on 69 frames at the same resolution. Following SVG, we apply dense attention during the first 12 steps as a warm-up phase for all models. Additionally, we keep dense attention in the first DiT block to maintain quality. We measure all the latencies with a single NVIDIA H100 GPU.
+
+For longer-video generation, we fine-tune the model with videos that are 2$\sim$4× longer than the default length from OpenVid-1M~\cite{nan2024openvid-1m}. Specifically, we sample 2k top-scoring videos in aesthetic and motion scores for each extended length. We use 8 H100 GPUs for training, which takes around 16$\sim$21 hours for HunyuanVideo, 8$\sim$17 hours for Mochi 1, and 15 hours for Wan 2.1. Inference latency for Wan 2.1 is measured on a single H100, while HunyuanVideo and Mochi 1 are evaluated using 8 H100s. See \app{Additional Implementation Details} for more details.
+
+\subsection{Main Results}
+\lblsect{Main Results}
+
+\input{figure_texts/vis_original_length}
+
+\myparagraph{Training-free inference acceleration.} \tbl{inference} presents a quantitative comparison of \method against three strong sparse attention baselines on HunyuanVideo~\cite{kong2024hunyuanvideo} and  Wan2.1-14B~\cite{wan2025} at their default generation lengths. Corresponding visual results are provided in \fig{vis_1x} and \app{Visual Results}.
+Under the same compute budget (measured in PFLOPs), \method preserves the video quality of dense attention while consistently outperforming STA and PA on similarity metrics (PSNR, SSIM, LPIPS), and matches the quality of SVG. While PA shares a similar $\bOnlogn$ complexity with our design, it ignores the spatio-temporal locality inherent in video data, making it suboptimal in practice.
+
+Regarding efficiency, we adopt the same system optimization used in SVG~\cite{xi2025sparse}. Specifically, on a single H100, our \method achieves 1.9× and 1.8× end-to-end speedups for HunyuanVideo and Wan 2.1, respectively, matching the theoretical compute budget savings (1.8× and 1.7× fewer PFLOPs). Although STA yields slightly higher speedup by using FlashAttention-3 (FA-3)~\cite{shah2024flashattention}, it suffers from noticeably degraded visual quality. 
+Our current implementation uses FA2~\cite{dao2023flashattention2}. Upgrading to FA3 is orthogonal to our algorithm and is left as future work.
+
+\myparagraph{Long video generation.} \tbl{long_video} provides results for video generation at 2× and 4× the original lengths, with visualizations available in \fig{vis_4x} and \app{Long Visual Results}. For Wan2.1-14B, only 2× extrapolation is reported due to its significantly higher computational and memory costs. To ensure fairness, all sparse attention baselines use similar sparsity ratios.
+
+\input{figure_texts/vis_longer_length}
+\looseness=-1
+When generating longer videos, the original models without further tuning exhibit significant quality degradation, especially for 4× video length extension.
+While RIFLEx improves performance at 2× length extrapolation, its quality deteriorates beyond that, indicating limited extension capability.
+Spatial and temporal sparse attentions suffer from limited reception fields; on the other hand, LongLoRA and PA, though with a global reception field, fail to capture spatial-temporal correlations, resulting in degraded quality.
+Interestingly, PA exhibits a large gain in Vision Reward after fine-tuning, suggesting that its original sparse pattern misaligns with the pre-trained attention distribution. Fine-tuning allows the model to adapt to the imposed attention sparsity, improving alignment and quality.
+SANA, which replaces softmax attention with linear attention, requires massive retraining and fails under fine-tuning-based video length extension.
+In contrast, \method achieves quality on par with LoRA fine-tuned dense attention models. Notably, it even slightly improves the Vision Reward over the pre-trained model at the default video length.
+
+Thanks to $\bOnlogn$ complexity, \method delivers substantial inference and training speedups over dense attention, as detailed in \tbl{long_video} and \fig{complexity}. For instance, when generating 4× longer videos, we can save up to 4.4× training costs and get up to 3.7× inference speedup.
+
+\myparagraph{Compatibility with existing LoRAs.} 
+A key advantage of \method is its seamless compatibility with pre-trained task-specific LoRAs (\eg, artistic style transfer). We observe that \method is compatible with existing style LoRAs in both the default length settings, and the longer video settings by directly merging the LoRA weights of \method in long videos and the style LoRAs. Visualizations and further analysis can be found in \app{LoRA Visual Results}.
+
+\subsection{Ablation Study \& Analyses}
+\lblsect{Ablation Study}
+
+\myparagraph{Effectiveness of Low-Rank Adaptation.} \fig{lora-and-curve}(a) compares Vision Reward between full fine-tuning and LoRA as video length increases. For dense attention, LoRA fine-tuning lags behind full fine-tuning until 4× length extension. However, with our proposed \method, LoRA fine-tuning matches or even outperforms full fine-tuning, suggesting that \method not only scales better computationally, but also makes the model easier to adapt to longer-video generation.
+
+\input{figure_texts/lora}
+
+\myparagraph{Attention error.} We evaluate the average attention output Mean Squared Error (MSE, lower is better) of \method on Wan2.1-14B, comparing it to SVG~\cite{xi2025sparse} and STA~\cite{zhang2025fast}. \method achieves an MSE of $3.9 \times 10^{-3}$, significantly lower than $4.4 \times 10^{-3}$ for SVG and $1.5 \times 10^{-2}$ for STA, demonstrating the effectiveness of our mask in preserving attention fidelity.
+
+% \input{figure_texts/decay_curve}
+
+\myparagraph{Regression results.} We perform regression analysis using the model $y = \exp(-ax + b)$ to fit the average attention decay curves in \fig{decay}. As illustrated in \fig{lora-and-curve}, the fitted curves achieve an $R^2$ value of over 0.985, indicating that the exponential functions can well model the decay.
+
+\myparagraph{More ablations on \method design choice.} Please refer to \app{More Ablations} for more details.

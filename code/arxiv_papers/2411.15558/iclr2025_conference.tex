@@ -1,0 +1,1336 @@
+\PassOptionsToPackage{prologue,dvipsnames}{xcolor}
+\documentclass{article} % For LaTeX2e
+% \documentclass{article}
+
+\usepackage{iclr2025_conference,times}
+
+% Optional math commands from https://github.com/goodfeli/dlbook_notation.
+\input{math_commands.tex}
+\usepackage{amsmath, amsfonts, amssymb}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{multirow} 
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{cleveref}
+\usepackage{tcolorbox}
+\usepackage{wrapfig}
+\usepackage{colortbl}
+\usepackage{tabulary}
+% \usepackage[table]{xcolor}
+% \usepackage{subcaption}
+% \usepackage{tikz}
+
+
+\title{Reassessing Layer Pruning in LLMs:\\
+New Insights and Methods}
+
+% Authors must not appear in the submitted version. They should be hidden
+% as long as the \iclrfinalcopy macro remains commented out below.
+% Non-anonymous submissions will be rejected without review.
+
+\author{
+Yao Lu\textsuperscript{1}\thanks{yaolu.zjut@gmail.com. Equal contribution with Hao Cheng.} 
+\quad Hao Cheng
+\quad Yujie Fang\textsuperscript{1}
+\quad Zeyu Wang\textsuperscript{1} 
+\quad Jiaheng Wei\textsuperscript{2}\\
+\textbf{Dongwei Xu}\textsuperscript{1}
+\quad \textbf{Qi Xuan}\textsuperscript{1}\thanks{Corresponding author: xuanqi@zjut.edu.cn.}
+\quad \textbf{Xiaoniu Yang}\textsuperscript{1}
+\quad \textbf{Zhaowei Zhu}%\textsuperscript{2}
+\\
+\textsuperscript{1}{Zhejiang University of Technology}
+\quad \textsuperscript{2}{HKUST-GZ} 
+}
+
+% \author{
+% Yao Lu\textsuperscript{1}\thanks{yaolu.zjut@gmail.com} 
+% \quad Jianyang Gu\textsuperscript{2}
+% \quad Xuguang Chen\textsuperscript{1}
+% \quad Saeed Vahidian\textsuperscript{3}
+% \quad Qi Xuan\textsuperscript{1}\thanks{Corresponding author, xuanqi@zjut.edu.cn.}
+% \\
+% \textsuperscript{1}{Zhejiang University of Technology}
+% \quad \textsuperscript{2}{Zhejiang University} 
+% \quad \textsuperscript{3}{Duke University}
+% }
+
+% The \author macro works with any number of authors. There are two commands
+% used to separate the names and addresses of multiple authors: \And and \AND.
+%
+% Using \And between authors leaves it to \LaTeX{} to determine where to break
+% the lines. Using \AND forces a linebreak at that point. So, if \LaTeX{}
+% puts 3 of 4 authors names on the first line, and the last on the second
+% line, try using \AND instead of \And before the third author name.
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\iclrfinalcopy % Uncomment for camera-ready version, but NOT for submission.
+\begin{document}
+
+
+\maketitle
+
+\begin{abstract}
+Although large language models (LLMs) have achieved remarkable success across various domains, their considerable scale necessitates substantial computational resources, posing significant challenges for deployment in resource-constrained environments. Layer pruning, as a simple yet effective compression method, removes layers of a model directly, reducing computational overhead. However, what are the best practices for layer pruning in LLMs? Are sophisticated layer selection metrics truly effective? Does the LoRA (Low-Rank Approximation) family, widely regarded as a leading method for pruned model fine-tuning, truly meet expectations when applied to post-pruning fine-tuning? To answer these questions, we dedicate thousands of GPU hours to benchmarking layer pruning in LLMs and gaining insights across multiple dimensions. Our results demonstrate that a simple approach, i.e., pruning the final 25\% of layers followed by fine-tuning the \texttt{lm\_head} and the remaining last three layer, yields remarkably strong performance. Following this guide, we prune Llama-3.1-8B-It and obtain a model that outperforms many popular LLMs of similar size, such as ChatGLM2-6B, Vicuna-7B-v1.5, Qwen1.5-7B and Baichuan2-7B.
+We release the optimal model weights on Huggingface\footnote{\url{https://huggingface.co/YaoLuzjut/Llama-3.1-6.3B-It-Alpaca} and \url{https://huggingface.co/YaoLuzjut/Llama-3.1-6.3B-It-Dolly}}, and the code is available on GitHub\footnote{\url{https://github.com/yaolu-zjut/Navigation-LLM-layer-pruning}}.
+
+
+\end{abstract}
+
+ % we propose a low-cost layer-wise pruning method named Similar Block Fusion (SBF). Specifically, SBF first uses a dynamic programming algorithm to decompose the model into several consecutive blocks, each comprising layers that share similar semantics. Subsequently, SBF . We evaluate SBF on multiple benchmark datasets and various LLMs. Experiments demonstrate that SBF outperforms existing state-of-the-art pruning methods. Finally, we discuss the effectiveness of various fusion methods.
+
+
+\section{Introduction}
+In recent years, large language models (LLMs) have achieved unprecedented success in many fields, such as text generation~\citep{achiam2023gpt,touvron2023llama}, semantic analysis~\citep{deng2023llms,zhang2023enhancing} and machine translation~\citep{zhang2023prompting,wang2023document}. However, these achievements come with massive resource consumption, posing significant challenges for deployment on resource-constrained devices. To address these challenges, numerous techniques have been developed to create more efficient LLMs, including pruning~\citep{ma2023llm,sun2023simple}, knowledge distillation~\citep{xu2024survey,gu2024minillm}, quantization~\citep{lin2024awq,liu2023llm}, low-rank factorization~\citep{saha2023matrix,zhao2024galore}, and system-level inference acceleration~\citep{shah2024flashattention,lee2024tender}. 
+
+Among these methods, pruning has emerged as a promising solution to mitigate the resource demands of LLMs. By selectively removing redundant patterns—such as parameters~\citep{sun2023simple}, attention heads~\citep{ma2023llm} and layers~\citep{men2024shortgpt}—pruning aims to slim down the model while maintaining its original performance as much as possible. Among different types of pruning, layer pruning~\citep{kim2024shortened,siddiqui2024deeper} has garnered particular interest due to its direct impact on pruning the model's depth, thereby decreasing both computational complexity and memory usage. Additionally, thanks to the nice structure of the existing LLMs such as Llama~\citep{dubey2024llama}, whose transformer blocks have the exactly same dimension of input and output, layer pruning becomes a straightforward and simple solution. Therefore, in this paper, we focus on layer pruning. Unlike existing studies~\citep{men2024shortgpt,yang2024laco,chen2024compressing,zhong2024blockpruner,liu2024pruning} that aim to propose various sophisticated pruning methods, we take a step back and focus on the following questions:
+
+\begin{figure*}[t]
+    \centering
+    % \begin{subfigure}[b]{0.66\linewidth}
+        \centering
+        \includegraphics[width=0.55\linewidth]{imgs/frame.pdf}
+        % \caption{A practical list of LLM layer pruning best practices. (1) Use the reverse-order metric to prune layers. (2) Partial-layer fine-tuning achieves better performance recovery than LoRA and QLoRA. (3) For LoRA and partial-layer fine-tuning, iterative pruning has no benefit.}
+        % \label{fig:findings}
+    % \end{subfigure}
+    % \begin{tikzpicture}
+    %     \draw[dashed] (0,0) -- (0,3.5); 
+    % \end{tikzpicture}
+    \hfill
+    % \begin{subfigure}[b]{0.33\linewidth}
+        % \centering
+        \includegraphics[width=0.42\linewidth]{imgs/Bubble.pdf}
+        % \caption{Results for our pruned models (red).}
+        % \label{fig:comparation}
+    % \end{subfigure}
+    % \caption{Comparative visualization of LLM pruning best practices and pruned model results.}
+    \caption{Insights for best practices (left) and the pruned models (right). Insights: 1) Prune from the tail. 2) Fine-tune the last few layers (instead of using LoRA). 3) Iterative pruning benefits rarely. Pruned models: Llama-3.1-6.3B-It-Alpaca and Llama-3.1-6.3B-It-Dolly achieve a good trade-off between performance and model size, as they are positioned in the top left corner.}
+    \label{fig:findings}
+\end{figure*}
+
+% \zzw{}{1. what is the common insight from traditional non-LLM pruning? 2. what is the common insight from current pruning?}
+
+
+% However, these methods assume that all parameters contribute equally to a single task, making it easier to remove less influential weights. In contrast, With their layered, transformer-based architecture, parameters in LLMs are often distributed across tasks, where different layers may contribute uniquely to different aspects of the model’s capabilities. Moreover, the interactions between layers in LLMs are highly dynamic, meaning that pruning a single layer or set of parameters can lead to unpredictable consequences in performance across multiple tasks. Furthermore, while traditional DNN pruning commonly uses full fine-tuning after pruning, LLMs often employ Parameter-Efficient Fine-Tuning (PEFT) techniques~\citep{hu2021lora,meng2024pissaprincipalsingularvalues,zhao2024galorememoryefficientllmtraining,dettmers2024qlora}, such as Low-Rank Approximation (LoRA)~\citep{hu2021lora}, making the pruning process even more nuanced and task-specific. Convolutional Neural Networks (CNNs) the multi-task capabilities of LLMs Since their parameters are often optimized for a diverse array of tasks, the pruning process becomes challenging.
+
+
+
+% These substantial differences highlight that traditional DNN pruning methods may not be sufficient or appropriate for LLMs, necessitating a specialized pruning approach that goes beyond traditional techniques.
+
+% This paper, therefore, delves into the underexplored territory of LLM layer pruning, aiming to uncover the best practices for optimizing these models while preserving their diverse functionality. Understanding and mastering layer-wise pruning in LLMs is essential, not only for improving model efficiency but also for ensuring that task performance is maintained across the various applications for which LLMs are employed.
+
+% These significant differences demonstrate why the pruning methods developed for CNNs and other DNNs may be insufficient or inappropriate for LLMs. The sheer size, task diversity, and intricate layer interactions in LLMs demand a specialized approach to pruning that goes beyond traditional techniques. This paper, therefore, delves into the underexplored territory of LLM layer pruning, aiming to uncover the best practices for optimizing these models while preserving their diverse functionality. Understanding and mastering layer-wise pruning in LLMs is essential, not only for improving model efficiency but also for ensuring that task performance is maintained across the various applications for which LLMs are employed.
+
+% In contrast to traditional Convolutional Neural Networks (CNNs)~\citep{szegedy2014goingdeeperconvolutions,simonyan2015deepconvolutionalnetworkslargescale,he2015deepresiduallearningimage}, LLMs possess a massive number of parameters and are designed for handling multiple tasks. Besides, while traditional CNNs typically employ full parameter fine-tuning to refine pruned models, LLMs frequently adopt Parameter-Efficient Fine-Tuning (PEFT) techniques~\citep{hu2021lora,meng2024pissaprincipalsingularvalues,zhao2024galorememoryefficientllmtraining,dettmers2024qlora}, such as Low-Rank Approximation (LoRA)~\citep{hu2021lora}. These intrinsic differences mean that insights gained from traditional CNN pruning may not be directly applicable to LLMs (more evidence can be found in Section~\ref{sec:Will iterative pruning outperform one-shot pruning}.). Consequently, this paper delves into the realm of LLM layer pruning, posing the question: \textit{what is the best practice of LLM layer pruning?} Specifically:
+
+% or example, which layer selection metrics and pruning strategies (iterative or one-shot) are preferable to produce well-pruned models? How should we tune the model after pruning to for performance recovery?
+% there are lots of variables and choices in layer pruning, making the best practice not clear. Therefore, in this paper, we aim to answer the following question:\\
+% is not clear what the best practice of layer pruning in LLM is.
+% \textcolor{red}{Although layer pruning is well documented, end-users often struggle to determine which metric and which pruning strategy (iterative or one-shot) to use to produce well-pruned models. Besides, layer pruning is also often accompanied by fine-tuning (retraining) for accuracy recovery. To this end, this paper aims to assist end-users unfamiliar with layer pruning but wish to prune their models efficiently, helping them achieve their desired outcomes quickly and with minimal learning effort. 
+% \textcolor{red}{Specifically, we aim to answer the following 4 questions:}
+% Layer Selection - (Which is the most suitable metric for selecting layers to prune?)
+% Model Corruption Point - (When does the model corrupt during layer pruning?)
+% Post-Pruning Fine-Tuning - (What kind of fine-tuning method best restores model performance post-pruning?)
+% Pruning Strategy Comparison
+\begin{enumerate}
+\item[\textbf{Q1.}] \textit{Layer Selection:} Are fancy metrics essential for identifying redundant layers to prune?  %\\[1mm]
+% \item[\textbf{Q2.}] \textit{Phase Transition:} When will the model collapse during layer pruning? % \\[1mm]
+\item[\textbf{Q2.}] \textit{Fine-Tuning:} Is the LoRA family the best choice for post-pruning fine-tuning? %\\[1mm]
+% \item[\textbf{Q3.}] \textit{Pruning Strategy:} Will iterative pruning, where layers are removed step-by-step, outperform one-shot pruning, where a single cut is made?
+\item[\textbf{Q3.}] \textit{Pruning Strategy:} Will iterative pruning outperform one-shot pruning?
+\end{enumerate}
+
+To answer the aforementioned questions, we spent thousands of GPU hours to benchmark layer pruning, conducting extensive experiments across \textbf{7} layer selection metrics, \textbf{4} state-of-the-art open-source LLMs, \textbf{6} fine-tuning methods, \textbf{5} pruning strategies on \textbf{10} common datasets. From these efforts, we have developed a practical list of key insights for LLM layer pruning in Figure~\ref{fig:findings}:
+% Specifically, there are three insights:
+\begin{enumerate}
+    \item [\textbf{1)}.] \textbf{Reverse-order pruning is simple yet effective}, i.e., simply pruning the last several layers performs better than many complex pruning metrics~\citep{kim2024shortened,men2024shortgpt} .
+    \item [\textbf{2).}] \textbf{LoRA performs worse than expected}, i.e., LoRA, the most commonly used fine-tuning methods in existing pruning approaches~\citep{sun2023simple,ma2023llmpruner,kim2024shortened,men2024shortgpt}, is \textbf{not} the best choice for post-pruning performance recovery. In contrast, freezing the other layers and fine-tuning only the last few remaining layers and \textit{lm\_head}, also known as \textit{partial-layer fine-tuning}, can achieve higher accuracy while reducing the training time. The result is unique to layer pruning since LoRA and partial-layer fine-tuning perform similarly as Table~\ref{tab:partial ori} in full-model fine-tuning.
+    \item [\textbf{3).}] \textbf{Iterative pruning offers no benefit}, i.e., considering both training costs and performance gains, iterative pruning, where layers are removed step-by-step, fails to beat the one-shot pruning, where a single cut is made.
+\end{enumerate}
+
+ % Given the effectiveness of partial layer fine-tuning, we hope it can serve as a powerful alternative method for future research. 
+ % Furthermore, we make a surprising finding that contradicts common beliefs: considering both training costs and performance gains, iterative pruning offers no benefit for LLM layer pruning.
+% \begin{itemize}
+%   \item[\textbf{P1.}] Use the Reverse-order metric to prune layers.
+%   % \item[\textbf{P2.}] 
+%   \item[\textbf{P2.}] Partial-layer fine-tuning, achieving better performance recovery than LoRA and QLoRA.
+%   \item[\textbf{P3.}] For LoRA and partial-layer fine-tuning, iterative pruning has no benefit.
+% \end{itemize}
+% as a technique involving removing redundant patterns (parameters~\citep{sun2023simple}, attention heads~\citep{ma2023llm} and layers~\citep{men2024shortgpt}) from LLMs, has attracted significant attention. \textcolor{red}{Layer pruning, in particular, is crucial because it directly reduces the model's depth, decreasing both computational complexity and memory usage.} Therefore, in this paper, we conduct a thorough empirical exploration of layer pruning from multiple perspectives to answer the following questions: \textit{Which metric is suitable for conduct pruning?}  \textit{What kind of fine-tuning method is better?} \textit{Which is better, iterative pruning or oneshot pruning?} Through our experiments, we gain valuable non-trivial insights on the metrics, certification datasets and fine-tuning methods to use. Supervised Fine-Tuning (SFT) Based on our comprehensive analysis, we arrive at this list through a detailed set of ablations and experiments, with each point supported by empirical evidence. We will demonstrate our findings in this section and the Appendix, 
+
+In addition to the above practices, we also conduct sensitivity analyses on the number of calibration samples, the choice of Supervised Fine-Tuning (SFT) datasets and various pruning rates for LLM layer pruning. We find that the number of calibration samples affects the performance of data-driven pruning methods, highlighting the importance of considering performance stability as a key criterion when evaluating the quality of pruning metrics. Similarly, we discover that fine-tuning with different SFT datasets significantly impacts the performance of pruned models. This suggests the need for further exploration of the most suitable datasets for fine-tuning. Finally, we apply our insights and practices to prune Llama-3.1-8B-Instruct~\citep{dubey2024llama}, obtaining \textbf{Llama-3.1-6.3B-It-Alpaca} and \textbf{Llama-3.1-6.3B-It-Dolly}, as shown in Figure~\ref{fig:findings}. These pruned models require significantly fewer training tokens but outperform several popular community LLMs of similar size, such as ChatGLM2-6B~\citep{glm2024chatglm}, Vicuna-7B-v1.5~\citep{zheng2024judging}, Qwen1.5-7B~\citep{qwen2} and Baichuan2-7B~\citep{baichuan2023baichuan2}. We hope our work will help guide future efforts in LLM layer pruning and inform best practices for deploying LLMs in real-world applications. In a nutshell, we make the following contributions:
+
+% \textcolor{red}{To the best of our knowledge, we are benchmark. Through our experiments, we gain valuable non-trivial insights on . Specifically, we find that . Based on our findings, we develop a practical list of LLM compression and retraining best practices. outperforms the similarly-sized model and compares favorably to the  model. The results of our experiments will be instrumental in guiding future efforts in LLM pruning and in informing best practices for the deployment of LLMs in real-world applications }
+
+% \textit{Which dataset is better for certification dataset?}
+
+% \textcolor{red}{Quantization transforms float32 weights or activations into lower-bit float or integer numbers. Knowledge distillation introduces a pretrained large model as a teacher and transfers its knowledge to a new smaller model which is called a student model.}
+\begin{itemize}
+\item \textit{Comprehensive Benchmarking:} We conduct an extensive evaluation of layer selection metrics, fine-tuning methods, and pruning strategies, providing practical insights into effective pruning techniques based on thousands of GPU hours across multiple datasets.
+
+\item \textit{Novel Best Practices:} We identify reverse-order as a simple and effective layer selection metric, find that partial-layer fine-tuning outperforms LoRA-based techniques, and demonstrate that one-shot pruning is as effective as iterative pruning while reducing training costs.
+
+% \item Optimized Pruned LLMs: We introduced Llama-3.1-6.3B-It-Alpaca and Llama-3.1-6.3B-It-Dolly, which outperform similarly sized models with fewer training tokens, highlighting the potential of layer pruning for efficient LLM deployment.
+
+  % \item We conduct a thorough empirical exploration of LLM layer pruning from multiple perspectives. It gains valuable non-trivial insights on metrics for pruning, model collapse, the number of calibration samples, SFT datasets, fine-tuning methods and pruning strategies. 
+  % \item We provide a series of effective practices, with each point supported by empirical evidence.
+\item \textit{Optimized Pruned LLMs:}  We release \textbf{Llama-3.1-6.3B-It-Alpaca} and \textbf{Llama-3.1-6.3B-It-Dolly}, which are obtained through direct pruning of the Llama-3.1-8B-Instruct. Our pruned models require up to $10^6 \times$ fewer training tokens compared to training from scratch, while still comparing favorably to various popular community LLMs of similar size, such as ChatGLM2-6B~\citep{glm2024chatglm}, Vicuna-7B-v1.5~\citep{zheng2024judging}, Qwen1.5-7B~\citep{qwen2} and Baichuan2-7B~\citep{baichuan2023baichuan2}. 
+\end{itemize}
+\vspace{-5mm}
+\section{Related Work}
+\label{sec:Related Work}
+\textbf{LLM Layer Pruning.} LLM layer pruning is a technique used to reduce the number of layers in LLMs, aiming to lower computational costs without significantly degrading performance. Specifically, it evaluates the contribution of each layer to the model's overall performance, using criteria such as gradients, activation values, parameter weights, or the layer's influence on the loss function. Layers that contribute the least are then pruned to reduce complexity. For example, LaCo~\citep{yang2024laco} achieves rapid model size reduction by folding subsequent layers into the previous layer, effectively preserving the model structure. Similarly, MKA~\citep{liu2024pruning} uses manifold learning and the Normalized Pairwise Information Bottleneck measure~\citep{tishby2000information} to identify the most similar layers for merging. ShortGPT~\citep{men2024shortgpt} uses Block Influence (BI) to measure the importance of each layer in LLMs and remove layers with low BI scores. \citet{kim2024shortened} utilize Magnitude, Taylor and Perplexity (PPL) to evaluate the significance of each layer.
+
+\textbf{Differences from Traditional Layer Pruning.}
+Unlike traditional Deep Neural Networks~\citep{szegedy2014goingdeeperconvolutions,simonyan2015deepconvolutionalnetworkslargescale,he2015deepresiduallearningimage,dosovitskiy2021imageworth16x16words,liu2021swintransformerhierarchicalvision} (DNNs), typically trained for a single, specific task, LLMs are designed to handle a wide range of tasks and are structured with billions of parameters. These differences in model scale and task complexity fundamentally alter the challenges associated with layer pruning. 
+% Traditional DNN pruning strategies often focus on reducing redundant connections or neurons (filters) within a relatively shallow network. 
+For example, in traditional DNN layer pruning~\citep{chen2018shallowing,wang2019dbp,lu2022understanding,tang2023sr,guenter2024concurrent}, assessing the importance of each layer is relatively straightforward, as it is tied to a single task. In contrast, the parameters of LLMs are optimized across diverse tasks, complicating the evaluation of layer importance. Furthermore, traditional DNN pruning commonly involves full parameter fine-tuning after pruning, while LLMs often employ Parameter-Efficient Fine-Tuning (PEFT) techniques~\citep{hu2021lora,meng2024pissaprincipalsingularvalues,zhao2024galorememoryefficientllmtraining,dettmers2024qlora} such as Low-Rank Approximation (LoRA)~\citep{hu2021lora} to accommodate their massive parameter space. Consequently, traditional DNN pruning methods may not adequately address the unique challenges posed by LLMs, highlighting the need for specialized pruning strategies.
+
+% \textbf{Insights of Traditional Pruning.}
+% \textcolor{red}{For example, \citet{Liu2019RethinkingTV} revisit the structured pruning methods and make several surprising observations which contradict common beliefs: 1) it is not necessary to begin with a large model; one could simply train the target model directly from scratch. 2) the efficacy of the final model is more significantly determined by the pruned architecture itself, not merely by the retention of a set of pre-existing ``important'' weights.}
+
+
+\textbf{Exploration of LLM Pruning.} Although recent research focuses on developing sophisticated pruning methods~\citep{kim2024shortened,ma2023llm,men2024shortgpt,liu2024foldgpt,liu2024pruning,yang2024laco,zhong2024blockpruner}, few studies~\citep{jaiswal2023compressing,williams2024impact,muralidharan2024compact} take a step back and revisit existing LLM pruning techniques. For example, ~\citet{jaiswal2023compressing} re-evaluate the effectiveness of existing state-of-the-art pruning methods with PPL. ~\citet{williams2024impact} systematically investigate how the calibration dataset impacts the effectiveness of model compression methods. ~\citet{muralidharan2024compact} develop a set of practical practices for LLMs that combine layer, width, attention and MLP pruning with knowledge distillation-based retraining. However, these methods either do not consider layer pruning or lack a comprehensive comparison. In contrast, we systematically validate different layer selection metrics, fine-tuning techniques, and pruning strategies to provide a thorough evaluation.
+
+\section{Background and Notation}
+\subsection{Problem Formulation for Layer Pruning}
+\label{sec:Problem Formulation}
+An LLM $\mathcal{M}$ consists of multiple Transformer layers $L=\{l_{1}, l_{2}, \cdots, l_{n}\}$, each containing a pair of multi-head attention and feed-forward network modules:
+\begin{equation}
+\begin{aligned}
+\mathcal{M} &= l_{1} \circ l_{2} \cdots \circ l_{n},
+\end{aligned}
+\end{equation}
+Layer pruning aims to find a subset of layers $L^{\prime} \subseteq L$ such that the pruned model $\mathcal{M}^{\prime}$ maintains acceptable performance while reducing the model's complexity, which can be formalized as:
+\begin{equation}
+\begin{aligned}
+\text { Minimize }  \quad & \mathcal{C}\left(\mathcal{M}^{\prime}\right), \\
+\text {s.t.} \quad  P\left(\mathcal{M}^{\prime}\right) \geq \alpha & \times P(\mathcal{M}), L^{\prime} \subseteq L, \\
+\end{aligned}
+\end{equation}
+where $\mathcal{C}\left(\mathcal{M}^{\prime}\right)$ denotes the complexity of the pruned model, which can be quantified in terms of the number of parameters, FLOPs, or inference time, etc. $\alpha$ is a hyperparameter (e.g., $\alpha=0.9$) that defines the acceptable performance degradation. $P(\cdot)$ represents the performance on given tasks. Numerous methods have proposed various metrics to identify and prune unimportant layers. Herein, we include 7 popular metrics:
+
+\textbf{Random Selection.} For the random selection baseline, we randomly select several layers to prune.
+
+\textbf{Reverse-order}. This metric \citep{men2024shortgpt} posits that importance is inversely proportional to the sequence order. It assigns lower importance scores to the deeper layers and prune them.
+
+\textbf{Magnitude.} It was first introduced by \cite{li2016pruning} and subsequently adopted by ~\cite{kim2024shortened}, which assumes that weights exhibiting smaller magnitudes are deemed less informative. Following ~\cite{kim2024shortened}, we compute $I_{\text{Magnitude}}^{n}=\sum_k ||W_{k}^{n}||_{p}$, where $W_{k}^{n}$ denotes the weight matrix of operation $k$ within the $n$-th transformer layer. In this paper, we uniformly set $p=\{1, 2\}$. As a result, we term these methods as \textbf{Magnitude-l1} and \textbf{Magnitude-l2}.
+
+\textbf{Taylor.}  For a given calibration dataset $D$, the significance of removing weight parameters is indicated by the change in training loss $\mathcal{L}:=|\mathcal{L}(W_{k}^{n}, D)-\mathcal{L}(W_{k}^{n}=0, D)| \approx |\frac{ \partial \mathcal{L}(D) }{ \partial W_{k}^{n}}W_{k}^{n}|$. Following ~\cite{ma2023llm,kim2024shortened}, we omit the second-order derivatives in this assessment. Then we define the Taylor score of the $n$-th transformer layer as $I_{\text{Taylor}}^{n}=\sum_{k}{|\frac{ \partial \mathcal{L}(D) }{ \partial W_{k}^{n}}W_{k}^{n}|}$.
+
+\textbf{PPL.} Following ~\cite{kim2024shortened}, we remove a single layer and assess its impact on the perplexity of the pruned model using the calibration dataset $D$. We then prune those layers that lead to a smaller degradation of the PPL.
+
+\textbf{BI.} \cite{men2024shortgpt} introduce a metric called Block Influence as an effective indicator of layer importance. Specifically, the BI score of the $i$-th layer can be calculated as follows:
+\begin{equation}
+\mathrm{BI}_i=1-\mathbb{E}_{X, t} \frac{X_{i, t}^T X_{i+1, t}}{\left\|X_{i, t}\right\|_2\left\|X_{i+1, t}\right\|_2},
+\end{equation}
+where $X_{i}$ denotes the input of the $i$-th layer and $X_{i, t}$ is the $t$-th row of $X_{i}$.
+
+
+\subsection{Evaluation and Datasets} 
+\label{sec:Evaluation and Datasets}
+To assess the performance of the model, we follow the evaluation of ~\citet{ma2023llm} to perform zero-shot task classification on $8$ common sense reasoning datasets using the lm-evaluation-harness~\citep{eval-harness} package: MMLU~\citep{hendryckstest2021}, CMMLU~\citep{li2023cmmlu}, PIQA~\citep{bisk2020piqa}, HellaSwag~\citep{zellers2019hellaswag}, WinoGrande~\citep{sakaguchi2021winogrande}, ARC-easy~\citep{clark2018think}, ARC-challenge~\citep{clark2018think} and OpenbookQA~\citep{mihaylov2018can}. Additionally, we evaluate the model using perplexity on the WikiText2~\citep{merity2016pointer} and Penn Treebank (PTB)~\citep{marcus1993building} datasets. For the PPL metric, we follow ~\citep{ma2023llm,muralidharan2024compact} and use WikiText2 for calculation. Following ~\citep{ma2023llm}, we randomly select 10 samples from BookCorpus~\citep{zhu2015aligning} to compute Taylor and BI, truncating each sample to a sequence length of 128. Unless otherwise specified, we utilize the Alpaca-cleaned~\citep{taori2023stanford} with LoRA to recover the performance. Uniformly, we set the training epoch to 2 and batch size to 64. All experiments are conducted on 2 NVIDIA A100 GPUs with 40 GB of memory and 4 NVIDIA RTX A5000 GPUs with 24 GB of memory.
+
+
+\section{An Empirical Exploration of LLM Layer Pruning}
+\label{sec:empirical exploration}
+This paper aims to contribute to the community the best practice of layer pruning such that practitioners can prune an LLM to an affordable size and desired performance with minimal exploration effort. Specifically, we will expand from three aspects: First, we explore which metric is most effective for identifying unimportant layers, helping researchers make informed choices. 
+% Next, we explore when model collapse occurs during pruning, investigating the highest pruning rates to optimize pruning techniques and balance model efficiency with performance. 
+Then, we investigate which fine-tuning method most effectively restores model performance after pruning. Finally, we delve deeper into various pruning strategies and want to answer whether iterative pruning will outperform one-shot pruning.
+
+% Table generated by Excel2LaTeX from sheet 'Sheet2'
+\begin{table}[t]
+  \centering
+  \caption{Zero-shot performance of the pruned models (25\% pruning rate, fine-tuning using LoRA). “Avg Acc” denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}, and the sub-optimal ones are \underline{underlined}.}
+    \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|cccccccc|c}
+    \toprule
+    \multicolumn{1}{c|}{\multirow{2}[4]{*}{Model}} & \multirow{2}[4]{*}{Metric} & \multicolumn{8}{c}{Benchmarks}                              & \multicolumn{1}{|c}{\multirow{2}[4]{*}{Avg Acc}} \\
+\cmidrule{3-10}          & \multicolumn{1}{c|}{} & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c}  & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & \multicolumn{1}{c|}{WinoGrande} &  \\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Vicuna-7B-v1.5}} & \cellcolor[rgb]{.8242,.8242,.8242}Dense &    \cellcolor[rgb]{.8242,.8242,.8242} 0.7720$\pm$0.0098   & \cellcolor[rgb]{.8242,.8242,.8242}  0.5642$\pm$0.0049    &  \cellcolor[rgb]{.8242,.8242,.8242} 0.3300$\pm$0.0210    &  \cellcolor[rgb]{.8242,.8242,.8242} 0.7555$\pm$0.0088    &   \cellcolor[rgb]{.8242,.8242,.8242} 0.4326$\pm$0.0145      &  \cellcolor[rgb]{.8242,.8242,.8242} 0.4858$\pm$0.0040    &   \cellcolor[rgb]{.8242,.8242,.8242} 0.3518$\pm$0.0044   &   \cellcolor[rgb]{.8242,.8242,.8242} 0.6953$\pm$0.0129   & \cellcolor[rgb]{.8242,.8242,.8242} 0.5484\\
+\cmidrule{2-11}          & Reverse-order &   \underline{0.7171$\pm$0.0105}    &    \textbf{0.5005$\pm$0.0050}   &   \underline{0.2608$\pm$0.0198}    &    \underline{0.6221$\pm$0.0099}   &   \textbf{0.3848$\pm$0.0142}     &    \textbf{0.4737$\pm$0.0041}   &   \textbf{0.3417$\pm$0.0044}    &   \textbf{0.6267$\pm$0.0136}    & \textbf{0.4909}\\
+\cmidrule{2-11}          & Random &  0.5223$\pm$0.0117     &   0.2607$\pm$0.0044    &   0.1380$\pm$0.0154    &  0.2614$\pm$0.0090     &   0.2176$\pm$0.0121      &    0.2295$\pm$0.0035   &   0.2500$\pm$0.0040    &   0.4672$\pm$0.0140    &  0.2933\\
+\cmidrule{2-11}          & PPL   &    \textbf{0.7361$\pm$0.0103}&   \underline{0.4734$\pm$0.0050}&       \textbf{0.2760$\pm$0.0200}&       \textbf{0.6705$\pm$0.0096}&       \underline{0.3456$\pm$0.0139}&            \underline{0.2943$\pm$0.0038}&       \underline{0.2569$\pm$0.0041}&       \underline{0.5896$\pm$0.0138}&  \underline{0.4553}\\
+\cmidrule{2-11}          & Magnitude-l1 &       0.5299$\pm$0.0116&       0.2586$\pm$0.0044&       0.1440$\pm$0.0157&       0.2609$\pm$0.0090&       0.2253$\pm$0.0122&             0.2297$\pm$0.0035&       0.2514$\pm$0.0040&       0.4893$\pm$0.0140& 0.2986 \\
+\cmidrule{2-11}          & Magnitude-l2 &       0.5256$\pm$0.0117&       0.2578$\pm$0.0044&       0.1340$\pm$0.0152&       0.2622$\pm$0.0090&       0.2108$\pm$0.0119&         0.2295$\pm$0.0035&       0.2515$\pm$0.0040&       0.4838$\pm$0.0140& 0.2944\\
+\cmidrule{2-11}          & BI    &  0.6910$\pm$0.0108     &   0.3987$\pm$0.0049    &   0.2100$\pm$0.0182    &    0.5829$\pm$0.0101   &  0.2654$\pm$0.0129      &    0.2389$\pm$0.0036   &    0.2513$\pm$0.0040   &     0.5036$\pm$0.0141  &  0.3927\\
+\cmidrule{2-11}          & Taylor &  0.5250$\pm$0.0117     &   0.2581$\pm$0.0044    &     0.1360$\pm$0.0153  &   0.2584$\pm$0.0090    &    0.2048$\pm$0.0118   &    0.2318$\pm$0.0036        &    0.2526$\pm$0.0040   &    0.4972$\pm$0.0141   &  0.2955\\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Qwen1.5-7B}} & \cellcolor[rgb]{.8242,.8242,.8242}Dense &     \cellcolor[rgb]{.8242,.8242,.8242} 0.7845$\pm$0.0096&      \cellcolor[rgb]{.8242,.8242,.8242} 0.5785$\pm$0.0049&    \cellcolor[rgb]{.8242,.8242,.8242}   0.3160$\pm$0.0208&   \cellcolor[rgb]{.8242,.8242,.8242}    0.7125$\pm$0.0093&     \cellcolor[rgb]{.8242,.8242,.8242}  0.4053$\pm$0.0143&   \cellcolor[rgb]{.8242,.8242,.8242} 0.5967$\pm$0.0039&    \cellcolor[rgb]{.8242,.8242,.8242}   0.7277$\pm$0.0039&  \cellcolor[rgb]{.8242,.8242,.8242}     0.6575$\pm$0.0133&\cellcolor[rgb]{.8242,.8242,.8242} 0.5973\\
+\cmidrule{2-11}          & Reverse-order &       0.6942$\pm$0.0107&       \textbf{0.4444$\pm$0.0050}&       \underline{0.2280$\pm$0.0188}&       0.5143$\pm$0.0103&       \textbf{0.3302$\pm$0.0137}&     \underline{0.5101$\pm$0.0041}&       \textbf{0.7171$\pm$0.0040}&       \underline{0.5912$\pm$0.0138}&  \textbf{0.5037}\\
+\cmidrule{2-11}          & Random &       0.5408$\pm$0.0116&       0.2682$\pm$0.0044&       0.1240$\pm$0.0148&       0.2630$\pm$0.0090&       0.2039$\pm$0.0118&           0.2366$\pm$0.0076&       0.2457$\pm$0.0040&       0.4807$\pm$0.0140&  0.2954\\
+\cmidrule{2-11}          & PPL   &       0.7089$\pm$0.0106&       0.4195$\pm$0.0049&       0.2240$\pm$0.0187&       \underline{0.5960$\pm$0.0101}&       0.2944$\pm$0.0133&        0.2457$\pm$0.0036&       0.2552$\pm$0.0041&       0.5185$\pm$0.0140& 0.4078 \\
+\cmidrule{2-11}          & Magnitude-l1 &       0.6578$\pm$0.0111&       0.3989$\pm$0.0049&       0.2040$\pm$0.0180&   0.5244$\pm$0.0102    &       0.2901$\pm$0.0133   &      0.2574$\pm$0.0037&       0.2541$\pm$0.0041&       0.5249$\pm$0.0140&  0.3890\\
+\cmidrule{2-11}          & Magnitude-l2 &       0.5903$\pm$0.0115&       0.3657$\pm$0.0048&       0.1640$\pm$0.0166&       0.4630$\pm$0.0102&       0.2381$\pm$0.0124&        0.2502$\pm$0.0037&       0.2513$\pm$0.0040&       0.5312$\pm$0.0140& 0.3567 \\
+\cmidrule{2-11}          & BI    &  \textbf{0.7220$\pm$0.0105}     &   0.4190$\pm$0.0049    &  \textbf{0.2440$\pm$0.0192}     &   \textbf{0.5972$\pm$0.0101}    &  0.2671$\pm$0.0129     &   0.2456$\pm$0.0036   &     0.2536$\pm$0.0040  &    0.5383$\pm$0.0140   & 0.4190 \\
+\cmidrule{2-11}          & Taylor &  \underline{0.6970$\pm$0.0107}    &   \underline{0.4284$\pm$0.0049}    &     0.2060$\pm$0.0181  &     0.5160$\pm$0.0103  &   \underline{0.3140$\pm$0.0136}      &    \textbf{0.5231$\pm$0.0041}  &   \underline{0.6079$\pm$0.0043}    &     \textbf{0.6046$\pm$0.0137}  &  \underline{0.4871}\\
+    \midrule
+  \multicolumn{1}{c|}{\multirow{8}[16]{*}{Gemma2-2B-It}} &\cellcolor[rgb]{.8242,.8242,.8242} Dense &     \cellcolor[rgb]{.8242,.8242,.8242}  0.7867$\pm$0.0096&   \cellcolor[rgb]{.8242,.8242,.8242}    0.5367$\pm$0.0050& \cellcolor[rgb]{.8242,.8242,.8242}      0.3560$\pm$0.0214&  \cellcolor[rgb]{.8242,.8242,.8242}     0.8085$\pm$0.0081&    \cellcolor[rgb]{.8242,.8242,.8242}   0.5111$\pm$0.0146&  \cellcolor[rgb]{.8242,.8242,.8242}     0.5687$\pm$0.0039&   \cellcolor[rgb]{.8242,.8242,.8242}   0.4499$\pm$0.0045&    \cellcolor[rgb]{.8242,.8242,.8242}   0.6961$\pm$0.0129& \cellcolor[rgb]{.8242,.8242,.8242}0.5892\\
+\cmidrule{2-11}          & Reverse-order &  0.7029$\pm$0.0107     &    0.4529$\pm$0.0050   &   0.2660$\pm$0.0198    &    0.6343$\pm$0.0099   &    \textbf{0.3763$\pm$0.0142}   &    \underline{0.5261$\pm$0.0040}    &    \textbf{0.4117$\pm$0.0045}   &     \underline{0.6551$\pm$0.0134}         &\underline{0.5032}\\
+\cmidrule{2-11}          & Random &  0.7307$\pm$0.0104     &    0.4462$\pm$0.0050   &    0.2860$\pm$0.0202   &   0.6852$\pm$0.0095    &    0.3422$\pm$0.0139    &  0.3452$\pm$0.0040     &  0.2893$\pm$0.0042     &      0.5833$\pm$0.0139        &0.4635\\
+\cmidrule{2-11}          & PPL   &    \underline{0.7454$\pm$0.0102}   &   \textbf{0.4611$\pm$0.0050}    &    0.2940$\pm$0.0204   &   \underline{0.7008$\pm$0.0094}    &     0.3609$\pm$0.0140   &   0.3503$\pm$0.0040    &   0.2838$\pm$0.0042    &        0.5825$\pm$0.0139      &0.4724\\
+\cmidrule{2-11}          & Magnitude-l1 &    \textbf{0.7481$\pm$0.0101}   &   0.4530$\pm$0.0050    &   \textbf{0.3040$\pm$0.0206}    &   \textbf{0.7239$\pm$0.0092}    &    \underline{0.3729$\pm$0.0141}   &    0.2703$\pm$0.0037   &   0.2514$\pm$0.0040    &    0.5596$\pm$0.0140          &0.4604\\
+\cmidrule{2-11}          & Magnitude-l2 &    0.7225$\pm$0.0104   &    0.4245$\pm$0.0049   &   0.2380$\pm$0.0191    &    0.6561$\pm$0.0097   &   0.3038$\pm$0.0134    &    0.2413$\pm$0.0036    &    0.2258$\pm$0.0041   &      0.5493$\pm$0.0140        &0.4202\\
+\cmidrule{2-11}          & BI   &    0.6921$\pm$0.0108   &   0.4272$\pm$0.0049    &   0.2700$\pm$0.0199    &   0.6511$\pm$0.0098    &    0.3703$\pm$0.0141   &   0.4968$\pm$0.0040   &    0.3851$\pm$0.0045   &      \textbf{0.6661$\pm$0.0133}        &0.4948\\
+\cmidrule{2-11}          & Taylor &    0.7002$\pm$0.0107   &  \underline{0.4541$\pm$0.0050}    &    \underline{0.3020$\pm$0.0206}   &    0.6359$\pm$0.0099   &  0.3695$\pm$0.0141    &   \textbf{0.5431$\pm$0.0040}    &   \underline{0.4048$\pm$0.0045}    &        0.6488$\pm$0.0134      &\textbf{0.5073}\\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Llama-3.1-8B-It}} & \cellcolor[rgb]{.8242,.8242,.8242}Dense &  \cellcolor[rgb]{.8242,.8242,.8242} 0.8003$\pm$0.0093    & \cellcolor[rgb]{.8242,.8242,.8242}  0.5910$\pm$0.0049    &  \cellcolor[rgb]{.8242,.8242,.8242}0.3380$\pm$0.0212     &  \cellcolor[rgb]{.8242,.8242,.8242}   0.8182$\pm$0.0079  &  \cellcolor[rgb]{.8242,.8242,.8242} 0.5179$\pm$0.0146   &  \cellcolor[rgb]{.8242,.8242,.8242} 0.6790$\pm$0.0038   &  \cellcolor[rgb]{.8242,.8242,.8242} 0.5552$\pm$0.0045   &  \cellcolor[rgb]{.8242,.8242,.8242} 0.7395$\pm$0.0123    & \cellcolor[rgb]{.8242,.8242,.8242}0.6299\\
+\cmidrule{2-11}          & Reverse-order &    0.7002$\pm$0.0107   &    0.4010$\pm$0.0049   &    \textbf{0.2940$\pm$0.0204}   &   0.6170$\pm$0.0100    &    \underline{0.3985$\pm$0.0143}    &    \textbf{0.6342$\pm$0.0039}   &  \textbf{0.5449$\pm$0.0045}     &     \underline{0.6243$\pm$0.0136}         &\textbf{0.5268}\\
+\cmidrule{2-11}          & Random & 0.5653$\pm$0.0116     &    0.2886$\pm$0.0045   &     0.1400$\pm$0.0155  &    0.3169$\pm$0.0095   &  0.1860$\pm$0.0114       &  0.2275$\pm$0.0035     &   0.2559$\pm$0.0041    &   0.5075$\pm$0.0141    &    0.3110   \\
+\cmidrule{2-11}          & PPL   & \textbf{0.7628$\pm$0.0099}     &   \underline{0.4931$\pm$0.0050}    &    0.2640$\pm$0.0197   &    \textbf{0.7290$\pm$0.0091}   &    0.3805$\pm$0.0142   &   \underline{0.3367$\pm$0.0040}    &  \underline{0.2724$\pm$0.0041}     &     0.5793$\pm$0.0139           & 0.4772\\
+\cmidrule{2-11}          & Magnitude-l1 &   0.5408$\pm$0.0116    &    0.2634$\pm$0.0044   &    0.1360$\pm$0.0153   &    0.2845$\pm$0.0093   &    0.2014$\pm$0.0117     &    0.2504$\pm$0.0037   &      0.2503$\pm$0.0040       &    0.4878$\pm$0.0140   &0.3018\\
+\cmidrule{2-11}          & Magnitude-l2 &   0.5413$\pm$0.0116    &   0.2638$\pm$0.0044    &  0.1340$\pm$0.0152     &   0.2841$\pm$0.0093    &    0.2014$\pm$0.0117      &  0.2498$\pm$0.0036     &     0.2504$\pm$0.0040        &    0.4870$\pm$0.0140   &0.3015\\
+\cmidrule{2-11}          & BI    &   \underline{0.7176$\pm$0.0105}    &    0.4196$\pm$0.0049   &    0.2020$\pm$0.0180   &  0.6107$\pm$0.0100     &  0.2841$\pm$0.0132         &   0.2417$\pm$0.0036    &  0.2494$\pm$0.0040     &   0.5391$\pm$0.0140    & 0.4080 \\
+\cmidrule{2-11}          & Taylor &    0.7138$\pm$0.0105   &  \textbf{0.4964$\pm$0.0050}     &  \underline{0.2740$\pm$0.0200}     &   \underline{0.6848$\pm$0.0095}    &     \textbf{0.4181$\pm$0.0144}     &    0.2861$\pm$0.0038   &   0.2504$\pm$0.0040    &    \textbf{0.7135$\pm$0.0127}   &  \underline{0.4796}\\
+    \bottomrule
+    \end{tabular}}
+  \label{tab: 25 pruning metric}%
+\end{table}%
+
+
+% \zzw{}{remember to update the subsection titles}
+\subsection{Are fancy metrics essential for identifying redundant layers to prune?}
+\label{sec:Which metric is more suitable for Identification}
+The first question is to find the most ``redundant'' layers to prune. As discussed in Section~\ref{sec:Problem Formulation}, there are various metrics for layer selection, which can be as straightforward as reverse-order, or as complicated as BI. However, does a complicated metric always contribute to a better performance? Probably not. We find that a simple metric, i.e., reverse-order, is competitive among these metrics.
+
+Specifically, we conduct comprehensive experiments on Vicuna-7B-v1.5~\citep{zheng2024judging}, Qwen1.5-7B~\citep{qwen2}, Gemma2-2B-Instruct~\citep{gemma_2024} and Llama-3.1-8B-Instruct~\citep{dubey2024llama}. We uniformly prune 8 layers (25\% pruning ratio) for Vicuna-7B-v1.5, Qwen1.5-7B and Llama-3.1-8B-Instruct, and 6 layers for Gemma2-2B-Instruct. Experiments with a 50\% pruning ratio (12 layers for Gemma2-2B-Instruct and 16 layers for others) are provided in Table~\ref{tab: 50 pruning metric}. In the fine-tuning stage, we use LoRA with a rank $d$ of $8$ and a batch size of $64$, and the AdamW optimizer. The learning rate is set to $1 \times 10^{-5}$ with $100$ warming steps.
+
+
+
+% \zzw{}{do not use cref, just spell Table~\ref{tab: 25 pruning metric}}
+\textbf{Results.} As shown in Table~\ref{tab: 25 pruning metric}, we find that the reverse-order metric delivers stable and superior results across various models under the 25\% pruning rate, making it a reliable choice for pruning. On average, it outperforms the second-best PPL metric by $5.30\%$ across four models. The result also holds for the 50\% pruning rate, as shown in Table~\ref{tab: 50 pruning metric}.
+% Additionally, Taylor also performs well under the 25\% pruning rate. 
+We hope our insights can help researchers make informed choices when selecting the most suitable pruning metrics for their specific models.
+\begin{tcolorbox}
+\textbf{Insight \#1: The reverse-order are simple yet foolproof metrics for pruning, providing stable and reliable results across different models and pruning rates.}
+\end{tcolorbox}
+
+% \subsection{When will the model collapse during layer pruning?}
+% Aggressive pruning can significantly collapse a model, leading to poor task performance. Therefore, identifying the point at which model collapse occurs is crucial for determining the maximum applicable pruning rate. To this end, we investigate model performance across various pruning rates. Specifically, we conduct one-shot pruning on Llama-3.1-8B-Instruct using reverse-order and taylor metrics and evaluate their effects on the model's performance with LoRA. All hyperparameter settings remain consistent with those in Section~\ref{sec:Which metric is more suitable for Identification}. As shown in Figure~\ref{fig:different pruning rates}, we observe that as the number of pruned layers increases, the performance of the model on all datasets tends to decrease and eventually converges. \textcolor{red}{Both reverse-order and taylor metrics show model collapse around 16 pruned layers. Therefore, we set the pruning rate to 25\% (8 layers) and 50\% (16 layers) in Section~\ref{sec:Which metric is more suitable for Identification}. In comparison, the ``taylor model'' experiences collapse earlier, around the 14th to 18th layers, while the ``tail model'' shows collapse between the 16th and 20th layers. Besides, certain datasets, especially MMLU, CMMLU, and ARC-c, are highly sensitive to layer pruning and degrade faster than others. Further experimental results are provided in Figure \ref{fig:random pr}.}
+
+% \begin{tcolorbox}
+% \textbf{Practice \#2: \textcolor{red}{model collapse} }
+% \end{tcolorbox}
+
+
+% However, the rate at which different datasets reach their lowest performance point varies. Some datasets collapse after pruning 15 layers, while others collapse after pruning 20 layers. Ultimately, the performance on all datasets converges.
+
+% \subsection{How do we fine-tune the model post-pruning?}
+\subsection{Is the LoRA family the best choice for post-pruning fine-tuning?}
+% In the previous subsection, we study which metrics are more suitable for pruning and find many complex pruning metrics perform worse than reverse-order. Herein, we shift our focus to the fine-tuning method, which is crucial for recovering the performance of the pruned model.
+In previous studies~\citep{kim2024shortened,men2024shortgpt}, LoRA is often used to restore the performance of pruned models. This raises a question: Is the LoRA family the best choice for post-pruning fine-tuning? To answer this question, we further use QLoRA~\citep{dettmers2024qlora} and partial-layer fine-tuning techniques to conduct experiments. We briefly introduce these methods as follows:
+
+\textbf{LoRA Fine-tuning.} LoRA is one of the best-performed parameter-efficient fine-tuning paradigm that updates dense model layers using pluggable low-rank matrices~\citep{mao2024survey}. Specifically, for a pre-trained weight matrix $W_0$, LoRA constrains its update by representing the latter with a low-rank decomposition $W_0+\Delta W=W_0+BA$. At the beginning of training, $A$ is initialize with a random Gaussian initialization, while $B$ is initialized to zero. During training, $W_0$ is frozen and does not receive gradient updates, while $A$ and $B$ contain trainable parameters. Then the forward pass can be formalized as:
+\begin{equation}
+W_0 x+\Delta W x=W_0 x+B A x.
+\end{equation}
+
+
+\textbf{QLoRA Fine-tuning.} QLoRA builds on LoRA by incorporating quantization techniques to further reduce memory usage while maintaining, or even enhancing the performance.
+
+\textbf{Partial-layer Fine-tuning.} Compared to LoRA and QLoRA, which inject trainable low-rank factorization matrices into each layer, partial-layer fine-tuning simply freezes the weights of some layers while updating only the specified layers to save computing resources and time~\citep{shen2021partial,ngesthi2021effect,peng2020fine}. Following by the common practice of previous studies~\citep{khan2023revisiting}, we choose to fine-tune only the later layers that are closer to the output, while keeping the earlier layers, which capture more general features, frozen. Specifically, we use two different fine-tuning strategies: one is to finetune only the model head (\textit{lm\_head only}), and the other is to finetune the \textit{lm\_head} plus the last layer (\textit{lm\_head + last layer}), the last two layers (\textit{lm\_head + last two layers}), and the last three layers (\textit{lm\_head + last three layers}).
+
+% Table generated by Excel2LaTeX from sheet 'Sheet3'
+\begin{table}[t]
+  \centering
+  \caption{Zero-shot performance of pruned models using various fine-tuning methods under 25\% pruning rate  (using reverse-order). ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}, and the sub-optimal ones are \underline{underlined}.}
+  \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|c|cccccccc|c}
+    \toprule
+    \multirow{2}[3]{*}{Model} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Method}} & \multirow{2}[3]{*}{Layer} & \multicolumn{8}{c|}{Benchmarks}                           & \multicolumn{1}{c}{\multirow{2}[3]{*}{Avg Acc}} \\
+\cmidrule{4-11}          &       & \multicolumn{1}{c|}{} & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & \multicolumn{1}{c|}{WinoGrande} & \multicolumn{1}{c}{} \\
+    \midrule
+    \multirow{7}[14]{*}{Vicuna-7B-v1.5} & \multicolumn{1}{c|}{LoRA} & -     & \multicolumn{1}{c}{0.7171$\pm$0.0105} & \multicolumn{1}{c}{0.5005$\pm$0.0050} & \multicolumn{1}{c}{0.2608$\pm$0.0198} & \multicolumn{1}{c}{0.6221$\pm$0.0099} & \multicolumn{1}{c}{0.3848$\pm$0.0142}  & \multicolumn{1}{c}{0.4737$\pm$0.0041} & \multicolumn{1}{c}{0.3417$\pm$0.0044} & \multicolumn{1}{c|}{\underline{0.6267$\pm$0.0136}} & \multicolumn{1}{c}{0.4909} \\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{QLoRA} & -     &  \multicolumn{1}{c}{0.6649$\pm$0.0110}     &    \multicolumn{1}{c}{0.4057$\pm$0.0049}   &    \multicolumn{1}{c}{0.2700$\pm$0.0199}   &    \multicolumn{1}{c}{0.5345$\pm$0.0102}   &   \multicolumn{1}{c}{0.3439$\pm$0.0139}     &     \multicolumn{1}{c}{0.4809$\pm$0.0041}  &   \multicolumn{1}{c}{0.3473$\pm$0.0044}    &     \multicolumn{1}{c|}{0.6014$\pm$0.0138}  & \multicolumn{1}{c}{0.4561} \\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{\multirow{4}[8]{*}{Partial-layer}} & \textit{lm\_head only} & \multicolumn{1}{c}{0.7057$\pm$0.0106} & \multicolumn{1}{c}{0.4865$\pm$0.0050} & \multicolumn{1}{c}{0.2880$\pm$0.0203} & \multicolumn{1}{c}{0.6301$\pm$0.0099} & \multicolumn{1}{c}{\underline{0.4010$\pm$0.0143}}  & \multicolumn{1}{c}{0.4819$\pm$0.0041} & \multicolumn{1}{c}{0.3520$\pm$0.0044} & \multicolumn{1}{c|}{0.6156$\pm$0.0137} & \multicolumn{1}{c}{0.4951} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last layer} &   \multicolumn{1}{c}{0.7155$\pm$0.0105}    &    \multicolumn{1}{c}{0.5054$\pm$0.0050}   &     \multicolumn{1}{c}{0.2900$\pm$0.0203}  &  \multicolumn{1}{c}{0.6511$\pm$0.0098}     &     \multicolumn{1}{c}{\textbf{0.4113$\pm$0.0144}}     &    \multicolumn{1}{c}{0.4831$\pm$0.0041}   &   \multicolumn{1}{c}{\underline{0.3538$\pm$0.0044}}    &   \multicolumn{1}{c|}{\textbf{0.6283$\pm$0.0136}}    & \multicolumn{1}{c}{0.5048} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last two layers} & \multicolumn{1}{c}{\underline{0.7214$\pm$0.0105}} & \multicolumn{1}{c}{\underline{0.5060$\pm$0.0050}} & \multicolumn{1}{c}{\textbf{0.3020$\pm$0.0206}} & \multicolumn{1}{c}{\textbf{0.6532$\pm$0.0098}} & \multicolumn{1}{c}{0.4002$\pm$0.0143}  & \multicolumn{1}{c}{\underline{0.4858$\pm$0.0041}} & \multicolumn{1}{c}{0.3530$\pm$0.0044} & \multicolumn{1}{c|}{\underline{0.6267$\pm$0.0136}} & \multicolumn{1}{c}{\textbf{0.5060}} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last three layers} &   \multicolumn{1}{c}{\textbf{0.7247$\pm$0.0104}}    &     \multicolumn{1}{c}{\textbf{0.5103$\pm$0.0050}}  &    \multicolumn{1}{c}{\underline{0.2960$\pm$0.0204}}   &   \multicolumn{1}{c}{\underline{0.6528$\pm$0.0098}}    &    \multicolumn{1}{c}{0.3985$\pm$0.0143}     &    \multicolumn{1}{c}{\textbf{0.4870$\pm$0.0040}}   &   \multicolumn{1}{c}{\textbf{0.3544$\pm$0.0044}}    &    \multicolumn{1}{c|}{0.6219$\pm$0.0136}   & \multicolumn{1}{c}{\underline{0.5057}} \\
+    \midrule
+    \multirow{7}[14]{*}{Qwen1.5-7B} & \multicolumn{1}{c|}{LoRA} & -     & \multicolumn{1}{c}{0.6942$\pm$0.0107} & \multicolumn{1}{c}{0.4444$\pm$0.0050} & \multicolumn{1}{c}{0.2280$\pm$0.0188} & \multicolumn{1}{c}{0.5143$\pm$0.0103} & \multicolumn{1}{c}{0.3302$\pm$0.0137}  & \multicolumn{1}{c}{0.5101$\pm$0.0041} & \multicolumn{1}{c}{0.7171$\pm$0.0040} & \multicolumn{1}{c|}{0.5912$\pm$0.0138} & \multicolumn{1}{c}{0.5037} \\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{QLoRA} & -     &    \multicolumn{1}{c}{0.6697$\pm$0.0110}   &    \multicolumn{1}{c}{0.4028$\pm$0.0049}   &  \multicolumn{1}{c}{0.2400$\pm$0.0191}     &   \multicolumn{1}{c}{0.4760$\pm$0.0102}    &    \multicolumn{1}{c}{0.2969$\pm$0.0134}   &      \multicolumn{1}{c}{0.4797$\pm$0.0041}  &   \multicolumn{1}{c}{0.6914$\pm$0.0041}    &     \multicolumn{1}{c|}{0.5825$\pm$0.0139}  & \multicolumn{1}{c}{0.4799} \\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{\multirow{4}[8]{*}{Partial-layer}} & \textit{lm\_head only} & \multicolumn{1}{c}{0.7149$\pm$0.0105} & \multicolumn{1}{c}{0.4735$\pm$0.0050} & \multicolumn{1}{c}{0.2460$\pm$0.0193} & \multicolumn{1}{c}{0.5497$\pm$0.0102} & \multicolumn{1}{c}{0.3524$\pm$0.0140} & \multicolumn{1}{c}{0.5467$\pm$0.0040} & \multicolumn{1}{c}{\underline{0.7276$\pm$0.0039}} & \multicolumn{1}{c|}{0.5967$\pm$0.0138} & \multicolumn{1}{c}{0.5259} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last layer} & \multicolumn{1}{c}{\underline{0.7220$\pm$0.0105}} & \multicolumn{1}{c}{0.4850$\pm$0.0050} & \multicolumn{1}{c}{0.2440$\pm$0.0192} & \multicolumn{1}{c}{0.5690$\pm$0.0102} & \multicolumn{1}{c}{0.3549$\pm$0.0140} &  \multicolumn{1}{c}{0.5719$\pm$0.0040} & \multicolumn{1}{c}{\textbf{0.7283$\pm$0.0039}} & \multicolumn{1}{c|}{\underline{0.6275$\pm$0.0136}} & \multicolumn{1}{c}{0.5378} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last two layers} & \multicolumn{1}{c}{0.7214$\pm$0.0105} & \multicolumn{1}{c}{\underline{0.4915$\pm$0.0050}} & \multicolumn{1}{c}{\textbf{0.2540$\pm$0.0195}} & \multicolumn{1}{c}{\underline{0.5783$\pm$0.0101}} & \multicolumn{1}{c}{\underline{0.3584$\pm$0.0140}} &  \multicolumn{1}{c}{\underline{0.5734$\pm$0.0040}} & \multicolumn{1}{c}{0.7275$\pm$0.0039} & \multicolumn{1}{c|}{\textbf{0.6298$\pm$0.0136}} & \multicolumn{1}{c}{\underline{0.5418}} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last three layers} & \multicolumn{1}{c}{\textbf{0.7296$\pm$0.0104}} & \multicolumn{1}{c}{\textbf{0.4974$\pm$0.0050}} & \multicolumn{1}{c}{\underline{0.2520$\pm$0.0194}} & \multicolumn{1}{c}{\textbf{0.5808$\pm$0.0101}} & \multicolumn{1}{c}{\textbf{0.3618$\pm$0.0140}}  & \multicolumn{1}{c}{\textbf{0.5795$\pm$0.0040}} & \multicolumn{1}{c}{0.7272$\pm$0.0040} & \multicolumn{1}{c|}{\underline{0.6275$\pm$0.0136}} & \multicolumn{1}{c}{\textbf{0.5445}} \\
+%     \midrule
+% \multirow{7}[14]{*}{Gemma2-2B-It} & \multicolumn{1}{c|}{LoRA} & -    & \multicolumn{1}{c}{0.7029$\pm$0.0107} & \multicolumn{1}{c}{0.4529$\pm$0.0050} & \multicolumn{1}{c}{0.2660$\pm$0.0198} & \multicolumn{1}{c}{0.6343$\pm$0.0099} & \multicolumn{1}{c}{0.3763$\pm$0.0142}  & \multicolumn{1}{c}{0.5261$\pm$0.0040} & \multicolumn{1}{c}{0.4117$\pm$0.0045} & \multicolumn{1}{c|}{0.6551$\pm$0.0134} & \multicolumn{1}{c}{0.5032} \\
+% \cmidrule{2-12}          & \multicolumn{1}{c|}{QLoRA} & -     &    \multicolumn{1}{c}{0.6578$\pm$0.0111}   &    \multicolumn{1}{c}{0.3933$\pm$0.0049}   &  \multicolumn{1}{c}{0.2660$\pm$0.0198}     &   \multicolumn{1}{c}{0.6014$\pm$0.0100}    &    \multicolumn{1}{c}{0.3805$\pm$0.0142}   &        \multicolumn{1}{c}{0.4861$\pm$0.0040}  &   \multicolumn{1}{c}{0.3774$\pm$0.0045}    &     \multicolumn{1}{c|}{0.6464$\pm$0.0134}  & \multicolumn{1}{c}{0.4761} \\
+% \cmidrule{2-12}          & \multicolumn{1}{c|}{\multirow{4}[7]{*}{Partial-fine-tuning}} & \textit{lm\_head only} &              &       &       &       &       &       &       &       &  \\
+% \cmidrule{3-12}          &       & \textit{lm\_head+last layer} &       &       &       &       &       &              &       &       &  \\
+% \cmidrule{3-12}          &       & \textit{lm\_head+last two layers} &       &       &       &       &            &       &       &       &  \\
+% \cmidrule{3-12}          &       & \textit{lm\_head+last three layers} &       &       &       &       &              &       &       &       &  \\
+    \midrule
+    \multirow{7}[14]{*}{Llama-3.1-8B-It} & \multicolumn{1}{c|}{LoRA} & -     & \multicolumn{1}{c}{0.7002$\pm$0.0107} & \multicolumn{1}{c}{0.4010$\pm$0.0049} & \multicolumn{1}{c}{0.2940$\pm$0.0204} & \multicolumn{1}{c}{0.6170$\pm$0.0100} & \multicolumn{1}{c}{0.3985$\pm$0.0143}  & \multicolumn{1}{c}{0.6342$\pm$0.0039} & \multicolumn{1}{c}{0.5449$\pm$0.0045} & \multicolumn{1}{c|}{0.6243$\pm$0.0136} & \multicolumn{1}{c}{0.5268} \\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{QLoRA} & -     &    \multicolumn{1}{c}{0.6980$\pm$0.0107}   &  \multicolumn{1}{c}{0.3975$\pm$0.0049}     &    \multicolumn{1}{c}{\underline{0.3000$\pm$0.0205}}   &    \multicolumn{1}{c}{0.6183$\pm$0.0100}   &   \multicolumn{1}{c}{0.3840$\pm$0.0142}    &        \multicolumn{1}{c}{0.6032$\pm$0.0039}  &   \multicolumn{1}{c}{0.5090$\pm$0.0045}    &    \multicolumn{1}{c|}{0.6267$\pm$0.0136}   & \multicolumn{1}{c}{0.5171} \\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{\multirow{4}[8]{*}{Partial-layer}} & \textit{lm\_head only} & \multicolumn{1}{c}{0.7334$\pm$0.0103} & \multicolumn{1}{c}{0.4896$\pm$0.0050} & \multicolumn{1}{c}{0.2860$\pm$0.0202} & \multicolumn{1}{c}{0.7012$\pm$0.0094} & \multicolumn{1}{c}{0.4411$\pm$0.0145} &  \multicolumn{1}{c}{0.6122$\pm$0.0040} & \multicolumn{1}{c}{0.5442$\pm$0.0045} & \multicolumn{1}{c|}{\textbf{0.6717$\pm$0.0132}} & \multicolumn{1}{c}{0.5599} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last layer} & \multicolumn{1}{c}{0.7350$\pm$0.0103} & \multicolumn{1}{c}{0.5107$\pm$0.0050} & \multicolumn{1}{c}{0.2940$\pm$0.0204} & \multicolumn{1}{c}{\underline{0.7193$\pm$0.0092}} & \multicolumn{1}{c}{0.4531$\pm$0.0145}  & \multicolumn{1}{c}{\textbf{0.6630$\pm$0.0038}} & \multicolumn{1}{c}{\underline{0.5526$\pm$0.0045}} & \multicolumn{1}{c|}{0.6582$\pm$0.0133} & \multicolumn{1}{c}{0.5732} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last two layers} & \multicolumn{1}{c}{\underline{0.7361$\pm$0.0103}} & \multicolumn{1}{c}{\underline{0.5204$\pm$0.0050}} & \multicolumn{1}{c}{\textbf{0.3080$\pm$0.0207}} & \multicolumn{1}{c}{0.7151$\pm$0.0093} & \multicolumn{1}{c}{\underline{0.4633$\pm$0.0146}} &  \multicolumn{1}{c}{\underline{0.6588$\pm$0.0038}} & \multicolumn{1}{c}{\textbf{0.5543$\pm$0.0045}} & \multicolumn{1}{c|}{0.6567$\pm$0.0133} & \multicolumn{1}{c}{\underline{0.5766}} \\
+\cmidrule{3-12}          &       & \textit{lm\_head+last three layers} & \multicolumn{1}{c}{\textbf{0.7383$\pm$0.0103}} & \multicolumn{1}{c}{\textbf{0.5323$\pm$0.0050}} & \multicolumn{1}{c}{\textbf{0.3080$\pm$0.0207}} & \multicolumn{1}{c}{\textbf{0.7260$\pm$0.0092}} & \multicolumn{1}{c}{\textbf{0.4684$\pm$0.0146}} & \multicolumn{1}{c}{0.6567$\pm$0.0038} & \multicolumn{1}{c}{0.5515$\pm$0.0045} & \multicolumn{1}{c|}{\underline{0.6646$\pm$0.0133}} & \multicolumn{1}{c}{\textbf{0.5807}} \\
+\bottomrule
+    \end{tabular}}
+  \label{tab: fine-tuning 25}%
+\end{table}%
+
+\begin{table}[t]
+  \centering
+  \caption{Zero-shot performance of original Llama-3.1-8B-It using LoRA and \textit{lm\_head+last three layers}. ``Avg Acc'' denotes the average accuracy calculated among eight datasets.}
+    \resizebox{1\textwidth}{!}{
+    \begin{tabular}{l|cccccccc|c}
+    \toprule
+    \multicolumn{1}{c|}{\multirow{2}[4]{*}{Method}} & \multicolumn{8}{c|}{Benchmarks}                      & \multirow{2}[4]{*}{Avg Acc} \\
+\cmidrule{2-9}          & PIQA  & HellaSwag & OpenbookQA &  ARC-e & ARC-c & MMLU  & CMMLU & WinoGrande &  \\
+    \midrule
+    \multicolumn{1}{c|}{Dense} & 0.8003$\pm$0.0093 & 0.5910$\pm$0.0049 & 0.3380$\pm$0.0212 & 0.8182$\pm$0.0079 & 0.5179$\pm$0.0146 & 0.6790$\pm$0.0038 & 0.5552$\pm$0.0045 & 0.7395$\pm$0.0123 & 0.6299 \\
+    \midrule
+    \multicolumn{1}{c|}{\textit{lm\_head+last three layers}} & 0.7998$\pm$0.0093 & 0.6057$\pm$0.0049 & 0.3520$\pm$0.0214 & 0.8186$\pm$0.0079 & 0.5316$\pm$0.0146 & 0.6784$\pm$0.0038 & 0.5522$\pm$0.0045 & 0.7316$\pm$0.0125 & 0.6337 \\
+        \midrule
+\cmidrule{2-10}    \multicolumn{1}{c|}{LoRA}  & 0.8047$\pm$0.0092 & 0.6007$\pm$0.0049 & 0.3500$\pm$0.0214 & 0.8287$\pm$0.0077 & 0.5316$\pm$0.0146 & 0.6764$\pm$0.0038 & 0.5530$\pm$0.0045 & 0.7380$\pm$0.0124 & 0.6354 \\
+    \bottomrule
+    \end{tabular}}
+  \label{tab:partial ori}%
+\end{table}%
+
+
+\begin{table}[t]
+  \centering
+  \caption{The training cost of fine-tuning the pruned Llama-3.1-8B-Instruct (with 8 layers removed in reverse-order) using different methods on 2 empty NVIDIA RTX A100 GPUs.}
+    \resizebox{0.8\textwidth}{!}{
+    \begin{tabular}{c|cccccc}
+    \toprule
+          & \multicolumn{1}{c}{LoRA} & \multicolumn{1}{c}{QLoRA} & \multicolumn{1}{c}{\textit{lm\_head only}} & \multicolumn{1}{c}{\textit{lm\_head+last layer}} & \multicolumn{1}{c}{\textit{lm\_head+last two layers}} & \multicolumn{1}{c}{\textit{lm\_head+last three layers}} \\
+    \midrule
+    Trainable parameters  &    15.73M   &   15.73M    &   525.34M    &    743.45M   &    961.56M   & 1179.68M \\
+    \midrule
+    GPU memory  &   45.83G    &   14.26G    &   39.82G   &   42.12G    &   44.41G   & 48.02G \\
+    \midrule
+    Training time (2 epoch)    &   10440.30s    &   17249.01s    &    6952.92s   &    7296.76s   &   7616.83s    & 7931.36s \\
+    \bottomrule
+    \end{tabular}}
+  \label{tab:fine-tuning burden}%
+\end{table}%
+
+In view of the superiority of the reverse-order metric in Section~\ref{sec:Which metric is more suitable for Identification}, we use it to prune here. For the Vicuna-7B-v1.5, Qwen1.5-7B, and Llama-3.1-8B-Instruct models, we prune 8 layers. For the Gemma2-2B-Instruct model, we prune 6 layers. Subsequently, we utilize LoRA, QLoRA and partial-layer fine-tuning methods to restore performance. We provide more results of fine-tuning with the taylor metric in Table~\ref{tab:various fine-tuning methods using taylor}. In particular, because Gemma2-2B-Instruct employs weight tying~\citep{press2016using} to share the weights between the embedding layer and the softmax layer (\textit{lm\_head}), we exclude partial-layer fine-tuning in Gemma2-2B-Instruct. For fine-tuning with LoRA and partial-layer methods, we utilize the AdamW optimizer, while for QLoRA, we opt for the paged\_adamw\_8bit optimizer. All other hyperparameter settings are the same as in Section~\ref{sec:Which metric is more suitable for Identification}.
+
+
+\textbf{Results.} As shown in the Table~\ref{tab: fine-tuning 25} and Table~\ref{tab:various fine-tuning methods using taylor}, we find that fine-tuning with QLoRA slightly hurts the performance of pruned models compared to LoRA. Excitingly, the effect of partial-layer fine-tuning is \textit{significantly better} than LoRA, providing a viable new direction for fine-tuning models after pruning. In the ablation study, we compare the performance of LoRA with partial-layer fine-tuning for the full model in Table~\ref{tab:partial ori}, which shows that partial-layer fine-tuning and LoRA perform similarly. This suggests that the conventional insights for the full model fine-tuning do not hold after pruning, i.e., the structural changes and parameter reduction of the model enable partial layer fine-tuning to adapt more effectively to the new parameter distribution and fully leverage the potential benefits of pruning. When considering fine-tuning methods for LLMs, in addition to performance, the training cost is also a significant factor to take into account. Therefore, we compare the training cost of these fine-tuning methods, including training time, gpu memory and trainable parameters. Specifically, we conduct experiments on 2 empty NVIDIA RTX A100 GPUs using the pruned Llama-3.1-8B-Instruct model (with 8 layers removed in reverse order). \Cref{tab:fine-tuning burden} shows the comparison among these fine-tuning methods. We find that compared to LoRA, partial-layer fine-tuning involves more trainable parameters but maintains comparable GPU usage and achieves faster training time. Additionally, partial-layer fine-tuning outperforms LoRA in effectiveness. In contrast, although QLoRA consumes less GPU memory, it has much longer training time and yields poorer performance. In summary, we conclude that partial-layer fine-tuning is an effective approach to restoring the performance of pruned models when sufficient memory is available.
+
+\begin{tcolorbox}
+\textbf{Insight \#2: Partial-layer fine-tuning can serve as an alternative to LoRA, achieving better performance recovery for pruned models while reducing training time.}
+\end{tcolorbox}
+
+
+% \subsection{Which pruning strategy, iterative or one-shot, yields better results?}
+\subsection{Will iterative pruning outperform one-shot pruning?}
+\label{sec:Will iterative pruning outperform one-shot pruning}
+In this subsection, we provide insights into the optimal pruning strategy for LLMs. Although ~\citet{muralidharan2024compact} have explored pruning strategies and concluded that iterative pruning offers no benefit, their study focuses on utilizing knowledge distillation~\citep{hinton2015distilling} for performance recovery. In contrast, this paper concentrates on layer pruning with LoRA and partial-layer fine-tuning, thereby broadening the scope of pruning strategies evaluated. We briefly introduce the one-shot pruning and iterative pruning:
+
+% to balance the trade-off between computational efficiency and model performance. Our findings guide practitioners in selecting the pruning strategy that best aligns with their objectives and resource constraints.
+
+\textbf{One-shot Pruning.}
+One-shot pruning scores once and then prune the model to a target prune ratio.
+
+\textbf{Iterative Pruning.}
+Iterative pruning alternately processes the score-prune-update cycle until achieving the target prune ratio.
+
+Specifically, we select Llama-3.1-8B-Instruct and Gemma2-2B-Instruct as the base models. For one-shot pruning, we prune 8 layers from the Llama-3.1-8B-Instruct and 6 layers from the Gemma2-2B-Instruct in a single step, guided by the reverse-order and taylor metrics. For iterative pruning with LoRA, we begin by scoring all layers using these metrics. Subsequently, we set the pruning step to $1$ and $4$ for Llama-3.1-8B-Instruct, and $1$ and $3$ for Gemma2-2B-Instruct. After each pruning step, we fine-tune the model with LoRA and merge LoRA weights back into the fine-tuned model. This score-prune-fine-tune-merge cycle is repeated until a total of 8 layers are pruned for Llama-3.1-8B-Instruct and 6 layers for Gemma2-2B-Instruct. For iterative pruning with partial-layer fine-tuning, we fine-tune the model using partial-layer fine-tuning (\textit{lm\_head + last three layers}) after each pruning step, and then repeat the score-prune-fine-tune cycle. To avoid the fine-tuned layers being pruned completely, we set the pruning step size to 1. All hyperparameter settings are the same as in Section~\ref{sec:Which metric is more suitable for Identification}. Experiments with iterative pruning of more layers are provided in Table~\ref{tab:iter vs oneshot 50}.
+
+\textbf{Results.} By comparing the results of iterative and one-shot pruning in Table~\ref{tab:iter vs oneshot 25} and Table~\ref{tab:iter vs oneshot 50}, we find that unlike traditional CNN pruning, which often yields significant performance improvements through iterative pruning~\citep{tan2020dropnet,he2023structured}, the iterative approach for LLMs may not provide the same benefits and can even lead to performance degradation. We believe that is because too much training causes the model to suffer from catastrophic forgetting~\citep{zhai2024investigating,liu2024more}. Figure \ref{fig:sim matrix} visualizes the representational similarity of different pruning strategies. From this, we observe that different pruning strategies yield significantly different representations, highlighting the impact of each strategy on the model's learned features. Besides, iterative pruning requires more computational overhead than one-shot pruning, which is not cost-effective with limited performance gains.
+\begin{tcolorbox}
+\textbf{Insight \#3:} Considering both performance gain and computational overhead, iterative pruning has no benefit.
+\end{tcolorbox}
+
+% Table generated by Excel2LaTeX from sheet 'Sheet7'
+\begin{table}[t]
+  \centering
+  \caption{Zero-shot performance of pruned models (25\% pruning rate) using different pruning strategies. ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}. “1:1:8” refers to an iterative pruning process where 1 layer is pruned at a time, and a total of 8 layers are pruned by the end of the process.}
+   \resizebox{1\textwidth}{!}{
+       \begin{tabular}{c|c|c|c|cccccccc|c}
+    \toprule
+    \multirow{2}[3]{*}{Fine-tuning Method} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Model}} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Metric}} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Iteration steps}} & \multicolumn{8}{c|}{Benchmarks}                   & \multicolumn{1}{c}{\multirow{2}[3]{*}{Avg Acc}} \\
+\cmidrule{5-12}          &       &       &       & PIQA  & HellaSwag & OpenbookQA & ARC-e & ARC-c & MMLU  & CMMLU & WinoGrande & \multicolumn{1}{c}{} \\
+   \midrule
+    \multirow{12}[23]{*}{LoRA} & \multirow{6}[11]{*}{Llama-3.1-8B-It} & \multirow{3}[5]{*}{Reverse-order} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.7002+0.0107} & \multicolumn{1}{c}{0.4010+0.0049} & \multicolumn{1}{c}{0.2940+0.0204} & \multicolumn{1}{c}{0.6170+0.0100} & \multicolumn{1}{c}{0.3985+0.0143} & \multicolumn{1}{c}{0.6342+0.0039} & \multicolumn{1}{c}{0.5449$\pm$0.0045} & \multicolumn{1}{c|}{0.6243$\pm$0.0136} & 0.5268 \\
+\cmidrule{4-13}          &       &       & 1:4:8 & 0.7176$\pm$0.0105 & 0.4538$\pm$0.0050 & 0.2920$\pm$0.0204 & 0.6705$\pm$0.0096 & 0.4121$\pm$0.0144 & 0.6374$\pm$0.0039 & 0.5439$\pm$0.0045 & 0.6369$\pm$0.0135 & 0.5455 \\
+\cmidrule{4-13}          &       &       & 1:1:8 & 0.7160$\pm$0.0105 & 0.4470$\pm$0.0050 & 0.2860$\pm$0.0202 & 0.6637$\pm$0.0097 & 0.4061$\pm$0.0144 & 0.6440$\pm$0.0039 & 0.5425$\pm$0.0045 & 0.6448$\pm$0.0135 & \textbf{0.5438} \\
+\cmidrule{3-13}          &       & \multirow{3}[6]{*}{Taylor} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.7138$\pm$0.0105} & \multicolumn{1}{c}{0.4964$\pm$0.0050} & \multicolumn{1}{c}{0.2740$\pm$0.0200} & \multicolumn{1}{c}{0.6848$\pm$0.0095} & \multicolumn{1}{c}{0.4181$\pm$0.0144} & \multicolumn{1}{c}{0.2861$\pm$0.0038} & \multicolumn{1}{c}{0.2504$\pm$0.0040} & \multicolumn{1}{c|}{0.7135$\pm$0.0127} & 0.4796 \\
+\cmidrule{4-13}          &       &       & 1:4:8 & 0.7149$\pm$0.0105 & 0.4991$\pm$0.0050 & 0.2480$\pm$0.0193 & 0.7071$\pm$0.0093 & 0.3951$\pm$0.0143 & 0.4676$\pm$0.0041 & 0.3480$\pm$0.0044 & 0.6709$\pm$0.0132 & \textbf{0.5063} \\
+\cmidrule{4-13}          &       &       & 1:1:8 & 0.6921$\pm$0.0108 & 0.4728$\pm$0.0050 & 0.2140$\pm$0.0184 & 0.6675$\pm$0.0097 & 0.3891$\pm$0.0142 & 0.4576$\pm$0.0041 & 0.3511$\pm$0.0044 & 0.6519$\pm$0.0134 & 0.4870 \\
+\cmidrule{2-13}          & \multirow{6}[12]{*}{Gemma2-2B-It} & \multirow{3}[6]{*}{Reverse-order} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.7029$\pm$0.0107} & \multicolumn{1}{c}{0.4529$\pm$0.0050} & \multicolumn{1}{c}{0.2660$\pm$0.0198} & \multicolumn{1}{c}{0.6343$\pm$0.0099} & \multicolumn{1}{c}{0.3763$\pm$0.0142} & \multicolumn{1}{c}{0.5261$\pm$0.0040} & \multicolumn{1}{c}{0.4117$\pm$0.0045} & \multicolumn{1}{c|}{0.6551$\pm$0.0134} & 0.5032 \\
+\cmidrule{4-13}          &       &       & 1:3:6 & 0.6953$\pm$0.0107 & 0.4523$\pm$0.0050 & 0.2900$\pm$0.0203 & 0.6397$\pm$0.0099 & 0.3729$\pm$0.0141 & 0.5418$\pm$0.0040 & 0.4013$\pm$0.0045 & 0.6496$\pm$0.0134 & \textbf{0.5054} \\
+\cmidrule{4-13}          &       &       & 1:1:6 & 0.7067$\pm$0.0106 & 0.4476$\pm$0.0050 & 0.2660$\pm$0.0198 & 0.6305$\pm$0.0099 & 0.3746$\pm$0.0141 & 0.5143$\pm$0.0040 & 0.4066$\pm$0.0045 & 0.6559$\pm$0.0134 & 0.5003 \\
+\cmidrule{3-13}          &       & \multirow{3}[6]{*}{Taylor} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.7002$\pm$0.0107} & \multicolumn{1}{c}{0.4541$\pm$0.0050} & \multicolumn{1}{c}{0.3020$\pm$0.0206} & \multicolumn{1}{c}{0.6359$\pm$0.0099} & \multicolumn{1}{c}{0.3695$\pm$0.0141} & \multicolumn{1}{c}{0.5431$\pm$0.0040} & \multicolumn{1}{c}{0.4048$\pm$0.0045} & \multicolumn{1}{c|}{0.6488$\pm$0.0134} & \textbf{0.5073} \\
+\cmidrule{4-13}          &       &       & 1:3:6 & 0.7057$\pm$0.0106 & 0.4473$\pm$0.0050 & 0.2380$\pm$0.0191 & 0.6553$\pm$0.0098 & 0.3490$\pm$0.0139 & 0.3697$\pm$0.0040 & 0.2884$\pm$0.0042 & 0.5927$\pm$0.0138 & 0.4558 \\
+\cmidrule{4-13}          &       &       & 1:1:6 & 0.7236$\pm$0.0104 & 0.4544$\pm$0.0050 & 0.2860$\pm$0.0202 & 0.6574$\pm$0.0097 & 0.3490$\pm$0.0139 & 0.4763$\pm$0.0041 & 0.3801$\pm$0.0045 & 0.6306$\pm$0.0136 & 0.4947 \\
+    \midrule
+    \multirow{4}[8]{*}{Partial-layer} & \multirow{4}[8]{*}{Llama-3.1-8B-It} & \multirow{2}[4]{*}{Reverse-order} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.7383$\pm$0.0103} & \multicolumn{1}{c}{0.5323$\pm$0.0050} & \multicolumn{1}{c}{0.3080$\pm$0.0207} & \multicolumn{1}{c}{0.7260$\pm$0.0092} & \multicolumn{1}{c}{0.4684$\pm$0.0146} & \multicolumn{1}{c}{0.6567$\pm$0.0038} & \multicolumn{1}{c}{0.5515$\pm$0.0045} & \multicolumn{1}{c|}{0.6646$\pm$0.0133} & 0.5807  \\
+\cmidrule{4-13}          &       &       & 1:1:8 & 0.7432$\pm$0.0102 & 0.5357$\pm$0.0050 & 0.2980$\pm$0.0205 & 0.7496$\pm$0.0089 & 0.4590$\pm$0.0146 & 0.6539$\pm$0.0038 & 0.5558$\pm$0.0045 & 0.6922$\pm$0.0130 & \textbf{0.5859} \\
+\cmidrule{3-13}          &       & \multirow{2}[4]{*}{Taylor} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.7345$\pm$0.0103} & \multicolumn{1}{c}{0.5290$\pm$0.0050} & \multicolumn{1}{c}{0.3020$\pm$0.0206} & \multicolumn{1}{c}{0.7399$\pm$0.0090} & \multicolumn{1}{c}{0.4360$\pm$0.0145} & \multicolumn{1}{c}{0.6277$\pm$0.0039} & \multicolumn{1}{c}{0.4763$\pm$0.0046} & \multicolumn{1}{c|}{0.7151$\pm$0.0127} & \textbf{0.5701} \\
+\cmidrule{4-13}          &       &       & 1:1:8 & 0.6300$\pm$0.0113 & 0.3553$\pm$0.0048 & 0.1760$\pm$0.0170 & 0.5177$\pm$0.0103 & 0.2756$\pm$0.0131 & 0.2611$\pm$0.0037 & 0.2557$\pm$0.0041 & 0.5312$\pm$0.0140 & 0.3753 \\
+    \bottomrule
+    \end{tabular}%
+}
+  \label{tab:iter vs oneshot 25}%
+\end{table}%
+
+\begin{table}[t]
+  \centering
+  \caption{The effect of number of calibration samples on LLM layer pruning. ``Avg Acc'' denotes the average accuracy calculated among eight datasets. It is worth noting that the layers removed when using 1, 5, and 10 calibration samples are the same, as are the layers removed when using 30 and 50 samples. Therefore, the same data is used in these cases. For more details, please refer to Table~\ref{tab:detailed data}.}
+  \resizebox{0.65\textwidth}{!}{
+    \begin{tabular}{c|c|cc|cc|cc}
+    \toprule
+    \multirow{2}[4]{*}{} & Verification & \multicolumn{2}{c|}{PPL on WikiText2} & \multicolumn{2}{c|}{PPL on PTB} & \multicolumn{2}{c}{Avg Acc} \\
+\cmidrule{2-8}          & Metric & BI    & Taylor & BI    & Taylor & BI    & Taylor \\
+    \midrule
+    \multirow{5}[2]{*}{Calibration Samples} & 1     & 51.06 & 65.43 & 90.97 & 94.35 & 0.40   & 0.36 \\
+          & 5     & 43.54 & 65.43 & 79.34 & 94.35 & 0.43  & 0.36 \\
+          & 10    & 53.53 & 65.43 & 101.64 & 94.35 & 0.41  & 0.36 \\
+          & 30    & 50.03 & 55.42 & 88.02 & 77.63 & 0.42  & 0.55 \\
+          & 50    & 59.73 & 55.42 & 103.19 & 77.63 & 0.41  & 0.55 \\
+    \bottomrule
+    \end{tabular}}
+  \label{tab:number of calibration samples}%
+\end{table}%
+
+\section{Sensitivity Analysis}
+\label{sec: Extensive experiments}
+In this section, we conduct sensitivity analyses on the number of calibration samples, the choice of SFT dataset and various pruning rates for LLM layer pruning.
+% In addition to the above experiments, we study the effect of the number of calibration samples and the choice of SFT dataset on LLM layer pruning.
+
+\textbf{The effect of number of calibration samples on LLM layer pruning.}
+It is worth noting that some data-driven layer pruning methods, such as BI and Taylor, rely upon calibration samples to generate layer activations. Therefore, we explore the effect of the number of calibration samples on pruning. Specifically, we calculate BI and Taylor metrics using 1, 5, 10, 30, and 50 calibration samples, prune 8 layers based on these metrics, finetune the pruned Llama-3.1-8B-Instruct models using LoRA, and evaluate their performance through lm-evaluation-harness package. For ease of comparison, we report the average accuracy on 8 datasets in the main text. For more details, see Table~\ref{tab:detailed data}. Besides, we report the model perplexity on the WikiText and Penn Treebank test set. As shown in Table~\ref{tab:number of calibration samples}, we observe that the pruned models, obtained using varying numbers of calibration samples, do affect the model complexity and zero-shot performance, which suggests that \textit{for data-driven pruning methods, performance stability should also be considered a key criterion when evaluating the quality of pruning technique.}
+
+
+% Table generated by Excel2LaTeX from sheet 'Sheet8'
+\begin{table}[t]
+  \centering
+  \caption{The effect of SFT datasets on LLM layer pruning. ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}.}
+  \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|cccccccc|c}
+    \toprule
+    \multicolumn{1}{c|}{\multirow{2}[4]{*}{Dataset}} & \multicolumn{8}{c|}{Benchmarks}                         & \multirow{2}[4]{*}{Avg Acc} \\
+\cmidrule{2-9}          & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & \multicolumn{1}{c|}{WinoGrande} &  \\
+    \midrule
+     Dolly-15k & \textbf{0.7709$\pm$0.0098} & \textbf{0.5541$\pm$0.0050} & 0.3000$\pm$0.0205 & \textbf{0.7424$\pm$0.0090} & \textbf{0.4838$\pm$0.0146} & \textbf{0.6753$\pm$0.0038} & \textbf{0.5522$\pm$0.0045} & \textbf{0.7032$\pm$0.0128} & \textbf{0.5977} \\
+    \midrule
+    Alpaca-cleaned & \multicolumn{1}{c}{0.7383$\pm$0.0103} & \multicolumn{1}{c}{0.5323$\pm$0.0050} & \multicolumn{1}{c}{\textbf{0.3080$\pm$0.0207}} & \multicolumn{1}{c}{0.7260$\pm$0.0092} & \multicolumn{1}{c}{0.4684$\pm$0.0146} & \multicolumn{1}{c}{0.6567$\pm$0.0038} & \multicolumn{1}{c}{0.5515$\pm$0.0045} & \multicolumn{1}{c|}{0.6646$\pm$0.0133} & 0.5807  \\
+    \midrule
+    MMLU  & 0.6012$\pm$0.0114 & 0.2714$\pm$0.0044 & 0.1700$\pm$0.0168 & 0.3430$\pm$0.0097 & 0.2457$\pm$0.0126 & 0.5888$\pm$0.0040 & 0.5266$\pm$0.0045 & 0.5856$\pm$0.0138 & 0.4165 \\
+    \bottomrule
+    \end{tabular}}
+  \label{tab:sft dataset}%
+\end{table}%
+
+% % Table generated by Excel2LaTeX from sheet 'Sheet8'
+% \begin{table}[t]
+%   \centering
+%   \caption{The effect of SFT datasets on LLM layer pruning. ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}.}
+%   \resizebox{1\textwidth}{!}{
+%     \begin{tabular}{c|cccccccc|c}
+%     \toprule
+%     \multicolumn{1}{c|}{\multirow{2}[4]{*}{Dataset}} & \multicolumn{8}{c|}{Benchmarks}             & \multirow{2}[4]{*}{Avg Acc} \\
+% \cmidrule{2-9}          & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & WinoGrande & \\
+%     \midrule
+%     Dolly-15k & \multicolumn{1}{c}{0.7002$\pm$0.0107} & \multicolumn{1}{c}{0.4797$\pm$0.0050} & \multicolumn{1}{c}{0.2680$\pm$0.0198} & \multicolumn{1}{c}{0.6658$\pm$0.0097} & \multicolumn{1}{c}{0.3925$\pm$0.0143} & \multicolumn{1}{c}{0.2780$\pm$0.0038} & \multicolumn{1}{c}{0.2524$\pm$0.0040} & \multicolumn{1}{c|}{\textbf{0.7159$\pm$0.0127}} &  0.4691 \\
+% \cmidrule{1-10}    Alpaca-cleaned & \textbf{0.7138$\pm$0.0105} & \textbf{0.4964$\pm$0.0050} & \textbf{0.2740$\pm$0.0200} & \textbf{0.6848$\pm$0.0095} & \textbf{0.4181$\pm$0.0144} & 0.2861$\pm$0.0038 & 0.2504$\pm$0.0040 & 0.7135$\pm$0.0127 & \textbf{0.4796} \\
+%     \midrule
+%     MMLU & \multicolumn{1}{c}{0.5729$\pm$0.0115} & \multicolumn{1}{c}{0.2753$\pm$0.0045} & \multicolumn{1}{c}{0.1500$\pm$0.0160} & \multicolumn{1}{c}{0.2942$\pm$0.0094} & \multicolumn{1}{c}{0.2457$\pm$0.0126} & \multicolumn{1}{c}{\textbf{0.3459$\pm$0.0040}} & \multicolumn{1}{c}{\textbf{0.3060$\pm$0.0043}} & \multicolumn{1}{c|}{0.4609$\pm$0.0140} &  0.3314 \\
+%     \bottomrule
+%     \end{tabular}}
+%   \label{tab:sft dataset}%
+% \end{table}%
+
+\begin{figure*}[t]
+    \centering
+    \begin{minipage}{0.49\textwidth}
+        \centering
+        \includegraphics[width=0.99\linewidth]{imgs/Reverse-order.pdf}
+    \end{minipage}%
+    \begin{minipage}{0.49\textwidth}
+        \centering
+        \includegraphics[width=0.99\linewidth]{imgs/Taylor.pdf}
+    \end{minipage}%
+    \caption{The effect of different pruning rates on LLM layer pruning.}
+    \label{fig:different pruning rates}
+\end{figure*}
+
+
+% \textbf{The effect of calibration data sources on LLM layer pruning.}
+% Although ~\citet{williams2024impact} have systematically verified the effect of calibration datasets on pruning, their focus are limited to semi-structured pruning methods, such as SparseGPT~\citep{frantar2023sparsegpt} and Wanda~\citep{sun2023simple}, while ignoring layer pruning methods. To fill this blank, in this paper, we explore the impact of calibration data sources on layer pruning techniques. \textcolor{red}{not finish}
+
+\textbf{The effect of SFT datasets on LLM layer pruning.} In the previous sections, we uniformly utilize Alpaca-cleaned~\citep{taori2023stanford} to fine-tune the pruned models. Herein, we aim to assess how fine-tuning a pruned model using different SFT datasets affects its performance. Specifically, we conduct experiments using the Reverse-order metric to remove 8 layers from the Llama-3.1-8B-Instruct and fine-tune the pruned model using \textit{lm\_head + last three layers} on MMLU (training set)~\citep{hendryckstest2021} and Dolly-15k~\citep{DatabricksBlog2023DollyV2}. We set the maximum sequence length to 512 for MMLU and 1024 for Dolly-15k. From Table~\ref{tab:sft dataset}, we observe that among these datasets, Dolly-15k achieves the best results, followed by Alpaca-cleaned. This demonstrates that \textit{fine-tuning with different SFT datasets has a significant impact on the performance of pruned models} and suggests further exploration of the most suitable datasets for fine-tuning pruned models.
+% Therefore, this paper utilizes it for fine-tuning. It is worth noting that when using MMLU as the SFT dataset, the model shows improved performance on MMLU specifically. This suggests that the model has specialized in the task styles of MMLU. However, this fine-tuning reduces the model’s generalization ability to other benchmarks, resulting in relatively poorer performance on more diverse tasks like PIQA, HellaSwag, etc.
+
+\textbf{The effect of different pruning rates on LLM layer pruning.} 
+% Aggressive pruning can significantly collapse a model, leading to poor task performance. Therefore, identifying the point at which model collapse occurs is crucial for determining the maximum applicable pruning rate. To this end, we investigate model performance across various pruning rates. Specifically, we conduct one-shot pruning on Llama-3.1-8B-Instruct using reverse-order and taylor metrics and evaluate their effects on the model's performance with LoRA. All hyperparameter settings remain consistent with those in Section~\ref{sec:Which metric is more suitable for Identification}. As shown in Figure~\ref{fig:different pruning rates}, we observe that as the number of pruned layers increases, the performance of the model on all datasets tends to decrease and eventually converges. \textcolor{red}{Both reverse-order and taylor metrics show model collapse around 16 pruned layers. Therefore, we set the pruning rate to 25\% (8 layers) and 50\% (16 layers) in Section~\ref{sec:Which metric is more suitable for Identification}. In comparison, the ``taylor model'' experiences collapse earlier, around the 14th to 18th layers, while the ``tail model'' shows collapse between the 16th and 20th layers. Besides, certain datasets, especially MMLU, CMMLU, and ARC-c, are highly sensitive to layer pruning and degrade faster than others. Further experimental results are provided in Figure \ref{fig:random pr}.}
+We investigate the impact of pruning the LLM at various pruning rates in Figure~\ref{fig:different pruning rates}. Specifically, we conduct one-shot pruning on Llama-3.1-8B-Instruct using reverse-order and taylor metrics and evaluate their effects on the model's performance with LoRA. All hyperparameter settings remain consistent with those in Section~\ref{sec:Which metric is more suitable for Identification}. As shown in Figure~\ref{fig:different pruning rates}, we observe that as the number of pruned layers increases, the performance of the model on all datasets tends to decrease and eventually converges.
+However, certain datasets, especially MMLU, CMMLU, and ARC-c, are highly sensitive to layer changes and degrade faster than others. Besides, after cutting off about 16 layers, the model was damaged, so we set the maximum pruning rate in the paper to 16 layers.
+
+
+
+% Table generated by Excel2LaTeX from sheet 'Sheet9'
+\begin{table}[t]
+  \centering
+  \caption{Performance of the Llama-3.1-6.3B-It models with respect to similarly-sized community models and state-of-the-art pruned models obtained through LLM layer pruning. All evaluations run by us. ``Avg Acc'' denotes the average accuracy calculated among eight datasets. "TTokens" denotes the training tokens. The best results are marked in \textbf{boldface}, and the sub-optimal ones are \underline{underlined}.}
+    \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|cccccccc|c}
+    \toprule
+    \multicolumn{1}{c|}{\multirow{2}[4]{*}{Baseline}} & \multicolumn{1}{c|}{\multirow{2}[4]{*}{\# Parameters (TTokens)}} & \multicolumn{8}{c|}{Benchmarks}                      & \multirow{2}[4]{*}{Avg Acc} \\
+\cmidrule{3-10}          &       & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & \multicolumn{1}{c|}{WinoGrande} &  \\
+    % \midrule
+    % \multicolumn{1}{c|}{ChatGLM-6B} &       &       &       &       &       &       &       &       &       &  \\
+    % \midrule
+    % \multicolumn{1}{c|}{Yi-1.5-6B} & \multicolumn{1}{c|}{6.06B (500B)} &    0.7862$\pm$0.0096   &     0.5666$\pm$0.0049  &   0.3140$\pm$0.0208    &    0.7694$\pm$0.0086   &    0.4693$\pm$0.0146   &   0.6273$\pm$0.0038    &    \underline{0.7031$\pm$0.0041}   &    0.7198$\pm$0.0126   & \underline{0.6195} \\
+    \midrule
+    Vicuna-7B-v1.5 &    6.74B (370M)  & \multicolumn{1}{c}{0.7720$\pm$0.0098} & \multicolumn{1}{c}{0.5642$\pm$0.0049} & \multicolumn{1}{c}{0.3300$\pm$0.0210} & \multicolumn{1}{c}{0.7555$\pm$0.0088} & \multicolumn{1}{c}{0.4326$\pm$0.0145} & \multicolumn{1}{c}{0.4858$\pm$0.0040} & \multicolumn{1}{c}{0.3518$\pm$0.0044} & \multicolumn{1}{c|}{0.6953$\pm$0.0129} & 0.5484 \\
+    \midrule
+    ChatGLM2-6B &    6.24B (1.4T)  & \multicolumn{1}{c}{0.5403$\pm$0.0116} & \multicolumn{1}{c}{0.2589$\pm$0.0044} & \multicolumn{1}{c}{0.1420$\pm$0.0156} & \multicolumn{1}{c}{0.2597$\pm$0.0090} & \multicolumn{1}{c}{0.2005$\pm$0.0117} & \multicolumn{1}{c}{0.2431$\pm$0.0036} & \multicolumn{1}{c}{0.2537$\pm$0.0040} & \multicolumn{1}{c|}{0.5288$\pm$0.0140} & 0.3034 \\
+    \midrule
+    Baichuan2-7B &   7.51B (2.6T)   & 0.7666$\pm$0.0099 & 0.5363$\pm$0.0050 & 0.3020$\pm$0.0206 & 0.7475$\pm$0.0089 & 0.4206$\pm$0.0144 & 0.5024$\pm$0.0040 & 0.5220$\pm$0.0045 & 0.6819$\pm$0.0131 & 0.5599 \\
+    \midrule
+    Qwen1.5-7B & 7.72B (18T) & \multicolumn{1}{c}{0.7845$\pm$0.0096} & \multicolumn{1}{c}{0.5785$\pm$0.0049} & \multicolumn{1}{c}{0.3160$\pm$0.0208} & \multicolumn{1}{c}{0.7125$\pm$0.0093} & \multicolumn{1}{c}{0.4053$\pm$0.0143} & \multicolumn{1}{c}{0.5967$\pm$0.0039} & \multicolumn{1}{c}{\textbf{0.7277$\pm$0.0039}} & \multicolumn{1}{c|}{0.6575$\pm$0.0133} & 0.5973 \\
+    \midrule
+    LLaMA3-8B & 8.03B (15T+)& \multicolumn{1}{c}{0.7965$\pm$0.0094} & \multicolumn{1}{c}{\underline{0.6014$\pm$0.0049}} & \multicolumn{1}{c}{\textbf{0.3480$\pm$0.0213}} & \multicolumn{1}{c}{0.8005$\pm$0.0082} & \multicolumn{1}{c}{0.4983$\pm$0.0146} & \multicolumn{1}{c}{0.6212$\pm$0.0038} & \multicolumn{1}{c}{0.4752$\pm$0.0045} & \multicolumn{1}{c|}{0.7332$\pm$0.0124} &  0.6093\\
+    \midrule
+    Gemma2-7B & 8.54B (6T) &   \textbf{0.8025$\pm$0.0093}   &   \textbf{0.6039$\pm$0.0049}    &    0.3300$\pm$0.0210   &     \underline{0.8110$\pm$0.0080}  &    \underline{0.5009$\pm$0.0146}   &    0.6143$\pm$0.0039   &   0.4430$\pm$0.0045    &    \textbf{0.7435$\pm$0.0123}   & 0.6061 \\
+    \midrule
+    Llama-3.1-8B-It & \multicolumn{1}{c|}{8.03B (15T+)} & \multicolumn{1}{c}{\underline{0.8003$\pm$0.0093}} & \multicolumn{1}{c}{0.5910$\pm$0.0049} & \multicolumn{1}{c}{\underline{0.3380$\pm$0.0212}} & \multicolumn{1}{c}{\textbf{0.8182$\pm$0.0079}} & \multicolumn{1}{c}{\textbf{0.5179$\pm$0.0146}} & \multicolumn{1}{c}{\textbf{0.6790$\pm$0.0038}} & \multicolumn{1}{c}{0.5552$\pm$0.0045} & \multicolumn{1}{c|}{\underline{0.7395$\pm$0.0123}} & \textbf{0.6299 }\\
+    \midrule
+    \midrule
+    ShortGPT (BI) & \multicolumn{1}{c|}{6.29B (12.74M)} & 0.7176$\pm$0.0105    &    0.4196$\pm$0.0049   &    0.2020$\pm$0.0180   &  0.6107$\pm$0.0100     &  0.2841$\pm$0.0132         &   0.2417$\pm$0.0036    &  0.2494$\pm$0.0040     &   0.5391$\pm$0.0140    & 0.4080 \\
+    \midrule
+    Shortened LLaMA (PPL) & \multicolumn{1}{c|}{6.29B (12.74M)} & 0.7628$\pm$0.0099     &   0.4931$\pm$0.0050    &    0.2640$\pm$0.0197   &    0.7290$\pm$0.0091   &    0.3805$\pm$0.0142   &   0.3367$\pm$0.0040    &  0.2724$\pm$0.0041     &     0.5793$\pm$0.0139           & 0.4772\\
+    \midrule
+    Shortened LLaMA (Taylor) & \multicolumn{1}{c|}{6.29B (12.74M)} & 0.7138$\pm$0.0105   &  0.4964$\pm$0.0050     &  0.2740$\pm$0.0200     &   0.6848$\pm$0.0095    &     0.4181$\pm$0.0144     &    0.2861$\pm$0.0038   &   0.2504$\pm$0.0040    &    0.7135$\pm$0.0127   &  0.4796\\
+    % \midrule
+    % SLEB & \multicolumn{1}{c|}{6.29B (12.74M)} & 0.7573$\pm$0.0100   &  0.4973$\pm$0.0050     &  0.2680$\pm$0.0198     &   0.6970$\pm$0.0094    &     0.3865$\pm$0.0142     &    0.4305$\pm$0.0041   &   0.3338$\pm$0.0044    &    0.6385$\pm$0.0135   &  \\
+    \midrule
+    \midrule
+   \cellcolor[rgb]{ .867,  .922,  .969} Llama-3.1-6.3B-It-Alpaca  & \cellcolor[rgb]{ .867,  .922,  .969} 6.29B (12.74M) & \cellcolor[rgb]{ .867,  .922,  .969} 0.7383$\pm$0.0103 &  \cellcolor[rgb]{ .867,  .922,  .969} 0.5323$\pm$0.0050 &  \cellcolor[rgb]{ .867,  .922,  .969}0.3080$\pm$0.0207 &  \cellcolor[rgb]{ .867,  .922,  .969}0.7260$\pm$0.0092 &  \cellcolor[rgb]{ .867,  .922,  .969}0.4684$\pm$0.0146 & \cellcolor[rgb]{ .867,  .922,  .969} 0.6567$\pm$0.0038 &  \cellcolor[rgb]{ .867,  .922,  .969}0.5515$\pm$0.0045 &  \cellcolor[rgb]{ .867,  .922,  .969} 0.6646$\pm$0.0133 &  \cellcolor[rgb]{ .867,  .922,  .969}0.5807 \\
+       \midrule
+   \cellcolor[rgb]{ .867,  .922,  .969} Llama-3.1-6.3B-It-Dolly  & \cellcolor[rgb]{ .867,  .922,  .969} 6.29B (14.96M) & \cellcolor[rgb]{ .867,  .922,  .969} 0.7709$\pm$0.0098 &  \cellcolor[rgb]{ .867,  .922,  .969} 0.5541$\pm$0.0050 &  \cellcolor[rgb]{ .867,  .922,  .969} 0.3000$\pm$0.0205 &  \cellcolor[rgb]{ .867,  .922,  .969} 0.7424$\pm$0.0090 &  \cellcolor[rgb]{ .867,  .922,  .969}0.4838$\pm$0.0146 & \cellcolor[rgb]{ .867,  .922,  .969} \underline{0.6753$\pm$0.0038} &  \cellcolor[rgb]{ .867,  .922,  .969}0.5522$\pm$0.0045 &  \cellcolor[rgb]{ .867,  .922,  .969}0.7032$\pm$0.0128 &  \cellcolor[rgb]{ .867,  .922,  .969}0.5977 \\
+    \bottomrule
+    \end{tabular}}
+  \label{tab:compared to sota}%
+  \vspace{-3mm}
+\end{table}%
+
+
+
+% Table generated by Excel2LaTeX from sheet 'Sheet6'
+\begin{table}[htbp]
+  \centering
+  \caption{The statistic of Llama-3.1-6.3B-It-Alpaca and Llama-3.1-6.3B-Dolly.}
+    \resizebox{.8\textwidth}{!}{\begin{tabular}{c|cccc}
+    \toprule
+    \multicolumn{1}{c|}{Model} & \multicolumn{1}{c}{ \# Params} & \multicolumn{1}{c}{\# MACs} & \multicolumn{1}{c}{Memory} & \multicolumn{1}{c}{Latency} \\
+    \midrule
+    % Llama-3.1-8B-It   &       &     256.99G  &    17329MiB   &  \\
+    Llama-3.1-6.3B-It-Alpaca, Llama-3.1-6.3B-Dolly  &  6.29B     &    368.65G   &    23984MiB   &  210.35s \\
+    \bottomrule
+    \end{tabular}}%
+  \label{tab:Statistics}%
+    \vspace{-3mm}
+\end{table}%
+
+
+
+\section{Obtaining the Best Pruned Models}
+In Section~\ref{sec:empirical exploration} and Section~\ref{sec: Extensive experiments}, we have gained some valuable non-trivial practices and insights on LLM layer pruning through systematic experiments. Herein, we use these practices and insights to obtain the \textbf{Llama-3.1-6.3B-It} model and compare its performance against multiple baselines: (1) the original Llama-3.1-8B-It model, (2) a set of similarly sized community models and (3) a set of pruned models obtained by state-of-the-art LLM layer pruning methods (all prune 8 layers, fine-tune on Alpaca-cleaned). 
+
+Specifically, Llama-3.1-6.3B-It is obtained by pruning 8 layers of Llama-3.1-8B-It using the reverse-order metric. Note that, in contrast to these community models trained from scratch on trillions of tokens (except for Vicuna-7B-v1.5), Llama-3.1-6.3B-It is fine-tuned solely on Alpaca-cleaned (12.74M tokens) and Dolly-15k (14.96M tokens). For ease of distinction, we refer to them as ``\textbf{Llama-3.1-6.3B-It-Alpaca}'' and ``\textbf{Llama-3.1-6.3B-It-Dolly}'', respectively. From Table~\ref{tab:compared to sota}, we find that both Llama-3.1-6.3B-It-Alpaca and Llama-3.1-6.3B-It-Dolly outperform ChatGLM2-6B~\citep{glm2024chatglm}, Vicuna-7B-v1.5~\citep{zheng2024judging} and Baichuan2-7B~\citep{baichuan2023baichuan2}, and partially exceed LLaMA3-8B~\citep{llama3modelcard}, Gemma2-7B~\citep{team2024gemma} (e.g., MMLU), while using significantly fewer training tokens. Notably, Llama-3.1-6.3B-It-Dolly also outperforms Qwen1.5-7B~\citep{qwen2}. Besides, we also compare our models to other pruned models obtained by various LLM layer pruning methods. Experimental results show that our models are nearly 19\% better than ShortGPT~\citep{men2024shortgpt} and 10\%+ better than Shortened LLaMA~\citep{kim2024shortened}. \Cref{tab:Statistics} presents the statistic of Llama-3.1-6.3B-It, including parameters, MACs, memory requirements and latency. Following \citet{ma2023llm}, the statistical evaluation is conducted in inference mode, where the model is fed a sentence consisting of 64 tokens. The latency is tested under the test set of WikiText2 on a single NVIDIA RTX A100 GPU. We also present the generation results of the Llama-3.1-6.3B-It-Alpaca, Llama-3.1-6.3B-It-Dolly and Llama-3.1-8B-It in Table~\ref{tab:Generated Examples_Llama-3.1-6.3B-It}.
+
+\vspace{-3mm}
+\section{Conclusion}
+In this paper, we revisit LLM layer pruning, focusing on pruning metrics, fine-tuning methods and pruning strategies. From these efforts, we have developed a practical list of best practices for LLM layer pruning. We use these practices and insights to guide the pruning of Llama-3.1-8B-Instruct and obtain Llama-3.1-6.3B-It-Alpaca and Llama-3.1-6.3B-It-Dolly. Our pruned models require fewer training tokens compared to training from scratch, yet still performing favorably against various popular community LLMs of similar size. We hope our work will help inform best practices for deploying LLMs in real-world applications.
+
+\textbf{Limitations and Future Work.} In Section~\ref{sec: Extensive experiments}, we find that SFT datasets do effect the performance of pruned models. Therefore, we will explore which SFT datasets are more suitable for fine-tuning pruned models in future work. Additionally, in this paper, we focus primarily on layer pruning due to the straightforward nature of pruning layers in LLMs, where the input and output dimensions are identical. However, we plan to further investigate weight pruning~\citep{sun2023simple,frantar2023sparsegpt} and width pruning~\citep{xia2023sheared,ma2023llmpruner} in future experiments.
+
+
+\section{Reproducibility Statement}
+The authors have made great efforts to ensure the reproducibility of the empirical results reported in this paper. Firstly, the experiment settings, evaluation metrics, and datasets were described in detail in Section~\ref{sec:Evaluation and Datasets}. Secondly, the code to reproduce the results is available at \url{https://github.com/yaolu-zjut/Navigation-LLM-layer-pruning}, and the optimal model weights can be found at at \url{https://huggingface.co/YaoLuzjut/Llama-3.1-6.3B-It-Alpaca} and \url{https://huggingface.co/YaoLuzjut/Llama-3.1-6.3B-It-Dolly}.
+
+\section{Ethics statement}
+In this paper, we carefully consider ethical concerns related to our research and ensure that all methodologies and experimental designs adhere to ethical standards. Our study focuses on layer pruning to enhance the efficiency of LLMs and reduce computational resource requirements, thereby promoting sustainable AI development. Furthermore, all models and datasets used in our research are sourced from publicly available and accessible origins, ensuring no infringement on intellectual property or personal privacy.
+
+
+\bibliography{iclr2025_conference}
+\bibliographystyle{iclr2025_conference}
+
+% \begin{thebibliography}{78}
+% \providecommand{\natexlab}[1]{#1}
+% \providecommand{\url}[1]{\texttt{#1}}
+% \expandafter\ifx\csname urlstyle\endcsname\relax
+%   \providecommand{\doi}[1]{doi: #1}\else
+%   \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+% \bibitem[Achiam et~al.(2023)Achiam, Adler, Agarwal, Ahmad, Akkaya, Aleman, Almeida, Altenschmidt, Altman, Anadkat, et~al.]{achiam2023gpt}
+% Josh Achiam, Steven Adler, Sandhini Agarwal, Lama Ahmad, Ilge Akkaya, Florencia~Leoni Aleman, Diogo Almeida, Janko Altenschmidt, Sam Altman, Shyamal Anadkat, et~al.
+% \newblock Gpt-4 technical report.
+% \newblock \emph{arXiv preprint arXiv:2303.08774}, 2023.
+
+% \bibitem[AI@Meta(2024)]{llama3modelcard}
+% AI@Meta.
+% \newblock Llama 3 model card.
+% \newblock 2024.
+% \newblock URL \url{https://github.com/meta-llama/llama3/blob/main/MODEL_CARD.md}.
+
+% \bibitem[Baichuan(2023)]{baichuan2023baichuan2}
+% Baichuan.
+% \newblock Baichuan 2: Open large-scale language models.
+% \newblock \emph{arXiv preprint arXiv:2309.10305}, 2023.
+% \newblock URL \url{https://arxiv.org/abs/2309.10305}.
+
+% \bibitem[Bisk et~al.(2020)Bisk, Zellers, Gao, Choi, et~al.]{bisk2020piqa}
+% Yonatan Bisk, Rowan Zellers, Jianfeng Gao, Yejin Choi, et~al.
+% \newblock Piqa: Reasoning about physical commonsense in natural language.
+% \newblock In \emph{Proceedings of the AAAI conference on artificial intelligence}, volume~34, pp.\  7432--7439, 2020.
+
+% \bibitem[Chen \& Zhao(2018)Chen and Zhao]{chen2018shallowing}
+% Shi Chen and Qi~Zhao.
+% \newblock Shallowing deep networks: Layer-wise pruning based on feature representations.
+% \newblock \emph{IEEE transactions on pattern analysis and machine intelligence}, 41\penalty0 (12):\penalty0 3048--3056, 2018.
+
+% \bibitem[Chen et~al.(2024)Chen, Hu, and Zhang]{chen2024compressing}
+% Xiaodong Chen, Yuxuan Hu, and Jing Zhang.
+% \newblock Compressing large language models by streamlining the unimportant layer.
+% \newblock \emph{arXiv preprint arXiv:2403.19135}, 2024.
+
+% \bibitem[Clark et~al.(2018)Clark, Cowhey, Etzioni, Khot, Sabharwal, Schoenick, and Tafjord]{clark2018think}
+% Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and Oyvind Tafjord.
+% \newblock Think you have solved question answering? try arc, the ai2 reasoning challenge.
+% \newblock \emph{arXiv preprint arXiv:1803.05457}, 2018.
+
+% \bibitem[Conover et~al.(2023)Conover, Hayes, Mathur, Xie, Wan, Shah, Ghodsi, Wendell, Zaharia, and Xin]{DatabricksBlog2023DollyV2}
+% Mike Conover, Matt Hayes, Ankit Mathur, Jianwei Xie, Jun Wan, Sam Shah, Ali Ghodsi, Patrick Wendell, Matei Zaharia, and Reynold Xin.
+% \newblock Free dolly: Introducing the world's first truly open instruction-tuned llm, 2023.
+% \newblock URL \url{https://www.databricks.com/blog/2023/04/12/dolly-first-open-commercially-viable-instruction-tuned-llm}.
+
+% \bibitem[Deng et~al.(2023)Deng, Bashlovkina, Han, Baumgartner, and Bendersky]{deng2023llms}
+% Xiang Deng, Vasilisa Bashlovkina, Feng Han, Simon Baumgartner, and Michael Bendersky.
+% \newblock Llms to the moon? reddit market sentiment analysis with large language models.
+% \newblock In \emph{Companion Proceedings of the ACM Web Conference 2023}, pp.\  1014--1019, 2023.
+
+% \bibitem[Dettmers et~al.(2024)Dettmers, Pagnoni, Holtzman, and Zettlemoyer]{dettmers2024qlora}
+% Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer.
+% \newblock Qlora: Efficient finetuning of quantized llms.
+% \newblock \emph{Advances in Neural Information Processing Systems}, 36, 2024.
+
+% \bibitem[Dosovitskiy et~al.(2021)Dosovitskiy, Beyer, Kolesnikov, Weissenborn, Zhai, Unterthiner, Dehghani, Minderer, Heigold, Gelly, Uszkoreit, and Houlsby]{dosovitskiy2021imageworth16x16words}
+% Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov, Dirk Weissenborn, Xiaohua Zhai, Thomas Unterthiner, Mostafa Dehghani, Matthias Minderer, Georg Heigold, Sylvain Gelly, Jakob Uszkoreit, and Neil Houlsby.
+% \newblock An image is worth 16x16 words: Transformers for image recognition at scale, 2021.
+% \newblock URL \url{https://arxiv.org/abs/2010.11929}.
+
+% \bibitem[Dubey et~al.(2024)Dubey, Jauhri, Pandey, Kadian, Al-Dahle, Letman, Mathur, Schelten, Yang, Fan, et~al.]{dubey2024llama}
+% Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Abhishek Kadian, Ahmad Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten, Amy Yang, Angela Fan, et~al.
+% \newblock The llama 3 herd of models.
+% \newblock \emph{arXiv preprint arXiv:2407.21783}, 2024.
+
+% \bibitem[Frantar \& Alistarh(2023)Frantar and Alistarh]{frantar2023sparsegpt}
+% Elias Frantar and Dan Alistarh.
+% \newblock Sparsegpt: Massive language models can be accurately pruned in one-shot.
+% \newblock In \emph{International Conference on Machine Learning}, pp.\  10323--10337. PMLR, 2023.
+
+% \bibitem[Gao et~al.(2023)Gao, Tow, Abbasi, Biderman, Black, DiPofi, Foster, Golding, Hsu, Le~Noac'h, Li, McDonell, Muennighoff, Ociepa, Phang, Reynolds, Schoelkopf, Skowron, Sutawika, Tang, Thite, Wang, Wang, and Zou]{eval-harness}
+% Leo Gao, Jonathan Tow, Baber Abbasi, Stella Biderman, Sid Black, Anthony DiPofi, Charles Foster, Laurence Golding, Jeffrey Hsu, Alain Le~Noac'h, Haonan Li, Kyle McDonell, Niklas Muennighoff, Chris Ociepa, Jason Phang, Laria Reynolds, Hailey Schoelkopf, Aviya Skowron, Lintang Sutawika, Eric Tang, Anish Thite, Ben Wang, Kevin Wang, and Andy Zou.
+% \newblock A framework for few-shot language model evaluation, 12 2023.
+% \newblock URL \url{https://zenodo.org/records/10256836}.
+
+% \bibitem[GLM et~al.(2024)GLM, Zeng, Xu, Wang, Zhang, Yin, Rojas, Feng, Zhao, Lai, Yu, Wang, Sun, Zhang, Cheng, Gui, Tang, Zhang, Li, Zhao, Wu, Zhong, Liu, Huang, Zhang, Zheng, Lu, Duan, Zhang, Cao, Yang, Tam, Zhao, Liu, Xia, Zhang, Gu, Lv, Liu, Liu, Yang, Song, Zhang, An, Xu, Niu, Yang, Li, Bai, Dong, Qi, Wang, Yang, Du, Hou, and Wang]{glm2024chatglm}
+% Team GLM, Aohan Zeng, Bin Xu, Bowen Wang, Chenhui Zhang, Da~Yin, Diego Rojas, Guanyu Feng, Hanlin Zhao, Hanyu Lai, Hao Yu, Hongning Wang, Jiadai Sun, Jiajie Zhang, Jiale Cheng, Jiayi Gui, Jie Tang, Jing Zhang, Juanzi Li, Lei Zhao, Lindong Wu, Lucen Zhong, Mingdao Liu, Minlie Huang, Peng Zhang, Qinkai Zheng, Rui Lu, Shuaiqi Duan, Shudan Zhang, Shulin Cao, Shuxun Yang, Weng~Lam Tam, Wenyi Zhao, Xiao Liu, Xiao Xia, Xiaohan Zhang, Xiaotao Gu, Xin Lv, Xinghan Liu, Xinyi Liu, Xinyue Yang, Xixuan Song, Xunkai Zhang, Yifan An, Yifan Xu, Yilin Niu, Yuantao Yang, Yueyan Li, Yushi Bai, Yuxiao Dong, Zehan Qi, Zhaoyu Wang, Zhen Yang, Zhengxiao Du, Zhenyu Hou, and Zihan Wang.
+% \newblock Chatglm: A family of large language models from glm-130b to glm-4 all tools, 2024.
+
+% \bibitem[Gu et~al.(2024)Gu, Dong, Wei, and Huang]{gu2024minillm}
+% Yuxian Gu, Li~Dong, Furu Wei, and Minlie Huang.
+% \newblock Minillm: Knowledge distillation of large language models.
+% \newblock In \emph{The Twelfth International Conference on Learning Representations}, 2024.
+
+% \bibitem[Guenter \& Sideris(2024)Guenter and Sideris]{guenter2024concurrent}
+% Valentin Frank~Ingmar Guenter and Athanasios Sideris.
+% \newblock Concurrent training and layer pruning of deep neural networks.
+% \newblock \emph{arXiv preprint arXiv:2406.04549}, 2024.
+
+% \bibitem[He et~al.(2015)He, Zhang, Ren, and Sun]{he2015deepresiduallearningimage}
+% Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun.
+% \newblock Deep residual learning for image recognition, 2015.
+% \newblock URL \url{https://arxiv.org/abs/1512.03385}.
+
+% \bibitem[He \& Xiao(2023)He and Xiao]{he2023structured}
+% Yang He and Lingao Xiao.
+% \newblock Structured pruning for deep convolutional neural networks: A survey.
+% \newblock \emph{IEEE transactions on pattern analysis and machine intelligence}, 2023.
+
+% \bibitem[Hendrycks et~al.(2021)Hendrycks, Burns, Basart, Zou, Mazeika, Song, and Steinhardt]{hendryckstest2021}
+% Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Steinhardt.
+% \newblock Measuring massive multitask language understanding.
+% \newblock \emph{Proceedings of the International Conference on Learning Representations (ICLR)}, 2021.
+
+% \bibitem[Hinton(2015)]{hinton2015distilling}
+% Geoffrey Hinton.
+% \newblock Distilling the knowledge in a neural network.
+% \newblock \emph{arXiv preprint arXiv:1503.02531}, 2015.
+
+% \bibitem[Hu et~al.(2021)Hu, Shen, Wallis, Allen-Zhu, Li, Wang, Wang, and Chen]{hu2021lora}
+% Edward~J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu~Wang, and Weizhu Chen.
+% \newblock Lora: Low-rank adaptation of large language models.
+% \newblock \emph{arXiv preprint arXiv:2106.09685}, 2021.
+
+% \bibitem[Jaiswal et~al.(2023)Jaiswal, Gan, Du, Zhang, Wang, and Yang]{jaiswal2023compressing}
+% Ajay Jaiswal, Zhe Gan, Xianzhi Du, Bowen Zhang, Zhangyang Wang, and Yinfei Yang.
+% \newblock Compressing llms: The truth is rarely pure and never simple.
+% \newblock \emph{arXiv preprint arXiv:2310.01382}, 2023.
+
+% \bibitem[Khan \& Fang(2023)Khan and Fang]{khan2023revisiting}
+% Muhammad~Osama Khan and Yi~Fang.
+% \newblock Revisiting fine-tuning strategies for self-supervised medical imaging analysis.
+% \newblock \emph{arXiv preprint arXiv:2307.10915}, 2023.
+
+% \bibitem[Kim et~al.(2024)Kim, Kim, Kim, Castells, Choi, Shin, and Song]{kim2024shortened}
+% Bo-Kyeong Kim, Geonmin Kim, Tae-Ho Kim, Thibault Castells, Shinkook Choi, Junho Shin, and Hyoung-Kyu Song.
+% \newblock Shortened llama: A simple depth pruning for large language models.
+% \newblock \emph{arXiv preprint arXiv:2402.02834}, 2024.
+
+% \bibitem[Lee et~al.(2024)Lee, Lee, and Sim]{lee2024tender}
+% Jungi Lee, Wonbeom Lee, and Jaewoong Sim.
+% \newblock Tender: Accelerating large language models via tensor decomposition and runtime requantization.
+% \newblock \emph{arXiv preprint arXiv:2406.12930}, 2024.
+
+% \bibitem[Li et~al.(2016)Li, Kadav, Durdanovic, Samet, and Graf]{li2016pruning}
+% Hao Li, Asim Kadav, Igor Durdanovic, Hanan Samet, and Hans~Peter Graf.
+% \newblock Pruning filters for efficient convnets.
+% \newblock \emph{arXiv preprint arXiv:1608.08710}, 2016.
+
+% \bibitem[Li et~al.(2023)Li, Zhang, Koto, Yang, Zhao, Gong, Duan, and Baldwin]{li2023cmmlu}
+% Haonan Li, Yixuan Zhang, Fajri Koto, Yifei Yang, Hai Zhao, Yeyun Gong, Nan Duan, and Timothy Baldwin.
+% \newblock Cmmlu: Measuring massive multitask language understanding in chinese.
+% \newblock \emph{arXiv preprint arXiv:2306.09212}, 2023.
+
+% \bibitem[Lin et~al.(2024)Lin, Tang, Tang, Yang, Chen, Wang, Xiao, Dang, Gan, and Han]{lin2024awq}
+% Ji~Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han.
+% \newblock Awq: Activation-aware weight quantization for on-device llm compression and acceleration.
+% \newblock \emph{Proceedings of Machine Learning and Systems}, 6:\penalty0 87--100, 2024.
+
+% \bibitem[Liu et~al.(2024{\natexlab{a}})Liu, Wang, Kang, Qing, Zhao, Sun, Kuang, and Wu]{liu2024more}
+% Chengyuan Liu, Shihang Wang, Yangyang Kang, Lizhi Qing, Fubang Zhao, Changlong Sun, Kun Kuang, and Fei Wu.
+% \newblock More than catastrophic forgetting: Integrating general capabilities for domain-specific llms.
+% \newblock \emph{arXiv preprint arXiv:2405.17830}, 2024{\natexlab{a}}.
+
+% \bibitem[Liu et~al.(2024{\natexlab{b}})Liu, Qin, Wang, Yang, Wang, Rong, Liu, Hao, Chen, Fan, et~al.]{liu2024pruning}
+% Deyuan Liu, Zhanyue Qin, Hairu Wang, Zhao Yang, Zecheng Wang, Fangying Rong, Qingbin Liu, Yanchao Hao, Xi~Chen, Cunhang Fan, et~al.
+% \newblock Pruning via merging: Compressing llms via manifold alignment based layer merging.
+% \newblock \emph{arXiv preprint arXiv:2406.16330}, 2024{\natexlab{b}}.
+
+% \bibitem[Liu et~al.(2024{\natexlab{c}})Liu, Zeng, Li, Yan, Fu, Mei, and Chen]{liu2024foldgpt}
+% Songwei Liu, Chao Zeng, Lianqiang Li, Chenqian Yan, Lean Fu, Xing Mei, and Fangmin Chen.
+% \newblock Foldgpt: Simple and effective large language model compression scheme.
+% \newblock \emph{arXiv preprint arXiv:2407.00928}, 2024{\natexlab{c}}.
+
+% \bibitem[Liu et~al.(2021)Liu, Lin, Cao, Hu, Wei, Zhang, Lin, and Guo]{liu2021swintransformerhierarchicalvision}
+% Ze~Liu, Yutong Lin, Yue Cao, Han Hu, Yixuan Wei, Zheng Zhang, Stephen Lin, and Baining Guo.
+% \newblock Swin transformer: Hierarchical vision transformer using shifted windows, 2021.
+% \newblock URL \url{https://arxiv.org/abs/2103.14030}.
+
+% \bibitem[Liu et~al.(2023)Liu, Oguz, Zhao, Chang, Stock, Mehdad, Shi, Krishnamoorthi, and Chandra]{liu2023llm}
+% Zechun Liu, Barlas Oguz, Changsheng Zhao, Ernie Chang, Pierre Stock, Yashar Mehdad, Yangyang Shi, Raghuraman Krishnamoorthi, and Vikas Chandra.
+% \newblock Llm-qat: Data-free quantization aware training for large language models.
+% \newblock \emph{arXiv preprint arXiv:2305.17888}, 2023.
+
+% \bibitem[Lu et~al.(2022)Lu, Yang, Zhang, Chen, Chen, Xuan, Wang, and Yang]{lu2022understanding}
+% Yao Lu, Wen Yang, Yunzhe Zhang, Zuohui Chen, Jinyin Chen, Qi~Xuan, Zhen Wang, and Xiaoniu Yang.
+% \newblock Understanding the dynamics of dnns using graph modularity.
+% \newblock In \emph{European Conference on Computer Vision}, pp.\  225--242. Springer, 2022.
+
+% \bibitem[Ma et~al.(2023{\natexlab{a}})Ma, Fang, and Wang]{ma2023llm}
+% Xinyin Ma, Gongfan Fang, and Xinchao Wang.
+% \newblock Llm-pruner: On the structural pruning of large language models.
+% \newblock \emph{Advances in neural information processing systems}, 36:\penalty0 21702--21720, 2023{\natexlab{a}}.
+
+% \bibitem[Ma et~al.(2023{\natexlab{b}})Ma, Fang, and Wang]{ma2023llmpruner}
+% Xinyin Ma, Gongfan Fang, and Xinchao Wang.
+% \newblock Llm-pruner: On the structural pruning of large language models.
+% \newblock In \emph{Advances in Neural Information Processing Systems}, 2023{\natexlab{b}}.
+
+% \bibitem[Mao et~al.(2024)Mao, Ge, Fan, Xu, Mi, Hu, and Gao]{mao2024survey}
+% Yuren Mao, Yuhang Ge, Yijiang Fan, Wenyi Xu, Yu~Mi, Zhonghao Hu, and Yunjun Gao.
+% \newblock A survey on lora of large language models.
+% \newblock \emph{arXiv preprint arXiv:2407.11046}, 2024.
+
+% \bibitem[Marcus et~al.(1993)Marcus, Santorini, and Marcinkiewicz]{marcus1993building}
+% Mitch Marcus, Beatrice Santorini, and Mary~Ann Marcinkiewicz.
+% \newblock Building a large annotated corpus of english: The penn treebank.
+% \newblock \emph{Computational linguistics}, 19\penalty0 (2):\penalty0 313--330, 1993.
+
+% \bibitem[Men et~al.(2024)Men, Xu, Zhang, Wang, Lin, Lu, Han, and Chen]{men2024shortgpt}
+% Xin Men, Mingyu Xu, Qingyu Zhang, Bingning Wang, Hongyu Lin, Yaojie Lu, Xianpei Han, and Weipeng Chen.
+% \newblock Shortgpt: Layers in large language models are more redundant than you expect.
+% \newblock \emph{arXiv preprint arXiv:2403.03853}, 2024.
+
+% \bibitem[Meng et~al.(2024)Meng, Wang, and Zhang]{meng2024pissaprincipalsingularvalues}
+% Fanxu Meng, Zhaohui Wang, and Muhan Zhang.
+% \newblock Pissa: Principal singular values and singular vectors adaptation of large language models, 2024.
+% \newblock URL \url{https://arxiv.org/abs/2404.02948}.
+
+% \bibitem[Merity et~al.(2016)Merity, Xiong, Bradbury, and Socher]{merity2016pointer}
+% Stephen Merity, Caiming Xiong, James Bradbury, and Richard Socher.
+% \newblock Pointer sentinel mixture models.
+% \newblock \emph{arXiv preprint arXiv:1609.07843}, 2016.
+
+% \bibitem[Mihaylov et~al.(2018)Mihaylov, Clark, Khot, and Sabharwal]{mihaylov2018can}
+% Todor Mihaylov, Peter Clark, Tushar Khot, and Ashish Sabharwal.
+% \newblock Can a suit of armor conduct electricity? a new dataset for open book question answering.
+% \newblock \emph{arXiv preprint arXiv:1809.02789}, 2018.
+
+% \bibitem[Muralidharan et~al.(2024)Muralidharan, Sreenivas, Joshi, Chochowski, Patwary, Shoeybi, Catanzaro, Kautz, and Molchanov]{muralidharan2024compact}
+% Saurav Muralidharan, Sharath~Turuvekere Sreenivas, Raviraj Joshi, Marcin Chochowski, Mostofa Patwary, Mohammad Shoeybi, Bryan Catanzaro, Jan Kautz, and Pavlo Molchanov.
+% \newblock Compact language models via pruning and knowledge distillation.
+% \newblock \emph{arXiv preprint arXiv:2407.14679}, 2024.
+
+% \bibitem[Ngesthi et~al.(2021)Ngesthi, Setyawan, and Timotius]{ngesthi2021effect}
+% Stephany~Octaviani Ngesthi, Iwan Setyawan, and Ivanna~K Timotius.
+% \newblock The effect of partial fine tuning on alexnet for skin lesions classification.
+% \newblock In \emph{2021 13th International Conference on Information Technology and Electrical Engineering (ICITEE)}, pp.\  147--152. IEEE, 2021.
+
+% \bibitem[Peng \& Wang(2020)Peng and Wang]{peng2020fine}
+% Peng Peng and Jiugen Wang.
+% \newblock How to fine-tune deep neural networks in few-shot learning?
+% \newblock \emph{arXiv preprint arXiv:2012.00204}, 2020.
+
+% \bibitem[Press \& Wolf(2016)Press and Wolf]{press2016using}
+% Ofir Press and Lior Wolf.
+% \newblock Using the output embedding to improve language models.
+% \newblock \emph{arXiv preprint arXiv:1608.05859}, 2016.
+
+% \bibitem[Saha et~al.(2023)Saha, Srivastava, and Pilanci]{saha2023matrix}
+% Rajarshi Saha, Varun Srivastava, and Mert Pilanci.
+% \newblock Matrix compression via randomized low rank and low precision factorization.
+% \newblock \emph{Advances in Neural Information Processing Systems}, 36, 2023.
+
+% \bibitem[Sakaguchi et~al.(2021)Sakaguchi, Bras, Bhagavatula, and Choi]{sakaguchi2021winogrande}
+% Keisuke Sakaguchi, Ronan~Le Bras, Chandra Bhagavatula, and Yejin Choi.
+% \newblock Winogrande: An adversarial winograd schema challenge at scale.
+% \newblock \emph{Communications of the ACM}, 64\penalty0 (9):\penalty0 99--106, 2021.
+
+% \bibitem[Shah et~al.(2024)Shah, Bikshandi, Zhang, Thakkar, Ramani, and Dao]{shah2024flashattention}
+% Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao.
+% \newblock Flashattention-3: Fast and accurate attention with asynchrony and low-precision.
+% \newblock \emph{arXiv preprint arXiv:2407.08608}, 2024.
+
+% \bibitem[Shen et~al.(2021)Shen, Liu, Qin, Savvides, and Cheng]{shen2021partial}
+% Zhiqiang Shen, Zechun Liu, Jie Qin, Marios Savvides, and Kwang-Ting Cheng.
+% \newblock Partial is better than all: Revisiting fine-tuning strategy for few-shot learning.
+% \newblock In \emph{Proceedings of the AAAI conference on artificial intelligence}, volume~35, pp.\  9594--9602, 2021.
+
+% \bibitem[Siddiqui et~al.(2024)Siddiqui, Dong, Heinrich, Breuel, Kautz, Krueger, and Molchanov]{siddiqui2024deeper}
+% Shoaib~Ahmed Siddiqui, Xin Dong, Greg Heinrich, Thomas Breuel, Jan Kautz, David Krueger, and Pavlo Molchanov.
+% \newblock A deeper look at depth pruning of llms.
+% \newblock \emph{arXiv preprint arXiv:2407.16286}, 2024.
+
+% \bibitem[Simonyan \& Zisserman(2015)Simonyan and Zisserman]{simonyan2015deepconvolutionalnetworkslargescale}
+% Karen Simonyan and Andrew Zisserman.
+% \newblock Very deep convolutional networks for large-scale image recognition, 2015.
+% \newblock URL \url{https://arxiv.org/abs/1409.1556}.
+
+% \bibitem[Sun et~al.(2023)Sun, Liu, Bair, and Kolter]{sun2023simple}
+% Mingjie Sun, Zhuang Liu, Anna Bair, and J~Zico Kolter.
+% \newblock A simple and effective pruning approach for large language models.
+% \newblock \emph{arXiv preprint arXiv:2306.11695}, 2023.
+
+% \bibitem[Szegedy et~al.(2014)Szegedy, Liu, Jia, Sermanet, Reed, Anguelov, Erhan, Vanhoucke, and Rabinovich]{szegedy2014goingdeeperconvolutions}
+% Christian Szegedy, Wei Liu, Yangqing Jia, Pierre Sermanet, Scott Reed, Dragomir Anguelov, Dumitru Erhan, Vincent Vanhoucke, and Andrew Rabinovich.
+% \newblock Going deeper with convolutions, 2014.
+% \newblock URL \url{https://arxiv.org/abs/1409.4842}.
+
+% \bibitem[Tan \& Motani(2020)Tan and Motani]{tan2020dropnet}
+% Chong Min~John Tan and Mehul Motani.
+% \newblock Dropnet: Reducing neural network complexity via iterative pruning.
+% \newblock In \emph{International Conference on Machine Learning}, pp.\  9356--9366. PMLR, 2020.
+
+% \bibitem[Tang et~al.(2023)Tang, Lu, and Xuan]{tang2023sr}
+% Hui Tang, Yao Lu, and Qi~Xuan.
+% \newblock Sr-init: An interpretable layer pruning method.
+% \newblock In \emph{ICASSP 2023-2023 IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP)}, pp.\  1--5. IEEE, 2023.
+
+% \bibitem[Taori et~al.(2023)Taori, Gulrajani, Zhang, Dubois, Li, Guestrin, Liang, and Hashimoto]{taori2023stanford}
+% Rohan Taori, Ishaan Gulrajani, Tianyi Zhang, Yann Dubois, Xuechen Li, Carlos Guestrin, Percy Liang, and Tatsunori~B Hashimoto.
+% \newblock Stanford alpaca: An instruction-following llama model, 2023.
+
+% \bibitem[Team(2024)]{gemma_2024}
+% Gemma Team.
+% \newblock Gemma.
+% \newblock 2024.
+% \newblock \doi{10.34740/KAGGLE/M/3301}.
+% \newblock URL \url{https://www.kaggle.com/m/3301}.
+
+% \bibitem[Team et~al.(2024)Team, Mesnard, Hardin, Dadashi, Bhupatiraju, Pathak, Sifre, Rivi{\`e}re, Kale, Love, et~al.]{team2024gemma}
+% Gemma Team, Thomas Mesnard, Cassidy Hardin, Robert Dadashi, Surya Bhupatiraju, Shreya Pathak, Laurent Sifre, Morgane Rivi{\`e}re, Mihir~Sanjay Kale, Juliette Love, et~al.
+% \newblock Gemma: Open models based on gemini research and technology.
+% \newblock \emph{arXiv preprint arXiv:2403.08295}, 2024.
+
+% \bibitem[Tishby et~al.(2000)Tishby, Pereira, and Bialek]{tishby2000information}
+% Naftali Tishby, Fernando~C Pereira, and William Bialek.
+% \newblock The information bottleneck method.
+% \newblock \emph{arXiv preprint physics/0004057}, 2000.
+
+% \bibitem[Touvron et~al.(2023)Touvron, Lavril, Izacard, Martinet, Lachaux, Lacroix, Rozi{\`e}re, Goyal, Hambro, Azhar, et~al.]{touvron2023llama}
+% Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne Lachaux, Timoth{\'e}e Lacroix, Baptiste Rozi{\`e}re, Naman Goyal, Eric Hambro, Faisal Azhar, et~al.
+% \newblock Llama: Open and efficient foundation language models.
+% \newblock \emph{arXiv preprint arXiv:2302.13971}, 2023.
+
+% \bibitem[Wang et~al.(2023)Wang, Lyu, Ji, Zhang, Yu, Shi, and Tu]{wang2023document}
+% Longyue Wang, Chenyang Lyu, Tianbo Ji, Zhirui Zhang, Dian Yu, Shuming Shi, and Zhaopeng Tu.
+% \newblock Document-level machine translation with large language models.
+% \newblock \emph{arXiv preprint arXiv:2304.02210}, 2023.
+
+% \bibitem[Wang et~al.(2019)Wang, Zhao, Chen, Hu, Cai, and Liu]{wang2019dbp}
+% Wenxiao Wang, Shuai Zhao, Minghao Chen, Jinming Hu, Deng Cai, and Haifeng Liu.
+% \newblock Dbp: Discrimination based block-level pruning for deep model acceleration.
+% \newblock \emph{arXiv preprint arXiv:1912.10178}, 2019.
+
+% \bibitem[Williams \& Aletras(2024)Williams and Aletras]{williams2024impact}
+% Miles Williams and Nikolaos Aletras.
+% \newblock On the impact of calibration data in post-training quantization and pruning.
+% \newblock In \emph{Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers)}, pp.\  10100--10118, 2024.
+
+% \bibitem[Xia et~al.(2023)Xia, Gao, Zeng, and Chen]{xia2023sheared}
+% Mengzhou Xia, Tianyu Gao, Zhiyuan Zeng, and Danqi Chen.
+% \newblock Sheared llama: Accelerating language model pre-training via structured pruning.
+% \newblock \emph{arXiv preprint arXiv:2310.06694}, 2023.
+
+% \bibitem[Xu et~al.(2024)Xu, Li, Tao, Shen, Cheng, Li, Xu, Tao, and Zhou]{xu2024survey}
+% Xiaohan Xu, Ming Li, Chongyang Tao, Tao Shen, Reynold Cheng, Jinyang Li, Can Xu, Dacheng Tao, and Tianyi Zhou.
+% \newblock A survey on knowledge distillation of large language models.
+% \newblock \emph{arXiv preprint arXiv:2402.13116}, 2024.
+
+% \bibitem[Yang et~al.(2024{\natexlab{a}})Yang, Yang, Hui, Zheng, Yu, Zhou, Li, Li, Liu, Huang, Dong, Wei, Lin, Tang, Wang, Yang, Tu, Zhang, Ma, Xu, Zhou, Bai, He, Lin, Dang, Lu, Chen, Yang, Li, Xue, Ni, Zhang, Wang, Peng, Men, Gao, Lin, Wang, Bai, Tan, Zhu, Li, Liu, Ge, Deng, Zhou, Ren, Zhang, Wei, Ren, Fan, Yao, Zhang, Wan, Chu, Liu, Cui, Zhang, and Fan]{qwen2}
+% An~Yang, Baosong Yang, Binyuan Hui, Bo~Zheng, Bowen Yu, Chang Zhou, Chengpeng Li, Chengyuan Li, Dayiheng Liu, Fei Huang, Guanting Dong, Haoran Wei, Huan Lin, Jialong Tang, Jialin Wang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Ma, Jin Xu, Jingren Zhou, Jinze Bai, Jinzheng He, Junyang Lin, Kai Dang, Keming Lu, Keqin Chen, Kexin Yang, Mei Li, Mingfeng Xue, Na~Ni, Pei Zhang, Peng Wang, Ru~Peng, Rui Men, Ruize Gao, Runji Lin, Shijie Wang, Shuai Bai, Sinan Tan, Tianhang Zhu, Tianhao Li, Tianyu Liu, Wenbin Ge, Xiaodong Deng, Xiaohuan Zhou, Xingzhang Ren, Xinyu Zhang, Xipin Wei, Xuancheng Ren, Yang Fan, Yang Yao, Yichang Zhang, Yu~Wan, Yunfei Chu, Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zhihao Fan.
+% \newblock Qwen2 technical report.
+% \newblock \emph{arXiv preprint arXiv:2407.10671}, 2024{\natexlab{a}}.
+
+% \bibitem[Yang et~al.(2024{\natexlab{b}})Yang, Cao, and Zhao]{yang2024laco}
+% Yifei Yang, Zouying Cao, and Hai Zhao.
+% \newblock Laco: Large language model pruning via layer collapse.
+% \newblock \emph{arXiv preprint arXiv:2402.11187}, 2024{\natexlab{b}}.
+
+% \bibitem[Zellers et~al.(2019)Zellers, Holtzman, Bisk, Farhadi, and Choi]{zellers2019hellaswag}
+% Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin Choi.
+% \newblock Hellaswag: Can a machine really finish your sentence?
+% \newblock \emph{arXiv preprint arXiv:1905.07830}, 2019.
+
+% \bibitem[Zhai et~al.(2024)Zhai, Tong, Li, Cai, Qu, Lee, and Ma]{zhai2024investigating}
+% Yuexiang Zhai, Shengbang Tong, Xiao Li, Mu~Cai, Qing Qu, Yong~Jae Lee, and Yi~Ma.
+% \newblock Investigating the catastrophic forgetting in multimodal large language model fine-tuning.
+% \newblock In \emph{Conference on Parsimony and Learning}, pp.\  202--227. PMLR, 2024.
+
+% \bibitem[Zhang et~al.(2023{\natexlab{a}})Zhang, Haddow, and Birch]{zhang2023prompting}
+% Biao Zhang, Barry Haddow, and Alexandra Birch.
+% \newblock Prompting large language model for machine translation: A case study.
+% \newblock In \emph{International Conference on Machine Learning}, pp.\  41092--41110. PMLR, 2023{\natexlab{a}}.
+
+% \bibitem[Zhang et~al.(2023{\natexlab{b}})Zhang, Yang, Zhou, Ali~Babar, and Liu]{zhang2023enhancing}
+% Boyu Zhang, Hongyang Yang, Tianyu Zhou, Muhammad Ali~Babar, and Xiao-Yang Liu.
+% \newblock Enhancing financial sentiment analysis via retrieval augmented large language models.
+% \newblock In \emph{Proceedings of the fourth ACM international conference on AI in finance}, pp.\  349--356, 2023{\natexlab{b}}.
+
+% \bibitem[Zhao et~al.(2024{\natexlab{a}})Zhao, Zhang, Chen, Wang, Anandkumar, and Tian]{zhao2024galore}
+% Jiawei Zhao, Zhenyu Zhang, Beidi Chen, Zhangyang Wang, Anima Anandkumar, and Yuandong Tian.
+% \newblock Galore: Memory-efficient llm training by gradient low-rank projection.
+% \newblock \emph{arXiv preprint arXiv:2403.03507}, 2024{\natexlab{a}}.
+
+% \bibitem[Zhao et~al.(2024{\natexlab{b}})Zhao, Zhang, Chen, Wang, Anandkumar, and Tian]{zhao2024galorememoryefficientllmtraining}
+% Jiawei Zhao, Zhenyu Zhang, Beidi Chen, Zhangyang Wang, Anima Anandkumar, and Yuandong Tian.
+% \newblock Galore: Memory-efficient llm training by gradient low-rank projection, 2024{\natexlab{b}}.
+% \newblock URL \url{https://arxiv.org/abs/2403.03507}.
+
+% \bibitem[Zheng et~al.(2024)Zheng, Chiang, Sheng, Zhuang, Wu, Zhuang, Lin, Li, Li, Xing, et~al.]{zheng2024judging}
+% Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi~Lin, Zhuohan Li, Dacheng Li, Eric Xing, et~al.
+% \newblock Judging llm-as-a-judge with mt-bench and chatbot arena.
+% \newblock \emph{Advances in Neural Information Processing Systems}, 36, 2024.
+
+% \bibitem[Zhong et~al.(2024)Zhong, Wan, Chen, Quan, and Li]{zhong2024blockpruner}
+% Longguang Zhong, Fanqi Wan, Ruijun Chen, Xiaojun Quan, and Liangzhi Li.
+% \newblock Blockpruner: Fine-grained pruning for large language models.
+% \newblock \emph{arXiv preprint arXiv:2406.10594}, 2024.
+
+% \bibitem[Zhu et~al.(2015)Zhu, Kiros, Zemel, Salakhutdinov, Urtasun, Torralba, and Fidler]{zhu2015aligning}
+% Yukun Zhu, Ryan Kiros, Rich Zemel, Ruslan Salakhutdinov, Raquel Urtasun, Antonio Torralba, and Sanja Fidler.
+% \newblock Aligning books and movies: Towards story-like visual explanations by watching movies and reading books.
+% \newblock In \emph{Proceedings of the IEEE international conference on computer vision}, pp.\  19--27, 2015.
+
+% \end{thebibliography}
+
+\clearpage
+\appendix
+\renewcommand\thesection{\Alph{section}}
+\renewcommand\thefigure{\Alph{figure}}
+\renewcommand\thetable{\Alph{table}}
+\setcounter{section}{0}
+\setcounter{figure}{0}
+\setcounter{table}{0}
+
+\section{Supplementary Material of Reassessing Layer Pruning in LLMs: New Insights and Methods} 
+
+% Table generated by Excel2LaTeX from sheet 'Sheet2'
+\begin{table}[htbp]
+  \centering
+  \caption{Zero-shot performance of the pruned models (50\% pruning rate, fine-tuning using LoRA). ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}, and the sub-optimal ones are \underline{underlined}.}
+    \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|cccccccc|c}
+    \toprule
+    \multicolumn{1}{c|}{\multirow{2}[4]{*}{Model}} & \multirow{2}[4]{*}{Metric} & \multicolumn{8}{c}{Benchmarks}                              & \multicolumn{1}{|c}{\multirow{2}[4]{*}{Avg Acc}} \\
+\cmidrule{3-10}          & \multicolumn{1}{c|}{} & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & \multicolumn{1}{c|}{WinoGrande} &  \\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Vicuna-7B-v1.5}} & Dense &       \cellcolor[rgb]{.8242,.8242,.8242}{0.7720$\pm$0.0098}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.5642$\pm$0.0049}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.3300$\pm$0.0210}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.7555$\pm$0.0088}&         \cellcolor[rgb]{.8242,.8242,.8242}{0.4326$\pm$0.0145}&     \cellcolor[rgb]{.8242,.8242,.8242}{0.4858$\pm$0.0040}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.3518$\pm$0.0044}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.6953$\pm$0.0129}&  \cellcolor[rgb]{.8242,.8242,.8242}{0.5484}
+\\
+\cmidrule{2-11}          & Reverse-order &       0.5642$\pm$0.0116&       0.2919$\pm$0.0045&       \underline{0.1700$\pm$0.0168}&       0.3258$\pm$0.0096&       \textbf{0.2645$\pm$0.0129}&       \textbf{0.4372$\pm$0.0041}&           \textbf{0.3069$\pm$0.0043}&       \textbf{0.5872$\pm$0.0138}&  \underline{0.3685}
+\\
+\cmidrule{2-11}          & Random &       \underline{0.5773$\pm$0.0115}&       \underline{0.3083$\pm$0.0046}&       0.1560$\pm$0.0162&       \underline{0.3775$\pm$0.0099}&       0.2176$\pm$0.0121&       \underline{0.2650$\pm$0.0037}&       \underline{0.2542$\pm$0.0041}&             0.5067$\pm$0.0141&  0.3328
+\\
+\cmidrule{2-11}          & PPL   &       \textbf{0.6572$\pm$0.0111}&       \textbf{0.3524$\pm$0.0048}&       \textbf{0.1940$\pm$0.0177}&       \textbf{0.4971$\pm$0.0103}&       \underline{0.2406$\pm$0.0125}&       0.2361$\pm$0.0036&       0.2510$\pm$0.0040&            \underline{0.5328$\pm$0.0140}&  \textbf{0.3702}
+\\
+\cmidrule{2-11}          & Magnitude-l1 &       0.5239$\pm$0.0117&       0.2585$\pm$0.0044&       0.1400$\pm$0.0155&       0.2635$\pm$0.0090&       0.2184$\pm$0.0121&       0.2295$\pm$0.0035&            0.2527$\pm$0.0040&       0.4893$\pm$0.0140
+&  0.2970
+\\
+\cmidrule{2-11}          & Magnitude-l2 &       0.5245$\pm$0.0117&       0.2590$\pm$0.0044&       0.1300$\pm$0.0151&       0.2656$\pm$0.0091&       0.2210$\pm$0.0121&       0.2293$\pm$0.0035&             0.2512$\pm$0.0040&       0.4791$\pm$0.0140
+&  0.2950
+\\
+\cmidrule{2-11}          & BI    &       0.5250$\pm$0.0117&       0.2598$\pm$0.0044&       0.1440$\pm$0.0157&       0.2740$\pm$0.0092&       0.1928$\pm$0.0115&       0.2296$\pm$0.0035&       0.2476$\pm$0.0040&         0.4988$\pm$0.0141
+&  0.2965
+\\
+\cmidrule{2-11}          & Taylor &   0.5283$\pm$0.0116    &     0.2585$\pm$0.0044  &    0.1300$\pm$0.0151   &   0.2572$\pm$0.0090    &    0.2167$\pm$0.0120   &     0.2614$\pm$0.0037  &    0.2513$\pm$0.0040   &        0.4901$\pm$0.0140     & 0.2992 \\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Qwen1.5-7B}} & Dense &       \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}{0.7845$\pm$0.0096}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.5785$\pm$0.0049}&       \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}{0.3160$\pm$0.0208}&      \cellcolor[rgb]{.8242,.8242,.8242}{0.7125$\pm$0.0093}&             \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}f{0.4053$\pm$0.0143}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.5967$\pm$0.0039}&       \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}{0.7277$\pm$0.0039}&       \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}{0.6575$\pm$0.0133}
+&  \cellcolor[rgb]{.8242,.8242,.8242}{0.5973}
+\\
+\cmidrule{2-11}          & Reverse-order &       0.5783$\pm$0.0115&       0.3100$\pm$0.0046&       0.1640$\pm$0.0166&       0.3047$\pm$0.0094&       \textbf{0.2363$\pm$0.0124}&       0.2507$\pm$0.0037&       \textbf{0.2564$\pm$0.0041}&            \textbf{0.5391$\pm$0.0140}
+&  0.3299
+\\
+\cmidrule{2-11}          & Random &       \underline{0.6409$\pm$0.0112}&       \textbf{0.3268$\pm$0.0047}&       \textbf{0.1940$\pm$0.0177}&       \textbf{0.4617$\pm$0.0102}&       \underline{0.2261$\pm$0.0122}&       0.2321$\pm$0.0036&       0.2529$\pm$0.0040&          0.5083$\pm$0.0141
+&  \textbf{0.3553}
+\\
+\cmidrule{2-11}          & PPL   &       \textbf{0.6529$\pm$0.0111}&       \underline{0.3233$\pm$0.0047}&       0.1700$\pm$0.0168&       \underline{0.4360$\pm$0.0102}&       0.2099$\pm$0.0119&       0.2297$\pm$0.0035&       \underline{0.2541$\pm$0.0041}&             \underline{0.5225$\pm$0.0140}
+&  \underline{0.3498}
+\\
+\cmidrule{2-11}          & Magnitude-l1 &       0.5452$\pm$0.0116&       0.2690$\pm$0.0044&       0.1280$\pm$0.0150&       0.2837$\pm$0.0092&       0.1962$\pm$0.0116&       \underline{0.2548$\pm$0.0037}&             0.2479$\pm$0.0040&       0.4862$\pm$0.0140
+&  0.3013
+\\
+\cmidrule{2-11}          & Magnitude-l2 &       0.5348$\pm$0.0116&       0.2651$\pm$0.0044&       0.1520$\pm$0.0161&       0.2858$\pm$0.0093&       0.1843$\pm$0.0113&       \textbf{0.2659$\pm$0.0037}&            0.2519$\pm$0.0040&       0.5059$\pm$0.0141
+&  0.3057
+\\
+\cmidrule{2-11}          & BI    &       0.6001$\pm$0.0114&       0.2905$\pm$0.0045&       \underline{0.1880$\pm$0.0175}&       0.4099$\pm$0.0101&       0.2090$\pm$0.0119&       0.2420$\pm$0.0036&       0.2472$\pm$0.0040&          0.4901$\pm$0.0140
+&  0.3346
+\\
+\cmidrule{2-11}          & Taylor &       0.5223$\pm$0.0117&       0.2540$\pm$0.0043&       0.1460$\pm$0.0158&       0.2403$\pm$0.0088&       0.2176$\pm$0.0121&       0.2393$\pm$0.0036&       0.2478$\pm$0.0040&             0.4854$\pm$0.0140
+&  0.2941
+\\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Gemma2-2B-It}} & Dense &       \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}{0.7867$\pm$0.0096}&       \cellcolor[rgb]{.8242,.8242,.8242}\cellcolor[rgb]{.8242,.8242,.8242}{0.5367$\pm$0.0050}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.3560$\pm$0.0214}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.8085$\pm$0.0081}&             \cellcolor[rgb]{.8242,.8242,.8242}{0.5111$\pm$0.0146}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.5687$\pm$0.0039}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.4499$\pm$0.0045}&       \cellcolor[rgb]{.8242,.8242,.8242}{0.6961$\pm$0.0129}
+&  \cellcolor[rgb]{.8242,.8242,.8242}{0.5892}
+\\
+\cmidrule{2-11}          & Reverse-order &       0.6050$\pm$0.0114&       0.3049$\pm$0.0046&       0.1900$\pm$0.0176&       0.3817$\pm$0.0100&       0.2491$\pm$0.0126&       0.2327$\pm$0.0036&       0.2527$\pm$0.0040&            0.5580$\pm$0.0140
+&  0.3468
+\\
+\cmidrule{2-11}          & Random &       \textbf{0.6741$\pm$0.0109}&       \underline{0.3441$\pm$0.0047}&       \underline{0.2180$\pm$0.0185}&       0.5446$\pm$0.0102&       \underline{0.2696$\pm$0.0130}&       0.2307$\pm$0.0036&        \textbf{0.2540$\pm$0.0041}&          0.5335$\pm$0.0140
+&  \underline{0.3836}
+\\
+\cmidrule{2-11}          & PPL   &       0.6621$\pm$0.0110&        \textbf{0.3505$\pm$0.0048}&       \textbf{0.2380$\pm$0.0191}&        \textbf{0.5585$\pm$0.0102}&       0.2526$\pm$0.0127&       \underline{0.2328$\pm$0.0036}&       0.2526$\pm$0.0040&             0.5280$\pm$0.0140
+&  \textbf{0.3844}
+\\
+\cmidrule{2-11}          & Magnitude-l1 &       \underline{0.6649$\pm$0.0110}&       0.3358$\pm$0.0047&       0.1960$\pm$0.0178&       \underline{0.5564$\pm$0.0102}&       0.2355$\pm$0.0124&       0.2307$\pm$0.0035&             0.2516$\pm$0.0040&       0.5264$\pm$0.0140
+&  0.3747
+\\
+\cmidrule{2-11}          & Magnitude-l2 &       0.6159$\pm$0.0113&       0.2956$\pm$0.0046&       0.1720$\pm$0.0169&       0.4301$\pm$0.0102&       0.2073$\pm$0.0118&       0.2319$\pm$0.0036&            0.2501$\pm$0.0040&       0.5178$\pm$0.0140
+&  0.3401
+\\
+\cmidrule{2-11}          & BI    &       0.6376$\pm$0.0112&       0.3310$\pm$0.0047&       0.2140$\pm$0.0184&       0.4891$\pm$0.0103&       0.2406$\pm$0.0125&        \textbf{0.2397$\pm$0.0036}&       \underline{0.2532$\pm$0.0040}&          \underline{0.5667$\pm$0.0139}
+&  0.3715
+\\
+\cmidrule{2-11}          & Taylor &       0.6088$\pm$0.0114&       0.3142$\pm$0.0046&       0.1880$\pm$0.0175&       0.4049$\pm$0.0101&        \textbf{0.2739$\pm$0.0130}&       0.2297$\pm$0.0035&       0.2508$\pm$0.0040&              \textbf{0.5817$\pm$0.0139}
+&  0.3565
+\\
+    \midrule
+    \multicolumn{1}{c|}{\multirow{8}[16]{*}{Llama-3.1-8B-It}} & Dense &   \cellcolor[rgb]{.8242,.8242,.8242}{0.8003$\pm$0.0093}&   \cellcolor[rgb]{.8242,.8242,.8242}{0.5910$\pm$0.0049}&  \cellcolor[rgb]{.8242,.8242,.8242}{0.3380$\pm$0.0212}&     \cellcolor[rgb]{.8242,.8242,.8242}{0.8182$\pm$0.0079}&   \cellcolor[rgb]{.8242,.8242,.8242}{0.5179$\pm$0.0146}&      \cellcolor[rgb]{.8242,.8242,.8242}{0.6790$\pm$0.0038}&   \cellcolor[rgb]{.8242,.8242,.8242}{0.5552$\pm$0.0045}&   \cellcolor[rgb]{.8242,.8242,.8242}{0.7395$\pm$0.0123}
+&\cellcolor[rgb]{.8242,.8242,.8242}{0.6299}
+\\
+\cmidrule{2-11}          & Reverse-order &       \underline{0.6376$\pm$0.0112}&       0.3163$\pm$0.0046&       \textbf{0.1960$\pm$0.0178}&       0.4019$\pm$0.0101&       \textbf{0.3106$\pm$0.0135}&       \textbf{0.2502$\pm$0.0036}&             0.2482$\pm$0.0040&             \textbf{0.6101$\pm$0.0137}
+&\textbf{0.3714}
+\\
+\cmidrule{2-11}          & Random &      0.5588$\pm$0.0116&       0.2730$\pm$0.0044&       0.1280$\pm$0.0150&       0.2826$\pm$0.0093&       0.1903$\pm$0.0115&       \underline{0.2406$\pm$0.0036}&       \textbf{0.2555$\pm$0.0041}&            0.5020$\pm$0.0141
+&       0.3039
+\\
+\cmidrule{2-11}          & PPL   &   \textbf{0.6643$\pm$0.0110}   &    \textbf{0.3548$\pm$0.0048}   &     \textbf{0.1960$\pm$0.0178}  &    \textbf{0.4718$\pm$0.0102}   &    0.2483$\pm$0.0126   &    0.2394$\pm$0.0036   &     0.2446$\pm$0.0040  &     0.5454$\pm$0.0140           
+& \underline{0.3706}\\
+\cmidrule{2-11}          & Magnitude-l1 &       0.5316$\pm$0.0116&       0.2576$\pm$0.0044&       0.1360$\pm$0.0153&       0.2572$\pm$0.0090&       0.1980$\pm$0.0116&       0.2344$\pm$0.0036&                   0.2526$\pm$0.0040&       0.4933$\pm$0.0141
+&0.2951
+\\
+\cmidrule{2-11}          & Magnitude-l2 &       0.5316$\pm$0.0116&       0.2576$\pm$0.0044&       0.1360$\pm$0.0153&       0.2572$\pm$0.0090&       0.1980$\pm$0.0116&       0.2344$\pm$0.0036&                    0.2526$\pm$0.0040&       0.4933$\pm$0.0141
+&0.2951
+\\
+\cmidrule{2-11}          & BI    &       0.5773$\pm$0.0115&       0.2878$\pm$0.0045&       0.1520$\pm$0.0161&       0.3674$\pm$0.0099&       0.1706$\pm$0.0110&       0.2342$\pm$0.0036&       0.2466$\pm$0.0040&          0.5036$\pm$0.0141
+&  0.3174
+\\
+\cmidrule{2-11}          & Taylor &       0.6088$\pm$0.0114&       \underline{0.3288$\pm$0.0047}&       \underline{0.1660$\pm$0.0167}&       \underline{0.4318$\pm$0.0102}&       \underline{0.2790$\pm$0.0131}&       0.2310$\pm$0.0036&       \underline{0.2534$\pm$0.0041}&             \underline{0.6093$\pm$0.0137}
+&  0.3635
+\\
+    \bottomrule
+    \end{tabular}}
+  \label{tab: 50 pruning metric}%
+\end{table}%
+
+\begin{figure*}[h]
+    \centering
+    \includegraphics[width=0.49\linewidth]{imgs/Random.pdf}
+    \caption{The effect of different pruning rates on LLM layer pruning using random metric.}
+    \label{fig:random pr}
+\end{figure*}
+
+
+
+% Table generated by Excel2LaTeX from sheet 'Sheet4'
+\begin{table}[htbp]
+  \centering
+  \caption{Zero-shot performance of the pruned models using various fine-tuning methods under 25\% pruning rate (using taylor metric). ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}, and the sub-optimal ones are \underline{underlined}.}
+  \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|c|c|c|c|c|c|c|c|c|c}
+    \toprule
+    \multirow{2}[4]{*}{Model} & \multicolumn{1}{c|}{\multirow{2}[4]{*}{Method}} & \multirow{2}[4]{*}{Layer} & \multicolumn{8}{c|}{Benchmarks}                     & \multirow{2}[4]{*}{Avg Acc} \\
+\cmidrule{4-11}          &       & \multicolumn{1}{c|}{} & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & \multicolumn{1}{c|}{WinoGrande} &  \\
+    \midrule
+    \multirow{6}[12]{*}{Llama-3.1-8B-It} & \multicolumn{1}{c|}{LoRA} & -     & \multicolumn{1}{c}{0.7138$\pm$0.0105} & \multicolumn{1}{c}{0.4964$\pm$0.0050} & \multicolumn{1}{c}{0.2740$\pm$0.0200} & \multicolumn{1}{c}{0.6848$\pm$0.0095} & \multicolumn{1}{c}{0.4181$\pm$0.0144} & \multicolumn{1}{c}{0.2861$\pm$0.0038} & \multicolumn{1}{c}{0.2504$\pm$0.0040} & \multicolumn{1}{c|}{\underline{0.7135$\pm$0.0127}} &  0.4796 
+\\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{QLoRA} & -     &   \multicolumn{1}{c}{0.6496$\pm$0.0111}    &    \multicolumn{1}{c}{0.3260$\pm$0.0047}   &   \multicolumn{1}{c}{0.1820$\pm$0.0173}    &    \multicolumn{1}{c}{0.4520$\pm$0.0102}   &  \multicolumn{1}{c}{0.2969$\pm$0.0134}     &    \multicolumn{1}{c}{0.3425$\pm$0.0040}   &    \multicolumn{1}{c}{0.2627$\pm$0.0041}   &   \multicolumn{1}{c|}{0.5793$\pm$0.0139}    &  0.3864 
+\\
+\cmidrule{2-12}          & \multicolumn{1}{c|}{\multirow{4}[8]{*}{Partial-layer}} & \textit{lm\_head only} & \multicolumn{1}{c}{0.6752$\pm$0.0109} & \multicolumn{1}{c}{0.3685$\pm$0.0048} & \multicolumn{1}{c}{0.2100$\pm$0.0182} & \multicolumn{1}{c}{0.5349$\pm$0.0102} & \multicolumn{1}{c}{0.3276$\pm$0.0137} & \multicolumn{1}{c}{0.4315$\pm$0.0041} & \multicolumn{1}{c}{0.3373$\pm$0.0044} & \multicolumn{1}{c|}{0.6795$\pm$0.0109} &  0.4456 
+\\
+\cmidrule{3-12}          &       & \textit{lm\_head+last layer} & \multicolumn{1}{c}{0.7029$\pm$0.0107} & \multicolumn{1}{c}{0.4676$\pm$0.0050} & \multicolumn{1}{c}{0.2140$\pm$0.0184} & \multicolumn{1}{c}{0.6393$\pm$0.0099} & \multicolumn{1}{c}{0.3763$\pm$0.0142} & \multicolumn{1}{c}{0.5682$\pm$0.0041} & \multicolumn{1}{c}{0.4483$\pm$0.0046} & \multicolumn{1}{c|}{0.6748$\pm$0.0132} &  0.5114 
+\\
+\cmidrule{3-12}          &       & \textit{lm\_head+last two layers} & \multicolumn{1}{c}{\underline{0.7252$\pm$0.0104}} & \multicolumn{1}{c}{\underline{0.5173$\pm$0.0050}} & \multicolumn{1}{c}{\underline{0.2800$\pm$0.0201}} & \multicolumn{1}{c}{\underline{0.7104$\pm$0.0093}} & \multicolumn{1}{c}{\underline{0.4232$\pm$0.0144}} & \multicolumn{1}{c}{\underline{0.6058$\pm$0.0040}} & \multicolumn{1}{c}{\underline{0.4659$\pm$0.0046}} & \multicolumn{1}{c|}{0.7040$\pm$0.0128} &  \underline{0.5540}
+\\
+\cmidrule{3-12}          &       & \textit{lm\_head+last three layers} &    \multicolumn{1}{c}{\textbf{0.7345$\pm$0.0103}}   &  \multicolumn{1}{c}{\textbf{0.5290$\pm$0.0050}}     &    \multicolumn{1}{c}{\textbf{0.3020$\pm$0.0206}}   &   \multicolumn{1}{c}{\textbf{0.7399$\pm$0.0090}}    &   \multicolumn{1}{c}{\textbf{0.4360$\pm$0.0145}}    &   \multicolumn{1}{c}{\textbf{0.6277$\pm$0.0039}}    &   \multicolumn{1}{c}{\textbf{0.4763$\pm$0.0046}}    &   \multicolumn{1}{c|}{\textbf{0.7151$\pm$0.0127}}    &  \textbf{0.5701} 
+\\
+    \bottomrule
+    \end{tabular}\textbf{}}
+  \label{tab:various fine-tuning methods using taylor}%
+\end{table}%
+
+% Table generated by Excel2LaTeX from sheet 'Sheet7'
+\begin{table}[htbp]
+  \centering
+  \caption{Zero-shot performance of pruned models (50\% pruning rate) using different pruning strategies. ``Avg Acc'' denotes the average accuracy calculated among eight datasets. The best results are marked in \textbf{boldface}. “1:1:12” refers to an iterative pruning process where 1 layer is pruned at a time, and a total of 12 layers are pruned by the end of the process.}
+        \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|c|c|cccccccc|c}
+    \toprule
+    \multirow{2}[4]{*}{Fine-tuning Method} & \multicolumn{1}{c|}{\multirow{2}[4]{*}{Model}} & \multicolumn{1}{c|}{\multirow{2}[4]{*}{Method}} & \multicolumn{1}{c|}{\multirow{2}[4]{*}{Iteration steps}} & \multicolumn{8}{c|}{Benchmarks}                         & \multicolumn{1}{c}{\multirow{2}[4]{*}{Avg Acc}} \\
+\cmidrule{5-12}          &       &       &       & PIQA  & HellaSwag & OpenbookQA & ARC-e & ARC-c & MMLU  & CMMLU & WinoGrande & \multicolumn{1}{c}{} \\
+    \midrule
+    \multirow{12}[24]{*}{LoRA} & \multirow{6}[12]{*}{Llama-3.1-8B-It} & \multirow{3}[6]{*}{Reverse-order} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.6376$\pm$0.0112} & \multicolumn{1}{c}{0.3163$\pm$0.0046} & \multicolumn{1}{c}{0.1960$\pm$0.0178} & \multicolumn{1}{c}{0.4019$\pm$0.0101} & \multicolumn{1}{c}{0.3106$\pm$0.0135} & \multicolumn{1}{c}{0.2502$\pm$0.0036} & \multicolumn{1}{c}{0.2482$\pm$0.0040} & \multicolumn{1}{c|}{0.6101$\pm$0.0137} & 0.3714 \\
+\cmidrule{4-13}          &       &       & 1:8:16 & 0.6376$\pm$0.0112 & 0.3160$\pm$0.0046 & 0.1980$\pm$0.0178 & 0.3990$\pm$0.0100 & 0.3106$\pm$0.0135 & 0.2526$\pm$0.0037 & 0.2504$\pm$0.0040 & 0.6046$\pm$0.0137 & 0.3711 \\
+\cmidrule{4-13}          &       &       & 1:1:16 & 0.6333$\pm$0.0112 & 0.3259$\pm$0.0047 & 0.2020$\pm$0.0180 & 0.4146$\pm$0.0101 & 0.2961$\pm$0.0133 & 0.2426$\pm$0.0036 & 0.2690$\pm$0.0041 & 0.5912$\pm$0.0138 & \textbf{0.3718} \\
+\cmidrule{3-13}          &       & \multirow{3}[6]{*}{Taylor} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.6088$\pm$0.0114} & \multicolumn{1}{c}{0.3288$\pm$0.0047} & \multicolumn{1}{c}{0.1660$\pm$0.0167} & \multicolumn{1}{c}{0.4318$\pm$0.0102} & \multicolumn{1}{c}{0.2790$\pm$0.0131} & \multicolumn{1}{c}{0.2310$\pm$0.0036} & \multicolumn{1}{c}{0.2534$\pm$0.0041} & \multicolumn{1}{c|}{0.6093$\pm$0.0137} & \textbf{0.3635} \\
+\cmidrule{4-13}          &       &       & 1:8:16 & 0.6230$\pm$0.0113 & 0.3516$\pm$0.0048 & 0.1480$\pm$0.0159 & 0.4604$\pm$0.0102 & 0.2355$\pm$0.0124 & 0.2541$\pm$0.0037 & 0.2546$\pm$0.0041 & 0.5312$\pm$0.0140 & 0.3573 \\
+\cmidrule{4-13}          &       &       & 1:1:16 & 0.5430$\pm$0.0116 & 0.2692$\pm$0.0044 & 0.1580$\pm$0.0163 & 0.2921$\pm$0.0093 & 0.1937$\pm$0.0115 & 0.2334$\pm$0.0036 & 0.2481$\pm$0.0040 & 0.5091$\pm$0.0141 & 0.3058 \\
+\cmidrule{2-13}          & \multirow{6}[12]{*}{Gemma2-2B-It} & \multirow{3}[6]{*}{Reverse-order} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.6050$\pm$0.0114} & \multicolumn{1}{c}{0.3049$\pm$0.0046} & \multicolumn{1}{c}{0.1900$\pm$0.0176} & \multicolumn{1}{c}{0.3817$\pm$0.0100} & \multicolumn{1}{c}{0.2491$\pm$0.0126} & \multicolumn{1}{c}{0.2327$\pm$0.0036} & \multicolumn{1}{c}{0.2527$\pm$0.0040} & \multicolumn{1}{c|}{0.5580$\pm$0.0140} & 0.3468 \\
+\cmidrule{4-13}          &       &       & 1:6:12 & 0.6007$\pm$0.0114 & 0.3076$\pm$0.0046 & 0.1900$\pm$0.0176 & 0.3994$\pm$0.0101 & 0.2483$\pm$0.0126 & 0.2429$\pm$0.0036 & 0.2495$\pm$0.0040 & 0.5478$\pm$0.0140 & \textbf{0.3483} \\
+\cmidrule{4-13}          &       &       & 1:1:12 & 0.6023$\pm$0.0114 & 0.3173$\pm$0.0046 & 0.1720$\pm$0.0169 & 0.3897$\pm$0.0100 & 0.2449$\pm$0.0126 & 0.2531$\pm$0.0037 & 0.2481$\pm$0.0040 & 0.5387$\pm$0.0140 & 0.3458 \\
+\cmidrule{3-13}          &       & \multirow{3}[6]{*}{Taylor} & \multicolumn{1}{c|}{one-shot} & \multicolumn{1}{c}{0.6088$\pm$0.0114} & \multicolumn{1}{c}{0.3142$\pm$0.0046} & \multicolumn{1}{c}{0.1880$\pm$0.0175} & \multicolumn{1}{c}{0.4049$\pm$0.0101} & \multicolumn{1}{c}{0.2739$\pm$0.0130} & \multicolumn{1}{c}{0.2297$\pm$0.0035} & \multicolumn{1}{c}{0.2508$\pm$0.0040} & \multicolumn{1}{c|}{0.5817$\pm$0.0139} & 0.3565 \\
+\cmidrule{4-13}          &       &       & 1:6:12 & 0.5909$\pm$0.0115 & 0.2806$\pm$0.0045 & 0.1380$\pm$0.0154 & 0.3834$\pm$0.0100 & 0.2150$\pm$0.0120 & 0.2295$\pm$0.0035 & 0.2523$\pm$0.0040 & 0.5059$\pm$0.0141 & 0.3245 \\
+\cmidrule{4-13}          &       &       & 1:1:12 & 0.6502$\pm$0.0111 & 0.3456$\pm$0.0047 & 0.1860$\pm$0.0174 & 0.4790$\pm$0.0103 & 0.2483$\pm$0.0126 & 0.2314$\pm$0.0036 & 0.2578$\pm$0.0041 & 0.5525$\pm$0.0140 & \textbf{0.3689} \\
+    \midrule
+    \multirow{4}[8]{*}{Partial-layer} & \multirow{4}[8]{*}{Llama-3.1-8B-It} & \multirow{2}[4]{*}{Reverse-order} & \multicolumn{1}{c|}{one-shot} & 0.6578$\pm$0.0111 & 0.4137$\pm$0.0049 & 0.2200$\pm$0.0185 & 0.5707$\pm$0.0102 & 0.3294$\pm$0.0137 & 0.3854$\pm$0.0040 & 0.3190$\pm$0.0043 & 0.6504$\pm$0.0134 & 0.4433  \\
+\cmidrule{4-13}          &       &       & 1:1:16 & 0.6774$\pm$0.0109 & 0.4164$\pm$0.0049 & 0.2200$\pm$0.0185 & 0.5863$\pm$0.0101 & 0.3362$\pm$0.0138 & 0.4170$\pm$0.0041 & 0.3460$\pm$0.0044 & 0.6385$\pm$0.0135 & \textbf{0.4547} \\
+\cmidrule{3-13}          &       & \multirow{2}[4]{*}{Taylor} & \multicolumn{1}{c|}{one-shot} & 0.6649$\pm$0.0110 & 0.3985$\pm$0.0049 & 0.2100$\pm$0.0182 & 0.5581$\pm$0.0102 & 0.3251$\pm$0.0137 & 0.3054$\pm$0.0039 & 0.2876$\pm$0.0042 & 0.6212$\pm$0.0136 & \textbf{0.4214} \\
+\cmidrule{4-13}          &       &       & 1:1:16 & 0.5876$\pm$0.0115 & 0.2813$\pm$0.0045 & 0.1300$\pm$0.0151 & 0.3986$\pm$0.0100 & 0.1980$\pm$0.0116 & 0.2508$\pm$0.0037 & 0.2502$\pm$0.0040 & 0.4957$\pm$0.0141 & 0.3240 \\
+    \bottomrule
+    \end{tabular}%
+    }
+  \label{tab:iter vs oneshot 50}%
+\end{table}%
+
+\begin{figure*}[htbp]
+    \centering
+    \begin{minipage}{0.33\textwidth}
+        \centering
+        \includegraphics[width=0.99\linewidth]{imgs/sim_matrix_llama3.1_oneshot_0_batch64.pdf}
+    \end{minipage}
+    \begin{minipage}{0.33\textwidth}
+        \centering
+        \includegraphics[width=0.99\linewidth]{imgs/sim_matrix_llama3.1_iter1_batch64.pdf}
+    \end{minipage}%
+    \begin{minipage}{0.33\textwidth}
+        \centering
+        \includegraphics[width=0.99\linewidth]{imgs/sim_matrix_llama3.1_iter8_batch64.pdf}
+    \end{minipage}%
+    \caption{Visualization of the layer similarity matrix of 16-layer Llama-3.1-8B-It models (using Taylor) obtained by different pruning strategies. Left: one-shot pruning; Middle: iterative pruning with pruning step = 1; Right: iterative pruning with pruning step = 8.}
+    \label{fig:sim matrix}
+\end{figure*}
+
+
+
+
+
+
+\begin{table}[htbp]
+  \centering
+  \caption{The effect of number of calibration samples on LLM layer pruning. Detailed version of Table 4.}
+   \resizebox{1\textwidth}{!}{
+    \begin{tabular}{c|c|c|c|cccccccc|c}
+     \toprule
+    \multicolumn{1}{c|}{\multirow{2}[3]{*}{Model}} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Metric}} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Calibration Samples}} & \multicolumn{1}{c|}{\multirow{2}[3]{*}{Removed Layers}} & \multicolumn{8}{c|}{Benchmarks}    & \multicolumn{1}{c}{\multirow{2}[3]{*}{Avg Acc}} \\
+\cmidrule{5-12}    \multicolumn{1}{c|}{} &       &       &       & \multicolumn{1}{c}{PIQA} & \multicolumn{1}{c}{HellaSwag} & \multicolumn{1}{c}{OpenbookQA} & \multicolumn{1}{c}{ARC-e} & \multicolumn{1}{c}{ARC-c} & \multicolumn{1}{c}{MMLU} & \multicolumn{1}{c}{CMMLU} & WinoGrande & \multicolumn{1}{c}{} \\
+    \midrule
+    \multirow{10}[4]{*}{Llama-3.1-8B-Instruct} & \multirow{5}[2]{*}{BI} & 1     & 2,3,5,6,7,8,11,12  & \multicolumn{1}{c}{0.7029$\pm$0.0107} & \multicolumn{1}{c}{0.4167$\pm$0.0049} & \multicolumn{1}{c}{0.2060$\pm$0.0181} & \multicolumn{1}{c}{0.6136$\pm$0.0100} & \multicolumn{1}{c}{0.2739$\pm$0.0130} & \multicolumn{1}{c}{0.2362$\pm$0.0036} & \multicolumn{1}{c}{0.2512$\pm$0.0040} & \multicolumn{1}{c|}{0.5225$\pm$0.0140} & 0.40 \\
+          &       & 5     & 3,4,5,8,9,10,13,19 & \multicolumn{1}{c}{0.7236$\pm$0.0104} & \multicolumn{1}{c}{0.4400$\pm$0.0050} & \multicolumn{1}{c}{0.2420$\pm$0.0192} & \multicolumn{1}{c}{0.6730$\pm$0.0096} & \multicolumn{1}{c}{0.3311$\pm$0.0138} & \multicolumn{1}{c}{0.2524$\pm$0.0037} & \multicolumn{1}{c}{0.2553$\pm$0.0041} & \multicolumn{1}{c|}{0.5485$\pm$0.0140} & 0.43 \\
+          &       & 10    & 2,3,4,5,6,7,8,9 & 0.7176$\pm$0.0105 & 0.4196$\pm$0.0049 & 0.2020$\pm$0.0180 & 0.6107$\pm$0.0100 & 0.2841$\pm$0.0132 & 0.2417$\pm$0.0036 & 0.2494$\pm$0.0040 & 0.5391$\pm$0.0140 & 0.41 \\
+          &       & 30    & 2,3,4,10,11,12,13,14 & \multicolumn{1}{c}{0.7209$\pm$0.0105} & \multicolumn{1}{c}{0.4328$\pm$0.0049} & \multicolumn{1}{c}{0.2040$\pm$0.0180} & \multicolumn{1}{c}{0.6414$\pm$0.0098} & \multicolumn{1}{c}{0.3259$\pm$0.0137} & \multicolumn{1}{c}{0.2500$\pm$0.0036} & \multicolumn{1}{c}{0.2576$\pm$0.0041} & \multicolumn{1}{c|}{0.5517$\pm$0.0140} & 0.42 \\
+          &       & 50    & 2,3,4,5,6,7,10,13 & \multicolumn{1}{c}{0.7100$\pm$0.0106} & \multicolumn{1}{c}{0.4091$\pm$0.0049} & \multicolumn{1}{c}{0.2180$\pm$0.0185} & \multicolumn{1}{c}{0.6221$\pm$0.0099} & \multicolumn{1}{c}{0.2875$\pm$0.0132} & \multicolumn{1}{c}{0.2492$\pm$0.0036} & \multicolumn{1}{c}{0.2529$\pm$0.0040} & \multicolumn{1}{c|}{0.5462$\pm$0.0140} & 0.41 \\
+\cmidrule{2-13}          & \multirow{5}[2]{*}{Taylor} & 1     & 27, 26, 25, 24, 28, 23, 29, 22 & 0.6088$\pm$0.0114 & 0.3288$\pm$0.0047 & 0.1660$\pm$0.0167 & 0.4318$\pm$0.0102 & 0.2790$\pm$0.0131 & 0.2310$\pm$0.0036 & 0.2534$\pm$0.0041 & 0.6093$\pm$0.0137 & 0.36 \\
+          &       & 5     & 24, 26, 25, 28, 27, 23, 29, 22 & 0.6088$\pm$0.0114 & 0.3288$\pm$0.0047 & 0.1660$\pm$0.0167 & 0.4318$\pm$0.0102 & 0.2790$\pm$0.0131 & 0.2310$\pm$0.0036 & 0.2534$\pm$0.0041 & 0.6093$\pm$0.0137 & 0.36 \\
+          &       & 10    & 24, 26, 25, 28, 27, 23, 29, 22 & 0.6088$\pm$0.0114 & 0.3288$\pm$0.0047 & 0.1660$\pm$0.0167 & 0.4318$\pm$0.0102 & 0.2790$\pm$0.0131 & 0.2310$\pm$0.0036 & 0.2534$\pm$0.0041 & 0.6093$\pm$0.0137 & 0.36 \\
+          &       & 30    & 24, 23, 25, 26, 22, 27, 28, 20 & 0.7280$\pm$0.0104 & 0.4985$\pm$0.0050 & 0.2460$\pm$0.0193 & 0.6961$\pm$0.0094 & 0.4130$\pm$0.0144 & 0.6611$\pm$0.0038 & 0.4915$\pm$0.0046 & 0.7032$\pm$0.0128 & 0.55 \\
+          &       & 50    & 24, 23, 25, 26, 22, 27, 28, 20 & 0.7280$\pm$0.0104 & 0.4985$\pm$0.0050 & 0.2460$\pm$0.0193 & 0.6961$\pm$0.0094 & 0.4130$\pm$0.0144 & 0.6611$\pm$0.0038 & 0.4915$\pm$0.0046 & 0.7032$\pm$0.0128 & 0.55 \\
+    \bottomrule
+    \end{tabular}}
+  \label{tab:detailed data}%
+\end{table}%
+
+\begin{table}[h]
+    \centering
+    \vspace{-4mm}
+    \caption{Generated Examples from the Llama-3.1-6.3B-It-Alpaca, Llama-3.1-6.3B-It-Dolly and Llama-3.1-8B-It.} \label{tab:Generated Examples_Llama-3.1-6.3B-It}
+    \resizebox{\linewidth}{!}{
+    \tiny
+    \begin{tabular}{p{1.6cm}|p{9cm}}
+        \toprule
+        Model & Generated Sentences \\
+        \midrule
+        \multirow{18}{*}{\parbox{1.6cm}{Llama-3.1-6.3B-It-Alpaca}} & \underline{To be or not to be, that is the question} that has been asked thousands of times throughout history. but have you ever wondered what it would be like to not exist? what would it feel like to not have consciousness or awareness of any kind? would it be like being asleep or a combed out hair? no, it would be something else entirely. it would be like not being here at all, like being a tree or a rock, a piece of furniture or a piece of trash. nothingness is not something we can really comprehend because we can't experience it. we can't even imagine it because we can't imagine. \\
+        \cmidrule{2-2}
+        & \underline{It fills me with such pride and joy} knowing that I have been able to help shaped the lives of countless students over the years. I am proud of the numerous accomplishments and achievements of my students, and I am proud of the role I have played in shaping them into the people they are today. As a teacher, I believe it is my duty to provide an optimal learning environment that fosters growth and development of my students. I believe in making learning fun and engaging, and I am dedicated to pushing the bounds of innovation in the classroom. I am dedicated to ensuring that my students leave my classroom with the knowledge and skills they need ... \\
+        \cmidrule{2-2}
+        & \underline{What’s great about the holiday season}? Christmas lights, Christmas shows, Christmas presents, Christmas holiday traditions. But what’s not great about the holiday season? crowds, stress, Santa Claus, Christmas holiday stress, Christmas holiday stressors. It’s important to remember to do things that help you relax during the holiday season, such as taking time for yourself, engaging in relaxation techniques, practicing mindfulness, engaging in physical activity, practicing gratitude, practicing self-care, engaging in activities that bring you joy, and spending time with loved ones. These are all important components of stressors prevention during the holiday season. Here are some tips to help you. ...\\
+        \midrule
+        \multirow{16}{*}{\parbox{1.6cm}{Llama-3.1-6.3B-It-Dolly}} & \underline{To be or not to be, that is the question} - Hamlet's famous soliloquy - could easily apply to my current state of mind. I've been struggling to decision whether to go back to school or not. On one hand, I'm really interesting in learning more about the subject matter I've been passionate about for years, and I think pursuing a degree would be a great way to formalize my knowledge. On the Hamlet scale, this option would be "to be": me myself, fully engaged in learning and growing as a person. On the other hand, I've been married for almost 20 years ...\\
+        \cmidrule{2-2}
+         & \underline{It fills me with such pride and joy} to see my little human growing up. yesterday was a special day in our household because we celebrated one of the major milestone in life. my little one cut his first teeth. Yes you heard it right he is now a big boy and his first teeth are now visible. It has been a long journey since we started noticed his teething symptoms and we have been through lot of sleepless nights and teething tantrums but it all pay off now. I can see the relief in his little face when he finally gets to experience the world without the constant pain in his little bottom teeth. As a ...\\
+        \cmidrule{2-2}
+         & \underline{What’s great about the holiday season} is spending time with loved ones and making new traditions. But let’s not forget about the stress and pressure that comes with it. We’re here to help you beat stress during the holiday season with some tips from our \#Ask a therapist series with licensed therapist, Dr. Dezympfer. \#\#\# tip \#1: Prioritize Self-Cark. With all the commotion during the holiday season, it can be easy to forget to take care of yourself. Make sure to schedule time for self-Cark. whether that is taking a yoga class, taking a few minutes each day to meditate, ...\\
+        \midrule
+        \multirow{16}{*}{\parbox{1.6cm}{Llama-3.1-8B-It}} & \underline{To be or not to be, that is the question}. How does one decide whether a being is alive or not? The issue of what constitutes life has puzzled philosophers and scientists alike for centuries. A being is alive if it meets the criteria of life, which are: Metabolism: The ability to carry out basic functions such as respiration, photosynthesis, and nutrient uptake.
+        Homeostasis: The ability to maintain a stable internal environment, despite changes in the external environment.
+        Growth and Development: The ability to increase in size and complexity over time.
+        Reproduction: The ability to produce offspring, either sexually or asex \\
+        \cmidrule{2-2}
+         & \underline{It fills me with such pride and joy} to see my friends’ passions ignite into flame and to watch them soar to great heights! It was an absolutely honour to have been able to share this experience with you and to bear witness to your hard work and dedication! It was an absolute pleasure to get to know you and share our experiences, but I know that this is just the beginning of an amazing journey! I feel so grateful to have you in my life, and I am constantly in awe of your love, kindness, and generosity! It’s been such an incredible journey watching you discover and grow, and I feel so lucky to have... \\
+        \cmidrule{2-2}
+         & \underline{What’s great about the holiday season}? In addition to being able to spend time with loved ones and get some much-needed R\&R, many people enjoy the idea of giving back to others. Whether it’s volunteering, donating to charity, or participating in a Secret Santa gift exchange, the holiday season can be a time of kindness and generosity. But have you ever thought about how you might be able to combine your love of cooking and giving back this holiday season? If so, you might be interested in hosting a charity-themed potluck dinner or bake sale. Here are a few ideas to get you started: Host a potluck dinner to...   \\
+        \bottomrule
+    \end{tabular}
+    }
+\end{table}
+
+
+\end{document}

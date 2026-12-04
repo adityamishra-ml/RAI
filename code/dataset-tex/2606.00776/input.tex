@@ -1,0 +1,692 @@
+% paper_id: 2606.00776
+% compute information is masked as [REDACTED]
+\twocolumn[
+  \icmltitle{Latent Diffusion Pretraining for Crystal Property Prediction}
+
+\begin{icmlauthorlist}
+
+  \end{icmlauthorlist}
+
+  \icmlkeywords{Crystal Property Prediction; Latent Diffusion Based Pretraining; Graph Neural Network;  Materials Science}
+
+\begin{abstract} Graph neural networks and Transformer-based models have emerged as powerful tools for this task due to their ability to encode the local structural environment of atoms within a crystal.  Pretraining–finetuning strategies, particularly those based on diffusion models, have shown promise in addressing these limitations. In this work, we introduce a novel latent-diffusion based pretraining framework CrysLDNet, designed to mitigate the data scarcity. Our approach integrates a Variational Autoencoder (VAE) with a diffusion model during the pretraining stage. The VAE encoder maps 3D crystal structures into a smooth latent space, within which the diffusion process is applied. This latent diffusion pretraining enables the graph encoder to effectively capture structural and chemical semantics from large-scale unlabeled data, which can then be finetuned for specific property prediction tasks.
+Comprehensive experiments on popular DFT datasets for property prediction reveal that CrysLDNet significantly outperforms both training-from-scratch and pretrained baselines, with improvements of \textbf{\emph{4.26\%}} and \textbf{\emph{4.90\%}} on the JARVIS and MP datasets. Additionally, the learned representations remain robust in sparse-data conditions and are expressive enough to correct DFT errors when finetuned with limited experimental data.
+
+\end{abstract}
+
+\section{Introduction}
+\label{sec:into}
+
+ While Density Functional Theory (DFT)~\citep{orio2009density} has long been the standard tool for estimating crystal properties, its high computational cost severely limits large-scale screening.  In particular, graph neural network (GNN)–based models~\citep{xie2018crystal,chen2019graph,louis2020graph,Wolverton2020,schmidt2021crystal,choudhary2021atomistic}, followed by transformer-based architectures~\citep{yan2022periodic,liao2023equiformer,pmlr-v202-lin23m,yan2024complete,ijcai2025p859}, have progressively advanced the state of the art.
+
+Despite their success, these supervised (train-from-scratch) models require large labeled datasets, which are scarce in materials science and unevenly distributed across properties (Table~\ref{tbl-datasets-details}). Also, curating property-labeled datasets through simulations or experiments is both time- and resource-intensive.   This has motivated a line of work on self-supervised pretraining for crystals, including CrysXPP~\citep{das2022crysxpp}, CrysGNN~\citep{das2023crysgnn} and Crystal Twins~\citep{magar2022crystal}. These methods pretrain encoders on unlabeled crystal structures and subsequently fine-tune them on small property-labeled datasets, following a pretraining–finetuning paradigm.
+
+Recent diffusion-based approaches, such as CrysDiff~\citep{song2024diffusion}, and DPF~\citep{shen2025denoising} further enhance pretraining by reconstructing perturbed crystal structures. However, they operate directly in the high-dimensional feature space, jointly modeling atom types, fractional coordinates, and lattice parameters. This space is inherently heterogeneous: atom types are discrete and modeled via discrete diffusion (e.g., D3PM~\citep{austin2021structured}), lattice parameters are continuous and handled by DDPMs~\citep{ho2020denoising}, while fractional coordinates are periodic and therefore require score-based modeling with wrapped normal distributions~\citep{song2020score}. Such heterogeneous modeling necessitates complex architectures and many diffusion steps, resulting in inefficient training and representations that remain constrained by this non-smooth input space.
+
+In this work, we adopt a latent diffusion-based pretraining framework to overcome the limitations of conventional diffusion-based pretraining.   Building on this insight, we propose CrysLDNet\xspace, a novel pretraining strategy based on latent diffusion that learns robust and expressive crystal representations to improve downstream property prediction. Our framework consists of two components: a Variational Autoencoder (VAE) and a Latent Diffusion Model (LDM). The VAE encoder compresses high-dimensional crystal structures into a smooth, compact latent space, while the decoder reconstructs the original structure. The LDM then learns the distribution of these latent representations by progressively noising and denoising them using a transformer-based architecture. This latent diffusion process guides the encoder to capture richer structural semantics, yielding representations that are better aligned with downstream property prediction tasks. Empirically, we show (Figure~\ref{fig:interpret}) that embeddings learned via latent diffusion more accurately reconstruct atomic composition and 3D structure than feature-space diffusion methods.
+
+Finally, the pretrained encoder is fine-tuned with a lightweight property predictor using limited labeled data. Extensive experiments on widely used DFT benchmark datasets demonstrate that CrysLDNet\xspace consistently outperforms both training-from-scratch models and existing pretrained baselines across all evaluated properties. In particular, CrysLDNet\xspace achieves substantial relative error reductions (typically in the range of \textbf{\emph{4.26\%}} – \textbf{\emph{19.34\%}}) compared to strong diffusion- and GNN-based baselines, with the largest gains observed in low-data regimes, where labeled samples are scarce.
+
+Beyond performance improvements, CrysLDNet\xspace offers an important practical advantage: it is backbone-agnostic. The encoder architecture can be seamlessly replaced with more powerful future models without modifying the latent diffusion framework or retraining strategy. In particular, we observe that replacing the VAE encoder from Matformer to PDDFormer leads to an average performance improvement of \textbf{\emph{10.46\%}} on JARVIS and \textbf{\emph{12.39\%}} on the MP dataset. This design makes CrysLDNet\xspace inherently future-proof, allowing it to benefit directly from ongoing advances in crystal representation learning and transformer architectures.
+
+\section{Preliminaries}
+\label{sec:prelim}
+
+\subsection{Crystal Representation}
+\label{crystal_representation}
+Crystal materials can be viewed as a 3D point cloud (Fig.~\ref{fig:prilims_figure}(a)) of atoms arranged in an orderly repeating pattern.
+
+For a material with $N$ atoms in its unit cell, the structure can be defined as $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$. \textbf{\textit{Atom Type Matrix:}} $\textbf{\textit{A}} = [\mathbf{{a_1}}, \mathbf{a_2}, ..., \mathbf{a_N}]^T \in \mathbb{R}^{N \times k}$, where each $\mathbf{a_i}$ is a one-hot vector denoting the atomic type of the $i^{th}$ atom, and $k$ is the maximum number of possible atom types. \textbf{\textit{Coordinate Matrix:}} $\textbf{\textit{X}} = [\mathbf{x_1}, \mathbf{x_2}, ..., \mathbf{x_N}]^T \in \mathbb{R}^{N \times 3}$, where $\mathbf{x_i} \in \mathbb{R}^3$ represents the 3D coordinates of the $i^{th}$ atom in the unit cell. \textbf{\textit{Lattice Matrix:}}  $\textbf{\textit{L}} = [\mathbf{l_1}, \mathbf{l_2}, \mathbf{l_3}]^T \in \mathbb{R}^{3 \times 3}$, which specifies how the unit cell repeats itself in 3D space along directions $\mathbf{l_1}, \mathbf{l_2},$ and $\mathbf{l_3}$ to form the periodic crystal.
+
+\xhdr{Symmetry in Crystal Structure}
+Crystal materials exhibit fundamental physical symmetries that any learned representation must respect. One such property is rotational invariance, which ensures that rotating the atom coordinates and lattice matrices by any orthogonal matrix $\mathbf{Q}$ results in an equivalent representation of the same material. Another key property is periodic translation invariance, meaning that translating the atom coordinates by any arbitrary vector and applying periodic wrapping does not alter the crystal structure.
+
+A formal definition of these invariance properties is provided in Appendix \ref{crystal_symmetry_app}.
+
+\section{Proposed Methodology : CrysLDNet\xspace}
+\label{sec:method}
+
+\subsection{Problem Statement}
+\label{sec:prob_statement}
+The goal of the crystal property prediction task is, given any material $\mathcal{M} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$, to predict a downstream target property value $y$. Our proposed framework, CrysLDNet\xspace (Figure~\ref{fig:prilims}), addresses this problem through latent diffusion–based pretraining followed by finetuning. Specifically, we first leverage all available \textit{unlabeled crystal data} $\mathcal{D}_{u} = \{\mathcal{M} \}_i$ to pretrain CrysLDNet\xspace, enabling it to capture intrinsic structural and chemical patterns of crystal graphs. Subsequently, we utilize a training set of \textit{property-tagged crystal data} $\mathcal{D}_{p} = {(\mathcal{M}_i, y_i)}$ to finetune the model on the target property prediction task. During finetuning the pretrained representations are further refined and optimized for the specific downstream property.
+
+\subsection{CrysLDNet\xspace Pretraining}
+\label{sec:crysldnet_pt}
+The objective of the pretraining stage is to enable the model to effectively learn and capture the structural and chemical characteristics of crystal materials from a large corpus of unlabeled data. To achieve this, we introduce a latent space diffusion pretraining strategy. The framework consists of two core components: a Variational Autoencoder (VAE), which produces the latent representation of the crystal 3D structure and a Diffusion Model (DM), operating in a smoother, lower-dimensional latent space.
+
+\subsubsection{Variational Autoencoder (VAE)}
+\label{sec_vae}
+Our first objective is to encode the 3D crystal geometry into a lower-dimensional latent space that is both meaningful and preserves the physical symmetries inherent to crystal structures. To accomplish this, we employ a Variational Autoencoder (VAE) framework consisting of an encoder $\mathcal{E}_\phi$ and a decoder $\mathcal{D}_\psi$. The encoder module takes the crystal material $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ as input and encodes atomic types, coordinates and lattice structure into the latent space:
+\begin{equation}
+    \label{eq:enc}
+       \textbf{\textit{Z}} = \mathcal{E}_\phi(\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})
+\end{equation}
+where $\textbf{\textit{Z}} = \{ \bm{z}_\textbf{h} \} \in \mathbb{R}^{N \times d}$, where $N$ is the number of atoms, is the set of node embeddings of the crystal materials. A key criterion in designing this encoder is that the learned latent space must preserve the physical symmetries of the crystal structure and invariance properties. Hence as encoder, we employ the PDDFormer network~\cite{ijcai2025p859}, which ensures that the learned representations satisfy invariance to translation, rotation, and periodic transformations. Further, the decoder \(\mathcal{D}_\psi\) is trained to reconstruct the 3D crystal structure from \textbf{\textit{Z}}. Specifically, we utilize three separate MLPs: one dedicated to reconstructing atomic types, another for atomic coordinates, and a third for the lattice structure from the latent representations:
+\begin{equation}
+    \label{eq:dec}
+       \tilde{\textbf{\textit{A}}}, \tilde{\textbf{\textit{X}}}, \tilde{\textbf{\textit{L}}}  =
+       \mathcal{D}_\psi(\textbf{\textit{Z}})
+\end{equation}
+The whole network is trained end-to-end using a regularized reconstruction loss:
+\begin{equation}
+    \begin{split}
+    \label{eq:ae_loss}
+        \mathcal{L}_\text{VAE} = \mathcal{L}^{\textbf{\textit{A}}}_\text{recon} + \mathcal{L}^{\textbf{\textit{X}}}_\text{recon} + \mathcal{L}^{\textbf{\textit{L}}}_\text{recon} + \alpha \mathcal{L}_\text{reg}
+
+    \end{split}
+\end{equation}
+Here, $\mathcal{L}^{\textbf{\textit{A}}}_\text{recon}$, $\mathcal{L}^{\textbf{\textit{X}}}_\text{recon}$ and $\mathcal{L}^{\textbf{\textit{L}}}_\text{recon}$ represent the reconstruction losses for atom types, coordinates and lattice structure, respectively. By design, we use cross-entropy loss for $\textbf{\textit{A}}$ and $l_2$ loss for $\textbf{\textit{X}}$ and $\textbf{\textit{L}}$. $\mathcal{L}_\text{reg} = {d}_\text{KL} \{ q_{\phi}( \textbf{\textit{Z}} \: | \: \textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}}) \: || \: p(\textbf{\textit{Z}}) \}$ denotes KL divergence that measures how much the learned latent distribution $q_{\phi}( \textbf{\textit{Z}} \: | \: \textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ differs from the prior distribution $p(\textbf{\textit{Z}})$ (commonly a standard Gaussian distribution). This regularization term constrains the variance of latent embeddings, making them more stable and suitable for learning latent diffusion models.
+
+\begin{algorithm}[!t]
+\caption{Pretraining Algorithm of CrysLDNet\xspace}
+\label{alg:training}
+\begin{algorithmic}[1]
+   \STATE {\bfseries Input:} Crystal Material $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$,
+   Property Value $y$, Encoder $\mathcal{E}_\phi$, Decoder $\mathcal{D}_\psi$, and Denoising Network $\mathcal{F}_\theta$.
+
+   \STATE {\bfseries \underline{Stage-1: Training VAE}}
+   \REPEAT
+   \STATE $\mathbf{Z} \leftarrow \mathcal{E}_\phi(\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$
+
+   \STATE $\tilde{\textbf{\textit{A}}}, \tilde{\textbf{\textit{X}}}, \tilde{\textbf{\textit{L}}}  \leftarrow
+       \mathcal{D}_\psi(\mathbf{Z})$
+   \STATE $ \mathcal{L}^{\textbf{\textit{A}}} = \text{CrossEntropyLoss} (\tilde{\textbf{\textit{A}}},\textbf{\textit{A}})$
+   \STATE $ \mathcal{L}^{\textbf{\textit{L}}} = \lVert  \tilde{\textbf{\textit{L}}} \ - \ \textbf{\textit{L}} {\rVert}^2_2$
+   \STATE $ \mathcal{L}^{\textbf{\textit{X}}} = \lVert  \tilde{\textbf{\textit{X}}} \ - \ \textbf{\textit{X}} {\rVert}^2_2$
+   \STATE Minimize $\mathcal{L}^{\textbf{\textit{A}}} + \mathcal{L}^{\textbf{\textit{X}}} + \mathcal{L}^{\textbf{\textit{L}}} + \lambda \mathcal{L}_{reg}$
+   \STATE Update parameters of both $\mathcal{E}_\phi$ and $\mathcal{D}_\psi$
+   \UNTIL{Converged}
+   \columnbreak
+
+   \STATE {\bfseries \underline{Stage-2: Training LDM}}
+   \REPEAT
+    \STATE $\mathbf{Z}^1 \leftarrow \mathcal{E}_\phi(\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ // \text{Clean Latent}
+    \STATE Sample $t \sim  \mathcal{U}(0,1)$
+    \STATE \text{Sample Noise}  $ \mathbf{Z}^0 \sim N(0,1)^{N \times d}$
+    \STATE $\textbf{\textit{Z}}^t = (1-t) \: \textbf{\textit{Z}}^0 + t \: \textbf{\textit{Z}}^1$
+    \STATE $\bar{\textbf{\textit{Z}}}^1 = \mathcal{F}_\theta (\textbf{\textit{Z}}^t, t )$
+
+    \STATE $\mathcal{L}_{LDM} =  \frac{1}{(1-t)^2}\frac{1}{N} \sum^N_{i=0} \norm{\textbf{\textit{z}}^1_i - \bar{\textbf{\textit{z}}}^1_i} $
+
+    \STATE Minimize $\mathcal{L}_{LDM}$ and Update parameters of both $\mathcal{E}_\phi$ and $\mathcal{F}_\theta$
+    \UNTIL{Converged}
+
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Latent Diffusion Model (LDM)}
+\label{sec_ldm}
+The VAE encoder $\mathcal{E}_\phi$ projects crystal materials into a smoother, lower-dimensional latent space. To further enhance these latent representations, we apply a diffusion model over this space. Following~\cite{joshi2025all}, we adopt flow matching~\citep{lipman2022flow} or Gaussian diffusion (both formulations are the same~\citep{gao2024diffusion}), where noise is iteratively added to the latent embeddings produced by $\mathcal{E}_\phi$ over multiple time ($t$) steps to transform them toward a base distribution, and a denoising process is then employed to recover the original latent representations.
+
+We formulate our approach by employing linear interpolation between a standard Gaussian base distribution and the target distribution defined by the VAE encoder’s latent representations of 3D crystal structures. Specifically during training, given a material structure $\textbf{\textit{M}} = (\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$, we first encode it into a lower-dimensional latent representation $\textbf{\textit{Z}}$ using the VAE encoder $\mathcal{E}_\phi$. For convenience, we denote $\textbf{\textit{Z}}$ as $\textbf{\textit{Z}}^1$, representing a clean training sample at time $t=1$. Next, we sample a noisy latent variable $\textbf{\textit{Z}}^0$ at time $t=0$ from a $d$-dimensional standard Gaussian distribution $\mathcal{N}(0,1)^d$, followed by zero-centering through subtraction of its per-channel mean. Finally, we construct an interpolated noisy sample $\textbf{\textit{Z}}^t$ at a randomly sampled time step $t \sim \mathcal{U}(0,1)$ using linear interpolation: $\textbf{\textit{Z}}^t = (1-t) \: \textbf{\textit{Z}}^0 + t \: \textbf{\textit{Z}}^1$.
+
+Therefore, along the trajectory from the noisy latent at step $t$ to the clean latent, we define the ground-truth conditional vector field $u_t(\textbf{\textit{Z}}^t \:| \: \textbf{\textit{Z}}^1)$ as:
+\begin{equation}
+    \label{eq:cvf}
+        u_t( \: \textbf{\textit{Z}}^t \: | \:\textbf{\textit{Z}}^1) = \frac{\textbf{\textit{Z}}^1 - \textbf{\textit{Z}}^t}{1-t}
+\end{equation}
+By integrating this vector field $u_t(\textbf{\textit{Z}}^t \:| \: \textbf{\textit{Z}}^1)$ over time, latent samples drawn from the noisy Gaussian distribution are transformed into the true latent representations from the target distribution. We train a denoising network $\mathcal{F}_\theta$ to approximate the conditional vector field $u_t(\textbf{\textit{Z}}^t \:| \: \textbf{\textit{Z}}^1)$. The network takes as input the intermediate noisy latent $\textbf{\textit{Z}}^t$ along with the time step $t$ and predicts the corresponding clean latent representation as: $\bar{\textbf{\textit{Z}}}^1 = \mathcal{F}_\theta (\textbf{\textit{Z}}^t, t )$. The denoiser is optimized by minimizing the mean squared error (MSE) loss between the predicted conditional vector field and the ground-truth conditional vector field, formulated as:
+\begin{equation}
+\label{eq:ldm_loss}
+\begin{aligned}
+\mathcal{L}_{\text{LDM}}
+&= \frac{1}{N} \sum_{i=0}^{N}
+\left\|
+\frac{\textbf{\textit{z}}^{1}_{i} - \textbf{\textit{z}}^{t}_{i}}{1 - t}
+-
+\frac{\bar{\textbf{\textit{z}}}^{1}_{i} - \textbf{\textit{z}}^{t}_{i}}{1 - t}
+\right\|^{2} \\
+&= \frac{1}{(1 - t)^2}
+\frac{1}{N}
+\sum_{i=0}^{N}
+\left\|
+\textbf{\textit{z}}^{1}_{i}
+-
+\bar{\textbf{\textit{z}}}^{1}_{i}
+\right\|^{2}
+\end{aligned}
+\end{equation}
+As $\mathcal{F}_\theta$, we employ the Diffusion Transformer (DiT)~\citep{peebles2023scalable} architecture. During training, both the VAE encoder and the Diffusion Transformer are optimized jointly using the loss in Eq.~\ref{eq:ldm_loss}. The role of the encoder is to map 3D crystal structures into latent representations, while the Diffusion Transformer is trained to predict the noise given the noisy latent input. Since the VAE encoder (PDDFormer~\citep{ijcai2025p859} network) has already been pretrained with the autoencoding loss in Eq.~\ref{eq:ae_loss}, it is further refined at this stage, leading to latent representations that are more enriched and expressive, which will enhance property prediction performance.
+
+\begin{table*}[!htb]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l|l|ccccccccc|cccc}
+\toprule
+& & \multicolumn{9}{c|}{{JARVIS-DFT}~\citep{choudhary2020joint}} & \multicolumn{4}{c}{{Materials Project}~\citep{chen2019graph}} \\
+\cmidrule(lr){3-11} \cmidrule(lr){12-15}
+{} & {Model}
+& {Formation} & {Bandgap} & {Total} & {Ehull} & {Bandgap} & {Bulk} & {Shear} & {SLME} & {Spillage}
+& {Formation} & {Bandgap} & {Bulk} &  {Shear} \\
+&
+& {Energy} & {(OPT)} & {Energy} &  & {(MBJ)} & {Modulus} & {Modulus} & {(\%)} &
+& {Energy} & {(OPT)} & {Modulus} & {Modulus} \\
+\midrule
+
+\multirow{13}{*}{\shortstack{Supervised Models\\(Train-from-scratch)}}
+& CGCNN
+& 0.063 & 0.200 & 0.078 & 0.170 & 0.410 & 14.47 & 11.75 & 8.022 & 0.454
+& 0.031 & 0.292 & 0.047 & 0.077 \\
+& SchNet
+& 0.045 & 0.190 & 0.047 & 0.140 & 0.430 & 13.25 & 11.12 & 7.431 & 0.409
+& 0.033 & 0.345 & 0.066 & 0.099 \\
+& MEGNet
+& 0.047 & 0.145 & 0.058 & 0.084 & 0.340 & 14.20 & 12.25 & 7.213 & 0.445
+& 0.030 & 0.307 & 0.060 & 0.099 \\
+& GATGNN
+& 0.047 & 0.170 & 0.056 & 0.120 & 0.510 & 14.32 & 12.48 & 7.504 & 0.431
+& 0.033 & 0.280 & 0.045 & 0.075 \\
+& CoGN
+& \underline{0.027} & 0.122 & 0.029 & 0.047 & 0.264 & 9.382 & 8.982 & 4.546 & 0.367
+& 0.050 & 0.204 & 0.046 & 0.070 \\
+& DimeNet++
+& 0.059 & 0.239 & 0.074 & 0.142 & 0.394 & 10.50 & 10.00 & 5.291 & 0.374
+& 0.049 & 0.392 & 0.041 & 0.068\\
+& Equiformer
+& 0.191 & 0.265 & 0.486 & 0.286 & 0.649 & 12.54 & 14.77 & 6.133 & 0.361
+& 0.405 & 0.565 & 0.055 & 0.075 \\
+& ALIGNN
+& 0.033 & 0.142 & 0.037 & 0.076 & 0.310 & 10.40 & 9.481 & 5.146 & 0.389
+& 0.022 & 0.218 & 0.051 & 0.078 \\
+& Matformer
+& 0.033 & 0.137 & 0.035 & 0.064 & 0.300 & 11.21 & 10.76 & 5.260 & 0.398
+& 0.021 & 0.211 & 0.043 & 0.073 \\
+& PotNet
+& 0.029 & 0.127 & 0.032 & 0.055 & 0.270 & 10.11 & 9.232 & 4.570 & 0.361
+& 0.019 & 0.204 & 0.040 & 0.065 \\
+& eComFormer
+& 0.028 & 0.124 & 0.032 & 0.047 & 0.282 & 10.79 & 9.826 & 4.610 & 0.373
+& 0.018 & 0.202 & 0.042 & 0.073 \\
+& iComFormer
+& \underline{0.027} & 0.122 & 0.029 & 0.044 & 0.261 & 9.617 & 9.098 & 4.583 & 0.360
+& 0.018 & 0.193 & 0.038 & 0.064 \\
+& PDDFormer
+& \underline{0.027} & \underline{0.120} & \underline{0.028} & \underline{0.033} & \underline{0.251} & \underline{9.546} & \underline{8.808} & \underline{4.300} & \underline{0.358}
+& \underline{0.016} & \underline{0.189} & \underline{0.034} & \underline{0.062}\\
+
+\midrule
+\multirow{6}{*}{{Pretrain--Finetune}}
+& CrysXPP
+& 0.062 & 0.190 & 0.072 & 0.139 & 0.378 & 13.61 & 11.20 & 5.110 & 0.363
+& 0.034 & 0.269 & 0.055 & 0.084 \\
+& Crystal Twins
+& 0.042 & 0.160 & 0.050 & 0.132 & 0.374 & 13.41 & 11.18 & 4.967 & 0.393
+& 0.034 & 0.269 & 0.051 & 0.082 \\
+& CrysGNN
+& 0.056 & 0.183 & 0.069 & 0.130 & 0.371 & 13.42 & 11.07 & 5.452 & 0.374
+& 0.033 & 0.266 & 0.043 & 0.076 \\
+& CrysDiff
+& 0.029 & 0.131 & 0.034 & 0.062 & 0.287 & 9.875 & 9.191 & 5.030 & \underline{0.358}
+& -- & -- & -- & -- \\
+& DPF
+& 0.029 & 0.122 & 0.032 & 0.059 & 0.311 & 10.43 & 9.596 & 5.129 & \underline{0.358}
+& 0.020 & 0.203 & 0.042 & 0.073 \\
+\cmidrule(lr){2-15}
+& \textbf{CrysLDNet\xspace}
+& \textbf{0.026} & \textbf{0.118} & \textbf{0.027} & \textbf{0.032} & \textbf{0.238} & \textbf{8.817} & \textbf{8.428} & \textbf{4.120} & \textbf{0.340}
+& \textbf{0.015} & \textbf{0.184} & \textbf{0.032} & \textbf{0.059} \\
+\bottomrule
+\end{tabular}}
+\caption{Summary of MAE results for various properties on JARVIS-DFT (left block) and Materials Project (right block). For CrysDiff on MP, results are unavailable and shown as ``--''. Best and second-best are in bold and underlined, respectively.}
+\label{tab:merged_results_grouped}
+\end{table*}
+
+\subsection{Backbone-Agnostic Design}
+\label{sec_backbone_agnostic}
+A key strength of our CrysLDNet pretraining framework is that it is fully agnostic to the choice of backbone encoder architecture. The crystal graph encoder used in the VAE and the downstream property predictor can be replaced with any crystal-GNN,  EGNN, or transformer architecture without modifying the rest of the pipeline. All other components, like the latent diffusion model, decoder, and task-specific heads, remain unchanged regardless of the encoder choice. This modular design enables seamless substitution of existing backbones (e.g., CGCNN, ALIGNN, DimeNet++, Matformer, Equiformer) by simply plugging them into the encoder slot. Looking ahead, any future, more powerful transformer models can be seamlessly integrated into our pretrain–finetune paradigm, and we expect them to improve performance further. (Empirical evidence at \ref{sec:results_backbone})
+
+\subsection{CrysLDNet\xspace Fine-tuning}
+\label{sec:crysldnet_ft}
+During the pretraining phase, first through the VAE and subsequently via the LDM, the encoder $\mathcal{E}_\phi$ progressively captures meaningful chemical and structural semantics. Building on this, we design a property predictor tailored to specific material properties, leveraging the knowledge learned by the encoder. The property predictor is composed of the previously pretrained encoder, followed by several multi-layer perceptron (MLP) layers, and is fine-tuned for downstream property prediction tasks using property labeled dataset. We begin by generating node-level representations using the encoder, as described in Eq.~\ref{eq:enc}. Next, a symmetric \text{READOUT} function is applied to obtain a graph-level representation $\textbf{\textit{Z}}_g$, ensuring invariance to node orderings. Finally, this aggregated representation is passed through an MLP, which predicts the desired material property. Formally, the property predictor can be expressed as:
+\begin{equation}
+    \hat{y} = \text{MLP}_\lambda \big( \text{READOUT} \{ \mathcal{E}_\phi(\mathcal{M}) \} \big),
+\end{equation}
+where  $\hat{y}$ is the predicted property value. The network is fine-tuned end-to-end using mean square error (MSE) objective function between predicted $\hat{y}$ and true property values $y$:
+\begin{equation}
+\label{eq:mse_loss}
+                \underset{\phi,\lambda}{min} \ \mathcal{L}_\text{MSE}=  \lVert
+                {\hat{y}} - {y}
+                \rVert^2
+\end{equation}
+By leveraging the pretrained encoder, we transfer its rich encoded knowledge into the property predictor, allowing it to benefit directly from the representations learned during the pre-training stage. During fine-tuning the pretrained representations are further refined and optimized for the specific downstream property. This significantly reduces the reliance on large-scale property-labeled datasets, enabling effective property prediction even with limited labeled data.
+
+\section{Experiments}
+\label{results}
+
+\if{0}
+\subsection{Datasets and Downstream Evaluation Setup}
+\label{sec_datasets_eval}
+For pretraining, we follow prior work~\citep{shen2025denoising} and utilize 380,740 crystal structures filtered from the recent GNoME dataset~\citep{merchant2023scaling}. Consistent with~\citep{shen2025denoising}, we exclude structures that overlap with downstream benchmark datasets or lack physical or chemical relevance. Detailed statistics of the pretraining dataset are reported in Table~\ref{tab:pretrain-stats} in the Appendix.
+
+To evaluate downstream crystal property prediction, we consider two widely used DFT-based benchmark datasets: Materials Project (MP-2018.6.1)~\citep{chen2019graph} and JARVIS-DFT~\citep{choudhary2020joint}.
+The JARVIS-DFT dataset contains 55,722 crystal structures with properties computed via density functional theory. Following prior state-of-the-art studies, we focus on nine target properties: formation energy, bandgap (OPT), bandgap (MBJ), total energy, bulk modulus, shear modulus, energy above hull (ehull), spillage, and SLME.
+The Materials Project dataset consists of 69,239 crystal structures with corresponding calculated properties. Following established benchmarks, we evaluate four properties: formation energy, bandgap (OPT), bulk modulus (Kv), and shear modulus (Gv). Formation energy and bandgap are available for all structures, whereas bulk and shear moduli are labeled for 5,451 crystals.
+
+For downstream evaluation, we follow standard dataset splits used in prior work to ensure fair comparison.
+For JARVIS-DFT, we adopt an 80/10/10 split for training, validation, and testing across all properties, consistent with Matformer~\citep{yan2022periodic}.
+For the Materials Project dataset, we follow ALIGNN~\citep{choudhary2021atomistic} for formation energy and bandgap (OPT), using 60,000 / 5,000 / 4,239 crystals for training, validation, and testing, respectively. For bulk and shear moduli, we follow Matformer and use splits of 4,664 / 393 / 393 crystals.
+\fi
+
+\begin{figure}
+\caption{Performance comparison (MAE) under limited training data. MAE on four JARVIS properties using 20\%, 40\%, 60\%, and 80\% of finetuning data, comparing supervised baselines (PDDFormer, Matformer) with their corresponding CrysLDNet\xspace variants.}
+\end{figure}
+
+\subsection{Datasets for Pretraining and Downstream Tasks}
+\label{exp-dataset}
+For pretraining, we follow prior work~\citep{shen2025denoising} and use 380,740 crystal structures filtered from the recent GNoME dataset~\citep{merchant2023scaling}. Following ~\citep{shen2025denoising} we exclude entries that are duplicates of downstream datasets or lack physical or chemical significance. A detailed description of the pre-trained dataset is provided in Table~\ref{tab:pretrain-stats} in Appendix.  Further, for the downstream crystal property prediction task, we primarily use two benchmark (property-labeled) crystal datasets: Materials Project (MP-2018.6.1)~\citep{chen2019graph} and JARVIS-DFT~\citep{choudhary2020joint}. Note that these are DFT benchmark datasets, where all properties are derived from DFT-based calculations.
+The JARVIS dataset is a widely used benchmark containing 55,722 crystal structures, and following prior studies, we focus on nine properties: formation energy, bandgap (OPT), bandgap (MBJ), total energy, bulk modulus, shear modulus, ehull, spillage, and SLME. The Materials Project (MP) is another benchmark dataset containing 69,239 materials. From this dataset, we select four properties for evaluation: formation energy, bandgap (OPT), bulk modulus, and shear modulus. Detailed statistics of both datasets, including the number of labeled samples for each property, are reported in Table~\ref{tbl-datasets-details}. Finally, to evaluate CrysLDNet\xspace’s ability to mitigate DFT error bias using experimental data (Section~\ref{sec_exp_result}), we use the OQMD-EXP dataset~\cite{kirklin2015open}, which contains $\sim$1,500 crystal materials with experimentally measured formation energies.
+
+\subsection{Downstream Task Evaluation}
+\label{sec_benchmark_result}
+\xhdr{Setup} First, we evaluate the performance of our proposed CrysLDNet\xspace on crystal property prediction tasks using aforementioned DFT benchmark datasets: JARVIS-DFT and Materials Project (MP), selecting four and nine properties, respectively.
+We follow prior works for dataset splits. For JARVIS, we adopt an 80 / 10 / 10 split for training, validation, and testing across all properties, consistent with Matformer~\citep{yan2022periodic}. For MP, we follow ALIGNN~\citep{choudhary2021atomistic} for formation energy and bandgap (OPT) with 60,000 / 5,000 / 4,239 crystals as train, validation, and test, and follow Matformer for bulk and shear moduli with 4,664 / 393 / 393 crystals in the respective splits. (More details in Table~\ref{tbl-datasets-details})
+
+\xhdr{Baseline Models} To evaluate the effectiveness of CrysLDNet\xspace, we compare its performance with a diverse set of state-of-the-art models on crystal property prediction tasks. Specifically, we consider thirteen popular supervised models: CGCNN~\citep{xie2018crystal}, SchNet~\citep{schutt2018schnet}, MEGNet~\citep{chen2019graph}, GATGNN~\citep{louis2020graph},
+DimeNet++~\citep{gasteiger2020directional},
+ALIGNN~\citep{choudhary2021atomistic}, Matformer~\citep{yan2022periodic},   Equiformer~\citep{liao2023equiformer},
+PotNet~\citep{pmlr-v202-lin23m},
+CoGN~\citep{D4DD00018H},
+eComFormer~\citep{yan2024complete}, iComFormer~\citep{yan2024complete}, and PDDFormer~\citep{ijcai2025p859} all trained from scratch directly on property-labeled data. In addition, we benchmark CrysLDNet\xspace against five pretrain-finetune models for crystal materials: CrysXPP~\citep{das2022crysxpp}, Crystal Twins~\citep{magar2022crystal}, CrysGNN~\citep{das2023crysgnn}, CrysDiff~\citep{song2024diffusion}, and DPF~\citep{shen2025denoising}. We report the Mean Absolute Error (MAE) between predicted and ground truth values on the test set in Table~\ref{tab:merged_results_grouped}.
+
+\xhdr{Results}
+From Table~\ref{tab:merged_results_grouped}, we observe that CrysLDNet\xspace consistently achieves superior performance (lower MAE) than all baseline models, including both supervised and pretrained approaches, across all properties and both datasets. Several key insights can be drawn from these results.
+
+First, when compared to existing pretrain–finetune models, CrysLDNet\xspace achieves substantially larger improvements, outperforming the most competitive baseline, DPF, by \textbf{16.76\%} on JARVIS and \textbf{19.34\%} on MP. A potential reason for the larger improvement is that DPF uses Matformer as its encoder, which is less powerful than the PDDFormer encoder used in CrysLDNet\xspace. However, even when CrysLDNet\xspace employs Matformer as the backbone encoder (Table~\ref{tab:results_model_agnostic}), it still achieves substantial average improvements of \textbf{7.53\%} on JARVIS and \textbf{7.87\%} on MP. This highlights that the performance gains primarily stem from the latent diffusion pretraining strategy rather than the choice of encoder alone. While DPF applies diffusion directly in the feature space, CrysLDNet\xspace operates in a smoother latent space, enabling it to capture underlying chemical and structural information more effectively. As a result, the learned representations are more enriched, expressive, and better suited for transfer to diverse downstream property prediction tasks.
+
+Second, compared to the strongest supervised baseline, PDDFormer, CrysLDNet\xspace achieves an average performance improvement of {\bf 4.26\%} on JARVIS and {\bf 4.90\%} on Materials Project (MP). These consistent gains over fully supervised models underscore the effectiveness of the pretrain–finetune paradigm in learning richer chemical and structural representations, which in turn leads to improved accuracy in crystal property prediction. The consistent gains over both supervised and other pretrained baselines indicate that the improvements stem primarily from the pretraining strategy itself rather than architectural modifications.
+
+Finally, a key observation is the clear dependence of performance gains on data availability. For properties with larger training sets, such as formation energy, bandgap (OPT), total energy, and Ehull (Table~\ref{tbl-datasets-details}), the improvements over PDDFormer are moderate yet consistent, with average gains of \textbf{3.0\%} on JARVIS and \textbf{4.45\%} on MP. In contrast, for properties with limited training data, including SLME, spillage, bulk modulus, and shear modulus (Table~\ref{tbl-datasets-details}), the improvements over PDDFormer are larger, with average gains increasing to \textbf{5.27\%} on JARVIS and \textbf{5.36\%} on MP.
+
+This suggests that when sufficient labeled data is available, finetuning (supervised training) already captures much of the relevant information, and pretraining provides an additional  benefit. However, when we have limited training data, latent diffusion pretraining acts as a strong inductive bias, allowing the model to leverage chemical and structural patterns learned during pretraining and transfer them effectively during finetuning.
+To confirm this hypothesis, we do an extensive experiment on a low data regime, which is discussed in  Section \ref{sec_sparse_result}.
+
+\begin{table}
+  \centering
+
+\resizebox{\columnwidth}{!}{
+      \begin{tabular}{l | c c |c c}
+        \toprule
+        Property &  Matformer & \textbf{CrysLDNet\xspace} & PDDFormer & \textbf{CrysLDNet\xspace} \\
+        & & (Matformer) & & (PDDFormer)\\
+        \midrule
+        Formation Energy & 0.033 & \textbf{0.029} & 0.027 & \textbf{0.026}\\
+        Bandgap (OPT) & 0.137 & \textbf{0.120} & 0.120 & \textbf{0.118}\\
+        Total Energy   & 0.035 & \textbf{0.029} & 0.028 & \textbf{0.027}\\
+        Ehull & 0.064 & \textbf{0.045} & 0.033 & \textbf{0.032} \\
+        Bandgap (MBJ) & 0.300 & \textbf{0.280} & 0.251 & \textbf{0.238} \\
+        Bulk Modulus (Kv) &  11.21 & \textbf{9.818} & 9.546 & \textbf{8.817} \\
+        Shear Modulus (Gv) & 10.76 & \textbf{9.108} & 8.808 & \textbf{8.428}  \\
+        SLME (\%) & 5.260 & \textbf{4.636} & 4.300 & \textbf{4.120} \\
+        Spillage & 0.398 & \textbf{0.349} & 0.358 & \textbf{0.340} \\
+         \midrule
+         \midrule
+         Formation Energy & 0.021 & \textbf{0.019} & 0.016  & \textbf{0.015}\\
+         Bandgap (OPT) & 0.211 & \textbf{0.188} & 0.189 & \textbf{0.184}\\
+         Bulk Modulus (Kv) & 0.043 & \textbf{0.038} & 0.034 & \textbf{0.032}\\
+         Shear Modulus (Gv) & 0.073 & \textbf{0.066} & 0.062 & \textbf{0.059}\\
+         \bottomrule
+      \end{tabular}
+      }
+   \caption{Backbone-agnostic evaluation of CrysLDNet\xspace. MAE comparison on JARVIS (top) and MP (bottom) datasets between vanilla Matformer and PDDFormer models and their corresponding CrysLDNet\xspace variants using the same backbones.}
+\label{tab:results_model_agnostic}
+\end{table}
+
+\subsection{Backbone-Agnostic Design}
+\label{sec:results_backbone}
+A key strength of the CrysLDNet\xspace framework is its backbone-agnostic design. The crystal graph encoder used within both the VAE and the downstream property predictor can be replaced with any crystal GNN, EGNN, or transformer-based architecture without modifying the remaining components of the pipeline. To evaluate the robustness and generality of the proposed latent pretraining framework, we instantiate CrysLDNet\xspace with two widely used crystal transformer encoders—Matformer and PDDFormer—and evaluate performance on nine properties from the JARVIS dataset and four properties from the Materials Project (MP) dataset.
+
+The mean absolute error (MAE) results, reported in Table~\ref{tab:results_model_agnostic}, compare the vanilla Matformer and PDDFormer models with their corresponding CrysLDNet\xspace variants that use the same backbones. Across all evaluated properties, the CrysLDNet\xspace variants consistently outperform their respective backbone models. These gains are observed for both Matformer- and PDDFormer-based encoders, indicating that the benefits of latent diffusion pretraining are not tied to a specific architectural choice.
+While the relative performance margins naturally decrease for more expressive encoders in well-populated data regimes, the improvements remain consistent. This trend is expected, as stronger backbones already capture a substantial portion of the underlying structure. Importantly, these results demonstrate that CrysLDNet\xspace provides complementary representational benefits and remains effective even when paired with sophisticated encoders, reinforcing its position as a future-proof pretraining framework.
+
+This observation naturally raises the question of how much leverage CrysLDNet\xspace provides in low-data regimes, where representation learning becomes more critical role. We investigate this setting in the following section.
+
+\begin{figure}
+\caption{Expressiveness of pretrained representations on the GNoME dataset. Comparison of \textbf{\textit{A}},\textbf{\textit{X}} and \textbf{\textit{L}} reconstruction between CrysDiff, DPF, and CrysLDNet\xspace.}
+\end{figure}
+
+\subsection{Results On Limited Training Setup}
+\label{sec_sparse_result}
+One key advantage of pretrain–finetune approaches over purely supervised models is their effectiveness in low-data settings. To evaluate this, we study the proposed latent pretraining framework under limited-data regimes by varying the amount of training data available during finetuning.  For comparison, we consider two supervised baselines, PDDFormer and Matformer, and evaluate them against their corresponding CrysLDNet\xspace variants, where PDDFormer and Matformer are used as the backbone encoders in CrysLDNet\xspace, respectively. The results, shown in Figure~\ref{fig:sparse_results}, are reported for four properties from the JARVIS dataset, which inherently contains limited training data.
+
+ This highlights that the knowledge acquired during pretraining is extremely beneficial in low-data settings.   Overall, these results demonstrate that latent diffusion pretraining learns richer and more transferable representations, making the model more robust and effective, particularly in sparse data regimes.
+\subsection{Expressiveness of Latent Representations}
+\label{sec:expressive_latent}
+We conduct an additional experiment to evaluate the expressiveness of representations learned through latent diffusion–based pretraining, in comparison with methods like CrysDiff and DPF that apply diffusion directly in feature space.
+For this study, we use the GNoME dataset, as it is used during pretraining, and pass each material through the pretrained encoders of CrysDiff, DPF, and CrysLDNet\xspace.
+
+We then assess their ability to reconstruct atom types (\textbf{\textit{A}}), atomic coordinates (\textbf{\textit{X}}), and lattice parameters (\textbf{\textit{L}}). Figure~\ref{fig:interpret} reports the atom-type prediction accuracy as well as the MAE for coordinate and lattice reconstruction. Compared to CrysDiff and DPF, CrysLDNet\xspace consistently achieves stronger performance across all reconstruction tasks, with higher accuracy for \textbf{\textit{A}} and lower MAE for \textbf{\textit{X}} and \textbf{\textit{L}}. These results indicate that latent diffusion–based pretraining learns more expressive representations that better capture meaningful structural information. Since crystal properties are inherently dependent on atomic configurations and lattice geometry, embeddings that better recover structural information are particularly effective for supporting downstream property prediction tasks.
+
+\begin{table}[!htb]
+
+\centering
+\resizebox{1.0\columnwidth}{!}{
+
+\begin{tabular}{c | c | c |c |c}
+\toprule
+\shortstack{Experiment Setup} & CrysGNN & CrysDiff & DPF & \textbf{CrysLDNet\xspace} \\
+\midrule
+\shortstack{Finetune on DFT \\ Test on Expt}  & 0.253  & \underline{0.211} & 0.217  & \textbf{0.205} \\
+\shortstack{Finetune on DFT + 20\% Expt \\ Test on 80\% Expt} & 0.135  & \underline{0.102} & 0.109  & \textbf{0.097} \\
+\shortstack{Finetune on DFT + 80\% Expt \\ Test on 20\% Expt} & 0.096 & 0.087 & \underline{0.070}  & \textbf{0.068}\\
+\bottomrule
+\end{tabular}}
+\caption{MAE on OQMD-EXP under zero-shot and 20\% to 80\% experimental finetuning, evaluating DFT error mitigation.}
+\label{tab:exp_settings}
+\end{table}
+
+\subsection{Results Using Experimental Data}  Prior work shows that pretraining followed by finetuning on limited experimental data can partially mitigate this bias~\citep{das2022crysxpp,das2023crysgnn}.  Here, we use the OQMD-EXP dataset~\cite{kirklin2015open}. All models are first trained on DFT formation energies and evaluated under three settings: zero-shot testing on the full experimental dataset, finetuning on 20\% of the experimental data with testing on the remaining 80\%, and finetuning on 80\% with testing on the remaining 20\%.
+
+\begin{table}[!htb]
+  \centering
+
+  \setlength{\tabcolsep}{5mm}
+  \resizebox{1.0\columnwidth}{!}{
+  \begin{tabular}{l| c| c| c| c}
+\toprule
+Epoch & Bulk Modulus & Shear Modulus & SLME & Spillage \\
+& (Kv)  & (Gv)  & (\%) & \\
+\toprule
+
+5 & 10.35 & 9.674 & 4.740 & 0.356\\
+10 & 10.27 & 9.655 & 4.695 & 0.355\\
+20 & 10.16 & 9.492 & 4.651 & 0.352\\
+30 & 9.912 & 9.369 & 4.647 & 0.351\\
+50 & \textbf{9.818} & \textbf{9.108} & \textbf{4.636} & \textbf{0.349}\\
+\bottomrule
+\end{tabular}}
+\caption{{Ablation Studies on VAE latent on epochs CrysLDNet\xspace. Here we use matformer variant of CrysLDNet\xspace.}}
+\label{tab:ablation_new_latent}
+\end{table}
+
+\subsection{Influence of each component of CrysLDNet\xspace}
+\label{sec_ablation}
+The pretraining of CrysLDNet\xspace involves a VAE and a Latent Diffusion Model. To better understand the contribution of each component, we analyze its effects on downstream property prediction tasks. Specifically, we design two ablation experiments: (a) \textit{VAE Only}  and (b) \textit{LDM Only}.
+In VAE Only case, we employ only the VAE component using the loss in Eq.~\ref{eq:ae_loss}, and then finetune the encoder on the downstream tasks. The LDM-Only model does not include a VAE; instead, it uses a PDDFormer encoder with randomly initialized parameters that produce latent representations, and the latent diffusion model operates on that.
+Both the encoder and the denoising network are trained jointly from scratch, and the encoder is further finetuned for downstream tasks. We report the results for four properties from JARVIS-DFT dataset in Table~\ref{tab:ablation} (Top). Across both setups, we observe performance degradation for all properties, highlighting the importance of incorporating both modules during pretraining.
+Notably, pretraining with only the LDM achieves comparatively lower errors than only the VAE. This shows the role of diffusion models in capturing richer representations, compared to unsupervised pretraining with only the VAE. Further, in the VAE pretraining phase, we jointly reconstruct \textbf{\textit{A}}, \textbf{\textit{X}} and \textbf{\textit{L}}. To understand the impact of each of these reconstruction objectives, we conduct an ablation study where only subsets of atom types, coordinates, and lattice structures are reconstructed. The results, reported in Table~\ref{tab:ablation} (Bottom), show performance degradation compared to CrysLDNet\xspace, indicating that reconstructing all three $(\textbf{\textit{A}}, \textbf{\textit{X}}, \textbf{\textit{L}})$ during VAE pretraining leads to better performance.
+
+\subsection{Analysis of the Latent Space Learned by the Encoder}
+We measure the Mutual Information (MI) between the learned latent representations and the underlying material structure to quantify how much structural information is preserved by the encoder~\citep{hjelm2018learning}. Specifically, we compute the MI $I(Z; X)$ between the latent embeddings $Z=f(x)$ and the structural attributes $X$, using it as a measure of encoder expressiveness and the extent to which structural information is retained within the latent space. We compare the VAE-only model with the full CrysLDNet framework (VAE + LDM) by evaluating MI over the entire GNoME pretraining dataset. For each crystal, latent embeddings are extracted from both models, and their MI is computed with respect to atom types and atomic coordinates. The reported values correspond to the average MI across the dataset. CrysLDNet achieves substantially higher MI for both atom types (VAE: 3.0906 $\rightarrow$ CrysLDNet: 4.5465) and atomic coordinates (VAE: 1.3124 $\rightarrow$ CrysLDNet: 2.4864), indicating that latent diffusion refinement produces richer, more expressive, and structurally grounded representations.
+\\
+We posit that more expressive latent representations directly translate into improved downstream property-prediction performance. This is consistent with the results in Table~\ref{tab:ablation}, where CrysLDNet outperforms the VAE-only baseline.
+To examine this effect in greater detail, we performed an ablation study in which VAE latents were progressively refined by the LDM for varying numbers of training epochs. We observed that, with increasing epochs, the LDM consistently enhanced the VAE representations, leading to monotonic improvements in property-prediction accuracy. We report the representative results on four properties from the JARVIS dataset, present in Table~\ref{tab:ablation_new_latent}.
+\subsection{Smoothness of the Latent Space}
+
+While mutual information does not directly quantify geometric smoothness, it reflects how effectively the latent space preserves the underlying crystal structure. In practice, representations that retain meaningful structural information while suppressing noise tend to exhibit stable and consistent behavior under small input perturbations. The diffusion process further promotes such stability by learning to recover clean representations from noisy inputs, indicating the emergence of a well-behaved latent space. Therefore, mutual information serves as an indirect indicator of latent smoothness. To provide a more direct evaluation of smoothness, we additionally perform a local perturbation analysis~\cite{rifai2011contractive} on the full GNoME dataset. Given a perturbed input $x' = x + \epsilon$, where $\epsilon$ denotes perturbation noise and $f(\cdot) = \mathcal{E}_\phi(\cdot)$ denotes the pretrained encoder,  we measure the latent response as:
+\begin{equation}
+\Delta(\sigma)=||\text{pool}(f(x'))-\text{pool}(f(x))||_{2}
+\end{equation}
+where $\text{pool}(\cdot)$ denotes the graph-level readout operation that aggregates node-level latent embeddings into a crystal-level representation. In a smooth latent space, small perturbations in the input are expected to induce only small and continuous changes in the latent representation. This behavior is illustrated in Figure~\ref{fig:smoothness}(a) and (b). Specifically, Figure~\ref{fig:smoothness}(a) shows that the pooled latent shift increases smoothly and approximately linearly with the perturbation scale $\sigma$, indicating a continuous and well-behaved response to input variations. Furthermore, Figure~\ref{fig:smoothness}(b) demonstrates that the cosine similarity between the original and perturbed latent representations remains very high ($\approx 1$ for small perturbations and $>0.97$ even at larger noise levels) and decreases gradually as $\sigma$ increases. Together, these observations indicate that the latent representations vary continuously and remain stable under perturbations, providing evidence for locally smooth latent mappings~\cite{alain2014regularized}.
+
+\subsection{Additional Results} Appendix~\ref{latent-variance-stability} presents the latent variance analysis, while Appendix~\ref{Invariance-diffusion} demonstrates the preservation of invariance during the diffusion stage. Appendix~\ref{appendix_results} outlines additional experiments: performance across structural complexity~\ref{Structural-Complexity}, pretraining complexities~\ref{pre-train-compx}, and statistical significance test~\ref{statistical-test}, effect of reconstruction loss in stage 2~\ref{Reconstruction-loss}, unified backbone and pretraining comparison~\ref{unified-backbone}, and comparison of pretraining strategies under GNoME dataset~\ref{unified-genome}.
+
+\appendix
+\section*{Limitations and Future Work}
+CrysLDNet\xspace is pretrained on the GNoME dataset (380K crystals), which already constitutes a large-scale pretraining corpus and can naturally scale to even larger versions (e.g., 500K crystals). Since pretraining is performed only once and the learned encoder can be reused across multiple downstream tasks, the overall computational cost remains practical. Although CrysLDNet\xspace is backbone-agnostic, it depends on symmetry-preserving encoders to learn physically meaningful representations. Furthermore, the framework can be extended to other atomistic domains, such as surfaces or non-periodic systems, by adapting the VAE encoder to respect the corresponding symmetry properties, while leaving the latent diffusion framework itself unchanged.
+
+\begin{figure}
+\caption{(a) A periodic crystal structure represented as a point cloud of atoms arranged in repeating patterns, along with a magnified view of a unit cell. (b) A multigraph representation of the unit cell. (c) Rotational, translational, and periodic symmetries of the crystal.}
+\end{figure}
+
+\section{Multi-graph Construction for Crystals}
+\label{crystal_multigraph}
+Most of the state-of-the-art GNN frameworks for crystal property prediction realize a crystal material as a multi-graph structure $\mathcal{G} =(\mathcal{V}, \mathcal{E}, \mathcal{X}, \mathcal{F} )$ as shown in Figure~\ref{fig:prilims_figure}(b) as proposed by CGCNN~\cite{xie2018crystal}. $\mathcal{G}$ is an undirected weighted multi-graph where $\mathcal{V}$ denotes the set of nodes or atoms present in a unit cell of the crystal structure. $\mathcal{E}=\{(u,v,k_{uv})\}$ denotes a multi-set of node pairs and $k_{uv}$ denotes number of edges between a node pair $(u,v)$. $\mathcal{X}=\{(x_{u} | u \in \mathcal{V} )\}$ denotes 92 dimensional node feature set proposed by CGCNN~\cite{xie2018crystal}. It includes different chemical properties like electronegativity, valence electron, covalent radius, etc. Finally, $\mathcal{F}=\{\{s^k\}_{(u,v)} |  (u,v) \in \mathcal{E}, k\in\{1..k_{uv}\}\}$ denotes the multi-set of edge weights where $s^k$ corresponds to the $k^{th}$ bond length between a node pair $(u,v)$, which signifies the inter-atomic bond distance between two atoms.
+
+\section{Symmetry in Crystal Structure}
+\label{crystal_symmetry_app}
+Crystal materials satisfy physical symmetry properties~\cite{dresselhaus2007group,zee2016group}, one of the major challenges is the learned representation must satisfy invariance w.r.t. translation, rotation, and periodic transformations.
+\begin{itemize}
+
+    \item \textbf{\textit{Rotational Invariance :}} If we rotate the atom coordinates and lattice matrix, the material remains unchanged. Formally, using any orthogonal rotational matrix $\mathbf{Q} \in R^{3 \times 3}$ (satisfying $\mathbf{Q}^T\mathbf{Q}= \mathbf{I}$), if we rotate $\textbf{\textit{X}}$ and $\textbf{\textit{L}}$ of any material $ \textbf{\textit{M}}$ and generate new $\textbf{\textit{M}}_\textbf{\textit{R}}=(\textbf{\textit{A}},\textbf{\textit{QX}},\textbf{\textit{QL}})$, then actually different representations of the same material.
+
+    \item \textbf{\textit{Periodic Translation Invariance :}} If we translate the atom coordinates by a random vector, it will not change the structure of the material. Also, since the atoms in the unit cell can periodically repeat itself infinite times along the lattice vector, there can be many choices of unit cells and coordinate matrices representing the same material.
+    Formally, given any material $ \textbf{\textit{M}}=(\textbf{\textit{A}},\textbf{\textit{X}},\textbf{\textit{L}})$, if we translate $\textbf{\textit{X}}$ by an arbitrary translation vector $\mathbf{u} \in \mathbb{R}^{3}$ and if there exist a function $w[\textbf{\textit{X}}]:= \textbf{\textit{X}}-\floor{\textbf{\textit{X}}}$, new generated material $\textbf{\textit{M}}_\textbf{\textit{P}} =(\textbf{\textit{A}},w(\textbf{\textit{X}}+\mathbf{u}\mathbf{1}^T),\textbf{\textit{L}})$ will be the same as $ \mathbf{\textit{M}}$. Hence the structure of a crystal remains the same when applying periodic translation to $\textbf{\textit{X}}$.
+\end{itemize}
+
+\section{Diffusion Models for Crystal Materials}
+\label{prelim_diffusion_crystal}
+Diffusion models are popular generative models that are formulated using a T-steps Markov Chain. Given a data point $\mathbf{d}_0$, the forward diffusion process gradually corrupts the data point over $T$ steps, by adding a small amount of Gaussian noise at each step:
+\begin{equation}
+    \label{eq:forward}
+        q(\mathbf{d}_{t}|\mathbf{d}_{0}) = \mathcal{N} (\mathbf{d}_{t}|\sqrt{\bar{\alpha}_{t}}\mathbf{d}_{0}, \ (1 \ - \ \bar{\alpha}_{t})\mathbf{I} )
+\end{equation}
+where, $\bar{\alpha}_{t} = \prod_{k=1}^{t} \alpha_{k}$, $\alpha_{t} = 1-\beta_{t}$ and $\{ \beta_{t} \in (0,1) \}^{T}_{t=1}$ controls the variance of diffusion step following certain noise scheduler. Further, the reverse denoising process, which is parameterized, begins with a Gaussian noise input $\mathbf{d}_T \sim \mathcal{N}(\mathbf{0},\mathbf{I})$ and incrementally denoises the intermediate noisy variables $\mathbf{d}_{T:1}$ to approximate the clean data $\mathbf{d}_0$ following the target data distribution:
+\begin{equation}
+    \label{eq:backward}
+    \begin{split}
+        p_\theta(\mathbf{d}_{t-1} | \mathbf{d}_{t}) = \mathcal{N} \big \{ \mathbf{d}_{t-1} \ ; \ \mu_\theta (\mathbf{d}_{t-1},t), \rho^2_t \mathbf{I} \big \}
+    \end{split}
+\end{equation}
+where $\rho_t$ is a predefined variance and mean $\mu_\theta$ is typically modeled using some neural network (U-Net for images). However, leveraging diffusion models to generate new crystal materials is challenging due to the highly multi-modal nature of their joint distribution, where each component has an independent structure and a distinct modality. On the one hand, atom types are discrete, while lattice parameters are continuous; additionally, atomic fractional coordinates are continuous but exhibit periodicity. As a result, each variable necessitates an independent diffusion framework to accommodate its unique structure.
+
+\xhdr{Diffusion on Atom Type (\textbf{\textit{A}})} Atom Type Matrix $\textbf{\textit{A}} \in \mathbb{R}^{N \times k}$ can be considered as N discrete variables belonging to k classes and discrete diffusion model (D3PM)~\citep{austin2021structured} can be leveraged for diffusion on \textbf{\textit{A}}. In specific, with \textbf{\textit{a}} as the one-hot representation of atom \textit{a}, the transition probability for the forward process is $q(\textbf{\textit{a}}_t | \textbf{\textit{a}}_{t-1}) = Cat(\textbf{\textit{a}}_t;\textbf{\textit{p}} = \textbf{\textit{a}}_{t-1}\textbf{\textit{Q}}_{t})$, where $Cat(\textbf{\textit{a}};\textbf{\textit{p}})$ is a categorical distribution over \textbf{\textit{a}} with probabilities \textbf{\textit{p}} and $\textbf{\textit{Q}}_{t}$ is the Markov transition matrix at time step t, defined as $[\textbf{\textit{Q}}_{t}]_{i,j} = q(\textbf{\textit{a}}_t = i | \textbf{\textit{a}}_{t-1} = j)$. Different choices of $\textbf{\textit{Q}}_{t}$ and corresponding stationary distributions are proposed by~\citep{austin2021structured} which provides flexibility to control the data corruption and denoising process.
+
+\xhdr{Diffusion on Atom Coordinates (\textbf{\textit{X}})} Coordinate Matrix $\textbf{\textit{X}}=[\textbf{\textit{x}}_1,\textbf{\textit{x}}_2,...,\textbf{\textit{x}}_N]^T \in \mathbb{R}^{N \times 3}$ contains fractional coordinates of constituent atoms, that resides in quotient space $\mathbb{R}^{N \times 3} / \mathbb{Z}^{N \times 3}$ induced by the crystal periodicity. Hence, it is not suitable to apply DDPM to model \textbf{\textit{X}}, since the Gaussian distribution used in DDPM is unable to model the cyclical and bounded domain of \textbf{\textit{X}}. Hence at each step of forward diffusion, noise sampled from Wrapped Normal (WN) distribution~\citep{de2022riemannian} is added to \textbf{\textit{X}} and during denoising  Score Matching Network~\citep{song2019generative,song2020improved} is leveraged to model underlying transition probability.
+
+\xhdr{Diffusion on Lattice (\textbf{\textit{L}})} Lattice Matrix $\textbf{\textit{L}}=[{l}_1,{l}_2,{l}_3]^T \in \mathbb{R}^{3 \times 3}$ is a global feature of the material which determines the shape and symmetry of the unit cell structure. Since \textbf{\textit{L}} is in continuous space, we leverage the idea of the Denoising Diffusion Probabilistic Model (DDPM)~\citep{ho2020denoising} for diffusion on \textbf{\textit{L}}.
+
+During the reverse denoising process, a key challenge is ensuring that the learned distribution of material structures adheres to periodic E(3) invariance. To address this, existing works have utilized variants of periodic-E(3)-equivariant GNN models, such as GemNet~\citep{klicpera2021gemnet}, or  CSPNet~\citep{jiao2023crystal}, as backbone denoising networks to guide the denoising process. Training the denoising network involves an aggregated objective function that combines cross-entropy loss, score matching loss, and $l_2$ loss for atom types, coordinates, and lattice parameters, respectively. Existing pretraining approaches~\cite{song2024diffusion,shen2025denoising} typically operate in high-dimensional feature spaces and apply diffusion-based pretraining directly on unlabeled data. Such heterogeneous modeling requires complex denoising architectures and a large number of diffusion steps to obtain high-quality crystal representations. To overcome this limitation, we propose performing pretraining in a lower-dimensional, smoother latent space, which not only enhances the learning process but also preserves essential structural and chemical information.
+
+\section{Joint VAE–Flow Training Stability}
+\label{joint-vae-flow}
+Joint VAE–Flow training can become unstable and may cause the encoder to collapse, but this usually happens when the encoder is trained from scratch with random initialization. A common and effective solution is to pretrain the encoder so that it starts from a meaningful state. In our case, the encoder is not trained from scratch; rather, we first pretrain the encoder using a VAE with a reconstruction loss over atom types, coordinates, and lattice, along with a KL regularizer (Eq. 3). Only after this step, the encoder is further refined during joint training with the LDM (Algorithm 1, Stage 2). This warm start with VAE ensures that the encoder already produces meaningful, non-collapsed latent representations, which the LDM then improves rather than driving toward a trivial constant output.
+\\
+However, to investigate this phenomenon further, we compared the losses of (i) a standard LDM trained without our pretrained encoder(without VAE) and (ii) our full CrysLDNet model, and the results for 50 epochs are reported in Figure~\ref{fig:crystldm_losses}.
+\\
+In the first setting, the loss collapses almost immediately: it drops from $1.43 \rightarrow 0.16 \rightarrow 0.07 \rightarrow 0.03$ within the first four epochs, and reaches the order of $10^{-3}-10^{-4}$ by epoch 12 e.g., 0.00148 at epoch 12 and (0.00063) at epoch 20). By epoch 50, the loss falls to $1.7\times10^{-4}$, indicating convergence to a near-trivial solution. Such extremely rapid loss decay is consistent with the encoder collapsing to an almost constant latent representation, allowing the flow network to minimize the matching loss trivially.
+\\
+In sharp contrast, CrysLDNet\xspace does not exhibit this behavior. Its loss decreases much more gradually—from (5.39) (epoch 1) to (0.88), (0.32), and (0.11) in the first four epochs—and stabilizes in the range of $10^{-3}-10^{-2}$ during mid-training (e.g., (0.0083) at epoch 9, (0.0039) at epoch 12, (0.0026) at epoch 17). Even at epoch 20, the loss remains at (0.00319), which is significantly higher than the collapsed LDM baseline ((0.00063)), reflecting a non-collapsed and more expressive encoder.
+\\
+This comparison clearly shows that collapse occurs only when the encoder lacks reconstruction or KL constraints (LDM without VAE), whereas the full CrysLDNet training remains stable and avoids the degenerate constant-latent solution the reviewer described.
+
+\begin{figure}
+\caption{Mean latent variance during Stage 2 diffusion training. The latent variance remains stable and consistently non-zero throughout training, indicating that the latent space does not collapse and continues to preserve meaningful representation diversity.}
+\end{figure}
+
+\section{Latent Variance Stability of CrysLDNet\xspace}
+\label{latent-variance-stability}
+To directly verify that Stage 2 does not drive the encoder toward a trivial representation, we track the mean variance of node-level latent embeddings during Stage 2 on a fixed validation batch. As shown in Figure~\ref{fig:latent_variance}, after a brief initial transient, the latent variance remains stable and clearly non-zero (approximately 1.9–2.05) across epochs, indicating that the latent space preserves meaningful expressive capacity rather than collapsing to a constant or degenerate solution.
+\section{Preservation of Invariance in the Diffusion Stage}
+\label{Invariance-diffusion}
+In the first stage, the use of PDDFormer as the VAE encoder already ensures rotational and translational invariance in the learned latent space. Since the DiT denoiser operates entirely on these invariant latent representations, the model design inherently preserves these properties. To further validate this, we now conduct an additional experiment where we apply rotation and translation to the same crystal and compare the denoised latent outputs. We observe high cosine similarity (0.985) and negligible differences (MAE $\approx$ 1e-6), confirming strong consistency under geometric transformations. These results verify that the latent diffusion stage preserves the invariances established in the first stage.
+\section{Experimental Setup}
+\label{exp-setup}
+\subsection{Implementation/ Hyperparameters details}
+\label{exp-implement}
+All experiments are conducted on shared servers equipped with [REDACTED]. We pre-train the first stage for 50 epochs and the second stage for another 50 epochs using the AdamW optimizer with a batch size of 256, a learning rate of 1e-3, weight decay of $10^{-5}$, and a one-cycle scheduler. We then fine-tune the model on downstream crystal property prediction tasks for 1000 epochs with a batch size of 32, while keeping all other hyperparameters identical to those used during pre-training.
+
+\begin{table}[ht]
+\centering
+  \resizebox{0.5\textwidth}{!}{
+  \begin{tabular}{lccccc}
+    \toprule
+    Metric & $|C|$ & $|A|$ & $|T|$ & Volume & Density \\
+    \midrule
+    Max  &  & 40   & 6 & 9291.69 & 24.10 \\
+    Min  & 380740 & 2    & 2 & 25.84   & 0.18 \\
+    Mean &  & 4.10 & 4 & 436.96  & 8.34 \\
+    Var  &   & 0.46 & 0 & 62283.63 & 7.38 \\
+    \bottomrule
+  \end{tabular}}
+  \caption{Statistics of the GNoME dataset. Max, Min, Mean, and Var denote the maximum, minimum, average, and variance, respectively. $|A|$, $|T|$, and $|C|$ represent the number of atoms per crystal, the number of atom types per crystal, and the total number of crystal structures.}
+  \label{tab:pretrain-stats}
+\end{table}
+
+\begin{table}
+  \centering
+  \small
+    \setlength{\tabcolsep}{10 pt}
+  \begin{tabular}{cccc}
+    \toprule
+
+    Property & Unit & Data-size & Train/Valid/Test\\
+    \midrule
+     Formation Energy & $eV/(atom)$ &  69239 & 60000/5000/4239 \\
+     Bandgap (OPT)    & $eV$ & 69239  & 60000/5000/4239 \\
+    Bulk Modulus (Kv)  & GPa & 5450 & 4664/393/393\\
+    Shear Modulus (Gv)  & GPa & 5450 & 4664/393/393\\
+    \midrule
+    Formation Energy & $eV/(atom)$ & 55723 & 44578/5572/5572\\
+    Bandgap (OPT)    & $eV$ & 55723 & 44578/5572/5572\\
+    Total Energy    & $eV/(atom)$ & 55723 & 44578/5572/5572\\
+    Ehull    & $eV$ & 55370 & 44296/5537/5537\\
+    Bandgap (MBJ)    & $eV$ & 18171 & 14537/1817/1817\\
+    Bulk Modulus (Kv)    & GPa & 19680 & 15744/1968/1968\\
+    Shear Modulus (Gv)    & GPa & 19680 & 15744/1968/1968\\
+    SLME (\%)    & No unit & 9066 & 7254/906/906\\
+    Spillage    & No unit &  11377 & 9101/1138/1138\\
+     \bottomrule
+  \end{tabular}
+  \caption{Summary of different crystal properties in Materials Project (Top)  and JARVIS-DFT (Bottom)  datasets. Here we present total count and train/valid/test split for each properties in MP and JARVIS-DFT datasets.}
+   \label{tbl-datasets-details}
+\end{table}
+
+\subsection{Evaluation metrics}
+\label{exp-eval-metric}
+Following prior works~\citep{choudhary2021atomistic,xie2018crystal}, we use the Mean Absolute Error (MAE) between predicted and true property values to evaluate the performance of all baseline models on the crystal property prediction task.
+\[
+\text{MAE}(\mathcal{M}, f) = \frac{1}{m} \sum_{i=1}^{m} \left| f(\mathcal{M}_i) - y_i \right|
+\]
+
+\section{Additional Results}
+\label{appendix_results}
+
+\begin{figure}
+\caption{Local perturbation stability analysis. (a) Pooled latent shift grows smoothly with perturbation scale. (b) Cosine similarity between original and perturbed latent representations remains high even under larger perturbations, indicating a smooth and robust latent space.}
+\end{figure}
+
+\begin{figure}
+\caption{Effect of fine-tuning data size on MAE for Bandgap (MBJ), Bulk Modulus, Shear Modulus, and SLME across crystal structures of varying complexity ($N\leq5$, $5<N<10$, $N>10$) on JARVIS, comparing CrysLDNet vs PDDFormer.}
+\end{figure}
+
+\subsection{Performance Across Structural Complexity} For each category, we repeat the limited-data protocol described in Section 4.4, where the same fraction of labeled samples is used for fine-tuning within the corresponding complexity bucket, and evaluation is conducted on the matching held-out test subset. This controlled setup allows us to examine whether the advantages of pretraining remain consistent across different structural regimes, rather than being averaged over the entire dataset.  These findings suggest that the benefits of latent diffusion pretraining become increasingly significant as structural complexity grows.
+
+\begin{table}[!htb]
+\centering
+
+  \setlength{\tabcolsep}{5mm}
+  \resizebox{\textwidth}{!}{
+\begin{tabular}{l@{} | c@{} | c@{}c@{}c}
+\hline
+Parameters & DPF & VAE & LDM & \textbf{CrysLDNet\xspace} (Total) \\
+\hline
+Resources Used for Pre-Training &
+\begin{tabular}{c}1× [REDACTED] \\ [REDACTED] server\end{tabular} &
+\begin{tabular}{c}1× [REDACTED] \\ [REDACTED] server\end{tabular} &
+\begin{tabular}{c}1× [REDACTED] \\ [REDACTED] server\end{tabular} &
+\begin{tabular}{c}1× [REDACTED] \\ [REDACTED] server\end{tabular} \\
+\hline
+Memory & [REDACTED] & [REDACTED] & [REDACTED] & [REDACTED] \\
+
+\hline
+Total Training Time & [REDACTED] & [REDACTED] & [REDACTED] & [REDACTED] \\
+\hline
+GPU Hours (for Training) & [REDACTED] & [REDACTED] & [REDACTED] & [REDACTED]\\
+\hline
+\end{tabular}
+}
+\caption{Comparison of Computational Resources and Pre-Training Costs Across Models.}
+\label{tab:computation}
+\end{table}
+
+\subsection{Pretraining Complexities}
+\label{pre-train-compx}
+Our two-stage pretraining (VAE + LDM) is slightly more expensive than a single-stage model like DPF. For clarity, we report the training times on [REDACTED] server. DPF requires $\approx$ [REDACTED] ([REDACTED]) in total, while our VAE and LDM stages take $\approx$ [REDACTED] ([REDACTED]) and [REDACTED] ([REDACTED]) respectively, for a total of [REDACTED] ([REDACTED]). We have reported more details in Table-\ref{tab:computation}. Overall, this cost remains manageable in practice and is only incurred once during pretraining.
+
+\begin{table*}[!htb]
+\centering
+\setlength\tabcolsep{3pt}
+
+{
+\resizebox{0.95\textwidth}{!}{
+\begin{tabular}{l|cccc|cccc}
+\toprule
+{Property} & {PDDFormer} & \multicolumn{3}{c|}{\shortstack{\textbf{CrysLDNet\xspace}\\(PDDFormer)}} & {Matformer} & \multicolumn{3}{c}{\shortstack{\textbf{CrysLDNet\xspace}\\(Matformer)}} \\
+\cmidrule(lr){3-5} \cmidrule(lr){7-9}
+ &  & Mean$\pm$Std & CI & P-Value &  & Mean$\pm$Std & CI & P-Value \\
+\midrule
+Formation Energy & 0.027 & {0.026$\pm$0.0004} & (0.0255, 0.0265) & 0.005 & 0.0325 & 0.029$\pm$0.001 & (0.028, 0.030) & 0.001  \\
+Bandgap & 0.120 & {0.118$\pm$0.001} & (0.117, 0.119) & 0.011 & 0.137 & 0.120$\pm$0.010 & (0.108, 0.132) & 0.019 \\
+Total Energy & 0.028 & {0.027$\pm$0.0002} & (0.0268, 0.0272) & 0.0003 &  0.035 & 0.029$\pm$0.002 & (0.027, 0.031) & 0.003  \\
+Ehull & 0.033 & {0.032$\pm$0.0005} & (0.031, 0.033) & 0.011 & 0.064 & 0.045$\pm$0.009 & (0.034, 0.056) & 0.010 \\
+mbj Bandgap & 0.251 & {0.238$\pm$0.004} & (0.233, 0.243) & 0.007 &  0.300 & 0.280$\pm$0.010 & (0.268, 0.292) & 0.011 \\
+Bulk Modulus & 9.546 & {8.817$\pm$0.240} & (8.519, 9.115) & 0.0024 & 11.21 & 9.818$\pm$1.000 & (8.576, 11.060) & 0.035  \\
+Shear Modulus & 8.808 & {8.428$\pm$0.100} & (8.304, 8.552) & 0.003 & 10.76 & 9.108$\pm$1.100 & (7.742, 10.474) & 0.028 \\
+SLME & 4.300 & {4.120$\pm$0.010} & (4.108, 4.132) & 0.0006 &  5.260 & 4.636$\pm$0.400 & (4.139, 5.133) & 0.025 \\
+Spillage & 0.358 & {0.340$\pm$0.007} & (0.331, 0.349) & 0.004 & 0.398 & 0.349$\pm$0.010 & (0.337, 0.361) & 0.0004 \\
+\bottomrule
+\end{tabular}}
+}
+
+\caption{{Statistical comparison of CrysLDNet across PDDformer and Matformer backbone models. }}
+\label{tab:crysldnet_subtables}
+\end{table*}
+
+\subsection{Statistical Significance of The Results} For each variant of CrysLDNet\xspace, we conduct five independent runs with different random seeds and report the mean, standard deviation, and 95\% confidence interval (CI). In addition, for each backbone, we compute paired t-test p-values to assess the statistical significance of the improvements. Specifically, we select PDDFormer, and Matformer, along with the corresponding variants of CrysLDNet\xspace that use these encoders as backbones, to evaluate statistical significance. The complete results on JARVIS dataset are presented in Table~\ref{tab:crysldnet_subtables}.
+
+\subsection{Effect of Reconstruction Loss in Stage 2 Latent Diffusion Training}
+\label{Reconstruction-loss}
+The objectives of the two training stages are fundamentally different. In Stage 1, the VAE encoder learns a smooth and compact latent representation of 3D crystal structures through reconstruction loss, which enforces local structure-level fidelity. In Stage 2, the objective shifts toward refining these representations using latent diffusion, which promotes distribution-level consistency and encourages the latent space to evolve into a smooth and invariant manifold. Retaining reconstruction loss during this stage can introduce conflicting optimization objectives: reconstruction emphasizes exact input recovery, whereas diffusion encourages flexibility and global structure modeling. Consequently, enforcing reconstruction in Stage 2 may overly constrain the latent space and hinder the learning of more transferable and task-relevant representations. To validate this design choice, we perform an ablation study where reconstruction loss is retained during Stage 2 training (LDM+Decoder). As shown in Table~\ref{tab:reviewer_2_LDM_Decoder}, this variant consistently underperforms CrysLDNet\xspace across multiple JARVIS-DFT downstream tasks, demonstrating that removing reconstruction loss in Stage 2 leads to more effective representation learning and improved downstream performance.
+
+\begin{table*}[!htb]
+\centering
+\resizebox{0.80\textwidth}{!}{
+\begin{tabular}{l|cccc|c}
+\toprule
+Property & CrysXPP & Crystal Twins & CrysGNN & DPF & \textbf{CrysLDNet\xspace}\\
+\midrule
+
+\midrule
+Formation Energy   & 0.033 & 0.030 & 0.031 & \underline{0.029} & \textbf{0.026} \\
+Bandgap (OPT)      & 0.129 & 0.129 & 0.127 & \underline{0.120} & \textbf{0.118} \\
+Total Energy       & 0.038 & 0.031 & 0.032 & \underline{0.029} & \textbf{0.027} \\
+Ehull              & 0.039 & 0.038 & 0.037 & \underline{0.034} & \textbf{0.032} \\
+Bandgap (MBJ)      & 0.266 & 0.266 & 0.262 & \underline{0.249} & \textbf{0.242} \\
+Bulk Modulus (Kv)  & 9.575 & 9.281 & 9.394 & \underline{9.248} & \textbf{8.817} \\
+Shear Modulus (Gv) & 8.842 & 8.835 & 8.821 & \underline{8.604} & \textbf{8.528} \\
+SLME (\%)          & 4.632 & 4.602 & 4.615 & \underline{4.534} & \textbf{4.256} \\
+Spillage           & 0.362 & 0.359 & 0.368 & \underline{0.354} & \textbf{0.340} \\
+\midrule
+
+\midrule
+Formation Energy   & 0.025 & 0.025 & 0.022 & \underline{0.017} & \textbf{0.015} \\
+Bandgap (OPT)      & 0.210 & 0.211 & 0.205 & \underline{0.188} & \textbf{0.184} \\
+Bulk Modulus (Kv)  & 0.042 & 0.042 & 0.037 & \underline{0.035} & \textbf{0.032} \\
+Shear Modulus (Gv) & 0.065 & 0.067 & 0.063 & \underline{0.061} & \textbf{0.059} \\
+\bottomrule
+\end{tabular}}
+\caption{MAE comparison of pretrain--finetune methods on JARVIS-DFT (top) and Materials Project (bottom) benchmarks, where all methods are re-implemented using the PDDFormer encoder backbone and pretrained on the GNoME dataset under identical settings.}
+\label{tab:reviewer_3_PDDformer_backbone}
+\end{table*}
+
+\subsection{Unified Backbone and Pretraining Evaluation}
+\label{unified-backbone}
+Table~\ref{tab:reviewer_3_PDDformer_backbone} presents a controlled comparison in which all pretrain–finetune methods are implemented using the same PDDFormer encoder backbone and pretrained on the large-scale GNoME dataset under identical training settings. This experimental setup enables a more direct comparison of the effectiveness of different pretraining strategies while minimizing the influence of backbone architecture.\\
+As shown in Table~\ref{tab:reviewer_3_PDDformer_backbone}, CrysLDNet\xspace consistently outperforms prior approaches across both the JARVIS-DFT and Materials Project (MP) benchmarks. In particular, CrysLDNet\xspace achieves average improvements of 4.68\% on JARVIS-DFT and 6.44\% on MP over the second-best method, DPF. These results demonstrate that the gains achieved by CrysLDNet\xspace arise from the proposed latent diffusion pretraining framework itself, rather than solely from the choice of encoder backbone.
+
+\begin{table}[!htb]
+\centering
+\setlength{\tabcolsep}{5mm}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l| c| c| c| c| c| c| c| c| c}
+\toprule
+Setup & Formation & Bandgap  & Total & Ehull & Bandgap & Bulk Modulus & Shear Modulus & SLME & Spillage \\
+       & Energy  & (OPT) & Energy &       & (MBJ)   & (Kv)         & (Gv)          & (\%) & \\
+\toprule
+CrysXPP & 0.047  & 0.177 & 0.052 & 0.129  & 0.381 & 12.902 & 10.365 & 5.121 & 0.374 \\
+CrysGNN & 0.035  & 0.131 & 0.035  & 0.063 & 0.309 & 10.660 & 9.912  & 4.786 & 0.359 \\
+Crystal Twins & 0.040  & 0.156 & 0.049 & 0.130  & 0.368 & 13.200 & 11.010 & 4.887 & 0.353 \\
+DPF & 0.029  & 0.122 & 0.032  & 0.059  & 0.311 & 10.430 & 9.596  & 5.129 & 0.358 \\
+\midrule
+\textbf{CrysLDNet}                   & \textbf{0.026} & \textbf{0.118} & \textbf{0.027} & \textbf{0.032} & \textbf{0.242} & \textbf{8.817} & \textbf{8.528} & \textbf{4.256} & \textbf{0.340} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Comparison of CrysLDNet with the pretrain-finetune models on the JARVIS dataset under a unified pretraining data setting, where all methods are pretrained on the GNoME dataset.}
+\label{tab:reviewer_4_genome}
+\end{table}
+
+\subsection{Comparison of Pretraining Strategies Under a Unified GNoME Dataset Setup}
+\label{unified-genome}
+To provide a controlled comparison of pretraining strategies, we additionally evaluate all pretrain–finetune baselines (CrysXPP, CrysGNN, Crystal Twins, and DPF) under a unified pretraining setup in which all methods are pretrained on the same large-scale GNoME dataset used by CrysLDNet\xspace. The corresponding results on the JARVIS-DFT benchmark are presented in Table~\ref{tab:reviewer_4_genome}. As shown in the table, CrysLDNet\xspace consistently achieves the best performance across all evaluated properties on JARVIS-DFT. These results demonstrate that, although large-scale pretraining benefits all methods, CrysLDNet\xspace is able to utilize the pretraining data more effectively, highlighting the advantage of the proposed latent diffusion–based pretraining framework beyond the impact of data scale alone.\\
+Following prior work such as DPF, our pretraining setup leverages the large-scale unlabeled GNoME dataset to maximize the benefits of self-supervised representation learning. As described in Section~\ref{exp-dataset}, we curate approximately 380K crystal structures from GNoME after removing overlaps with downstream datasets (JARVIS and Materials Project) to avoid data leakage, and filtering out structures that do not satisfy physical or chemical validity constraints.

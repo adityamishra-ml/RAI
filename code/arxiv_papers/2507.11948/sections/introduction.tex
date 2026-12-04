@@ -1,0 +1,33 @@
+\section{Introduction}
+\label{introduction}
+Writing efficient GPU kernels \cite{flash-attention, deepgemm, flash-infer} in domain-specific languages (CUDA \cite{cuda}, Triton \cite{triton}, ThunderKittens \cite{thunderkittens}, CUTLASS \cite{nvidia2025cutlass}, etc.) is critical for enabling AI systems' efficiency at scale, yet it remains difficult and costly due to the deep domain expertise required. This has led to a surge of interest in exploring how Large Language Models (LLMs) could help generate GPU kernels \cite{kernelbench, tritonbench, gtc-gpu-mode} using agentic systems \cite{nvidia-warp-drive, nvidia-kernel-agent, metr-kernel, sakana-ai-cuda-engineer, alphaevolve} that leverage extensive test-time compute. These inference-based approaches are inherently limited by the base models' capability in this domain. On the other hand, the presence of verifiable rewards in the form of correctness and speedup against a reference implementation makes reinforcement learning (RL) a natural approach. This leads to our investigation: \textit{How can we train a model using RL to solve the real-world engineering task of CUDA kernel generation?}
+
+GPU kernel generation emphasizes not just functional correctness, but more importantly performance --- distinguishing this code optimization problem from binary-reward tasks that involve passing unit tests \cite{swebench} or producing an acceptable proof \cite{minif2f}. Since speedup is a continuous goal, performance engineers take an iterative approach: they conduct many rounds of optimization based on previous kernel code, its execution result, and timing profiles. Hence, arriving at an optimized solution relies on multiple turns conditioned on previous execution feedback. In contrast, popular RL methods to train LLMs on verifiable rewards \cite{grpo-deepseek, rlvr-tulu3} rely on the outcome reward of a single turn (“single-turn RL training”). We hypothesize that explicitly incorporating successive turns of code generation, execution, and feedback into each RL training step (“multi-turn RL training”) better mirrors the iterative nature of kernel development, helping the model to learn more advanced code generation strategies that span multiple refinement turns.
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{figures/training-diagram.png}
+    \caption{Within each training step, the model iteratively generates, executes, and refines kernels over multiple turns. Kernels are rewarded individually, based both on their performance and their contribution to subsequent speedups: \texttt{K1}, for example, while incorrect, leads to both a correct, slow kernel, \texttt{K2}, and a correct, performant kernel, \texttt{K3}, and should thus be rewarded accordingly. This setup enables Kevin to learn advanced code generation strategies that span multiple turns. Note: \texttt{CoT}' is the summarized chain of thought (CoT).}
+    \label{fig:intro-multi-turn-fig}
+\end{figure}
+
+We design a simple yet effective multi-turn RL training recipe, shown in Figure \ref{fig:intro-multi-turn-fig}, that addresses the \emph{key challenges} of training for CUDA kernel generation and optimization:
+\begin{enumerate}
+    \item \textbf{Long trajectories lead to sparse rewards and context explosion}. To improve sample efficiency, we split trajectories and use each turn as an individual training sample. To address context explosion from long CoTs while preserving reasoning information, we summarize CoTs of prior turns. 
+    \item \textbf{Finding an optimal solution may require rewarding suboptimal kernels that eventually lead to more performant ones.} Therefore, we study approaches to aggregate intermediate rewards across turns, finding a configuration that balances the correctness-performance trade-off.
+    \item \textbf{Reward hacking is prevalent as kernel generation is an open-ended, real-world engineering task:} e.g. the model can trick the evaluation harness, lazily copying the reference implementation instead of actually implementing kernels. To prevent this, we analyze the model’s failure modes and enforce strict rule-based checks.
+
+   
+\end{enumerate}
+
+Enabled by our multi-turn RL training method on 180 KernelBench tasks from Level 1 and 2, we present K(ernel D)evin, the first RL-trained model to generate CUDA kernels. We compare Kevin and other models in our evaluation setting on a representative KernelBench eval set. Kevin improves upon its base model (QwQ-32B \cite{qwq-32b}) both in correctness (56\% → 82\%) and mean speedup of generated kernels (in pure CUDA): from 0.53x to 1.10x over PyTorch Eager, while outperforming frontier models like OpenAI o4-mini (0.78x).
+
+We then study the characteristics of Kevin in a test-time scaling setting, comparing it to a single-turn RL-baseline. We systematically compare the benefits of scaling along two axes of test-time compute: sequentially with more refinement turns \cite{codemonkey, openhands} or in parallel with more trajectories \cite{monkeys, snell-test-time}. In our setting, we find that sequential scaling is much more effective, highlighting the importance of iterating upon execution feedback. We observe that the model trained with multi-turn RL exhibits better scaling characteristics with more refinement turns, compared to the base model and the single-turn RL baseline. 
+Our core contributions include:
+\begin{enumerate}
+    \item \textbf{We design an effective yet flexible multi-turn RL training strategy that significantly improves model's capability on CUDA kernel generation}. This strategy addresses challenges that arise in real-world settings, and may be applicable to other environments that benefit from iterative optimizations.
+    
+    \item \textbf{We found multi-turn is more effective both for training and inference} through systematic ablations: the multi-turn trained model outperforms the single-turn trained model across different evaluation setups. Furthermore, we found multi-turn inference is more effective across both models under a fixed inference budget. 
+    
+    \item \textbf{Kevin exhibits strong test-time scaling trends on both serial and parallel axes}, with a faster rate of improvement than its single-turn RL counterpart and its base model, while maintaining exploration capacity. 
+
+\end{enumerate}

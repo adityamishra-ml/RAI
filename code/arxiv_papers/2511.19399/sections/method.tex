@@ -1,0 +1,36 @@
+
+
+Building on RLER, we train \textbf{\modelname-8B} starting from Qwen3-8B~\cite{yang2025qwen3}. This section describes our agent infrastructure and the SFT-then-RL training recipe.
+
+\subsection{\modelname Agent Infrastructure: \texttt{dr-agent-lib}} 
+\label{subsec:infra}
+
+DR agents require an extensible, scalable, and user-friendly tool infrastructure for diverse search and browsing APIs. We develop \texttt{dr-agent-lib}, an agent library with three core features: (i) a unified MCP-based tool backend integrating local and API-based web search and browsing tools (Table~\ref{tab:agent-tools}); (ii) a high-concurrency backend with global caching and asynchronous process locking for efficient, rate-limit-aware tool execution; and (iii) a lightweight, composable prompt layer enabling fine-grained control over search workflows and configurations. For training, we implement an auto-search workflow (Appendix~\ref{sec:dr-tulu-prompt}) using \texttt{google\_search} (query $\rightarrow$ top web snippets), \texttt{web\_browse} (URL $\rightarrow$ crawled page text), and \texttt{paper\_search} (query $\rightarrow$ paragraphs from papers).
+
+
+\subsection{Supervised Fine-Tuning for Cold Start}
+\label{subsec:sft}
+
+We apply supervised fine-tuning (SFT) as a cold start to distill common search patterns from a teacher model into the initial model, improving early rollout quality and accelerating subsequent RL training (ablations in \S\ref{sec:analysis}).
+
+\textbf{Prompts.}~~We curate or synthesize both long-form and short-form prompts. Long-form queries are real user queries collected from {SearchArena}~\citep{miroyan2025search} and {OpenScholar}~\citep{asai2024openscholar}, covering general-domain and scientific-domain questions, respectively. To address large quality variation in real-world queries~\citep{cao2025out}, we apply a prompt-filtering stage in which an LM scores each prompt on a 1-5 scale. Short-form prompts are drawn from existing datasets, including HotpotQA~\citep{yang-etal-2018-hotpotqa}, TaskCraft~\citep{shi2025taskcraft}, WebWalker-Silver~\citep{wu2025webwalker}, and MegaScience~\citep{fan2025megascience}, supplemented with challenging synthetic prompts inspired by PopQA~\citep{mallen-etal-2023-trust}. Details are in Appendix~\S\ref{app_sec:details_sft}. 
+
+\textbf{Teacher trajectories.}~~Given each prompt, we instruct GPT-5 to generate a trajectory, including simulated reasoning, tool use, and the final answer, using a system prompt that specifies the aforementioned auto-search workflow. We apply two rejection-sampling filters: (i) retaining only trajectories that follow the expected tool-calling and answer formats, and (ii) for short-form prompts, discarding trajectories whose final answers do not match the gold answers, following prior work~\citep{jin2025search,li2025webthinker}. This process yields 16K SFT trajectories  (Appendix Table~\ref{tab:sft_data_stat}).
+
+
+% \vspace{-0.3cm}
+\subsection{Online RL with Asynchronous Tool Calls}
+\label{subsec:rl}
+
+We further train \modelname-8B using RLER with a customized variant of GRPO~\citep{shao2024deepseekmath}. Training proceeds by iteratively generating agentic rollouts with real tool calls and scoring the model’s final answers against evolving rubrics.
+
+% \paragraph{Prompt curation.}
+RL training focuses exclusively on long-form questions. Using the same LM-based filtering procedure as in long-form SFT, we collect approximately 5K prompts from SearchArena~\citep{miroyan2025search} and OpenScholar~\citep{asai2024openscholar}, and an additional 4K prompts from RaR~\citep{gunjal2025rubrics} to increase data diversity.\footnote{For RaR prompts, we initialize training with the dataset-provided rubrics rather than generating search-based rubrics, while still maintaining evolving rubrics during training.} 
+Despite sourcing from multiple datasets, the collected prompts remain partially out-of-distribution relative to our evaluation datasets. 
+
+% \paragraph{RL training.}
+We train using GRPO~\citep{shao2024deepseekmath} based on the Open-Instruct implementation~\citep{lambert2025tulu}, incorporating token-level loss~\citep{yu2025dapoopensourcellmreinforcement}, 1-step asynchronous training~\citep{noukhovitch_asynchronous_2024}, tool output masking~\citep{jin2025search}, and sample packing for improved efficiency. We further adopt asynchronous tool calling~\citep{jiang2025verltool}, where tool requests are dispatched immediately upon triggering during rollout generation, rather than waiting for batch completion. Additional training details and hyperparameters are provided in Appendix~\ref{app:rl_hyperparameters}.
+
+
+
+

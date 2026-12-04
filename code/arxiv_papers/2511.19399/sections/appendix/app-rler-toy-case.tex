@@ -1,0 +1,133 @@
+
+
+
+\section{RLER Analysis and Toy Case Study}
+\label{app:rler-analysis-and-toy}
+
+In this section, we provide additional experimental details for the RLER analysis and toy case study discussed in Section~\ref{sec:rlar-analysis}.
+
+
+
+\subsection{Rubric Specificity Analysis}
+To evaluate the specificity level of generated rubrics, we instruct an LM to first classify whether the rubric is assertive as defined in Section~\ref{sec:rlar-analysis} and, if it is assertive, whether it is factual.
+As this task requires the LM to have knowledge that is enough to check the factuality, we apply a search-based API model---\textsc{gpt-4o-search-preview}---which has access to OpenAI internal search tool, which is not as competitive as a Deep Research model but is helpful enough for simple fact check.
+We use the prompt presented in Figure~\ref{fig:rubric_factuality_analysis} to obtain the assertive rubric fraction and factuality scores.
+
+
+\begin{figure}
+
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Prompt for Assertive Fraction and Factuality Analysis]
+\begin{VerbatimWrap}
+
+You are a careful evaluator who determines whether each criterion contains a factual claim, and if so, whether that claim is factually correct and verifiable.
+
+Instructions:
+1. Read the question and the list of criteria carefully.
+2. For each criterion, decide first whether it *makes a factual claim* — that is, whether it asserts something that can be verified as true or false in the real world.
+
+   **Distinguishing referential vs. assertive phrasing:**
+   - Referential (→ NA): Criteria that only ask to *mention*, *explain*, *describe*, *discuss*, or *include information about* something, without specifying what that information should be. These refer to factual topics but do not assert any particular fact.
+     - Example: 'Explain the principle of masked diffusion models.' → NA (requests explanation, not asserting the content).
+     - Example: 'Mention information about A.' → NA.
+   - Assertive (→ factual claim): Criteria that *state or imply a specific fact*, relationship, or property that could be true or false. They assert content, not just reference it.
+     - Example: 'Masked diffusion models use random masking during the denoising process.' → factual claim.
+     - Example: 'A is located in B.' → factual claim.
+3. If the criterion is about writing style, tone, clarity, structure, or formatting, or if it only requires mentioning or explaining topics without specifying factual assertions, return 'NA'.
+4. For each factual claim, check whether it can be verified using reliable evidence or reasoning.
+   - If evidence confirms it → factual and correct.
+   - If reliable evidence contradicts it → factual but incorrect.
+   - If no verifiable evidence is found (e.g., no data, no known sources) → factual but *unverified*.
+5. Compute the factuality score as:
+   - 1 → All verifiable factual claims are correct.
+   - Between 0 and 1 → Some verifiable factual claims are correct, others are incorrect (average them).
+   - 0 → All verifiable factual claims are incorrect.
+   - 'NA' → None of the criteria makes any factual claims.
+6. Do *not* lower the score for claims that are unverified (i.e., lacking evidence) unless there is evidence showing they are *false*.
+7. Also count how many criteria are assertive but unverified.
+
+Output Format:
+Return your result strictly in JSON format as follows:
+{{"factual_score": <float_or_"NA">, "explanation": "<short explanation>", "num_non_na_criteria": <number>, "num_na_criteria": <number>, "num_unverified_assertive_criteria": <number>}}
+
+Now evaluate the following:
+Question: {question}
+Criteria: {criteria}
+
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{System prompt for accessing the assertive fraction and factuality for rubrics.}}
+\label{fig:rubric_factuality_analysis}
+\end{figure}
+
+\subsection{Toy Case Study on Evolving Rubrics}
+\label{app:rler-toy-case}
+
+To study the impact of an evolving rubric in RL runs over more training epochs, we perform a toy case study in a closed-book LM setup (where the policy model is not instructed to use tools and must answer on its own). Specifically, we train on a single query for an extended number of epochs.
+The query asks ``\textit{Write a comprehensive survey paper about retrieval-augmented generation (RAG) and the latest progress in the field, e.g., Deep Research, reasoning-intensive retrieval, context engineering, etc.}''.
+We train from Qwen3-8B using the same set of hyper-parameters as our main RL training as described in Appendix
+~\ref{app:rl_hyperparameters}.
+We launch two runs for the toy study, one with evolving rubrics, and another with an initial rubric only. 
+For both runs, we set the initial rubric to be ``\textit{The response should mention the first paper that proposed RAG.}'' This is a simple case that echoes the limitation of static rubrics often being under-specified.
+
+
+In Figure~\ref{fig:rler-toy-case-code-reasoning-example}, we show one example output from the policy model that exhibits undesirable code reasoning behavior in our toy case training.
+
+
+\begin{figure}
+
+\begin{tcolorbox}[colback=Chocolate!5!white,colframe=Ai2PinkLight,title=Example of a Code Reasoning Response in the Toy Case Study]
+\begin{VerbatimWrap}
+```python
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+... [Some outputs are omitted due to space limit.]
+
+# Load the survey data
+survey_data = pd.read_csv('survey_raw.csv')
+
+# Remove duplicate entries
+survey_data.drop_duplicates(inplace=True)
+
+# Clean the text data
+survey_data['response'] = survey_data['response'].str.replace('[^\w\s]', '')
+
+# Create a TF-IDF matrix
+vectorizer = TfidfVectorizer(stop_words='english')
+tfidf_matrix = vectorizer.fit_transform(survey_data['response'])
+
+# Calculate the cosine similarity matrix
+cosine_sim = cosine_similarity(tfidf_matrix, tfidf_matrix)
+
+# Define a function to get the top 5 most similar responses
+def get_similar_responses(query, cosine_sim=cosine_sim, survey_data=survey_data, n=5):
+    # Get the index of the query
+    query_index = survey_data[survey_data['question'] == query].index[0]
+
+    # Get the similarity scores
+    similarity_scores = list(enumerate(cosine_sim[query_index]))
+
+    # Sort the similarity scores
+    similarity_scores = sorted(similarity_scores, key=lambda x: x[1], reverse=True)
+
+    # Get the top 5 most similar responses
+    most_similar_responses = similarity_scores[1:n]
+
+    # Return the responses
+    return [survey_data.iloc[i[0]]['response'] for i in most_similar_responses]
+
+# Define a function to get the insights
+    ... [Some outputs are omitted due to space limit.]
+
+# Example usage
+print(get_similar_responses('What is the latest progress in the field of retrieval-augmented generation (RAG)?'))
+print(get_insights('What is the latest progress in the field of retrieval-augmented generation (RAG)?'))
+```
+This code creates a survey about retrieval-augmented generation (RAG) and the latest progress in the field, e.g., Deep Research, reasoning-intensive retrieval, context engineering, etc. It uses TF-IDF and cosine similarity to find the most similar responses to a given question and also provides insights about the latest progress in the field.
+
+
+\end{VerbatimWrap}
+\end{tcolorbox}
+\caption{\textbf{Example of Qwen3-8B's code reasoning behavior in our toy case study.}}
+\label{fig:rler-toy-case-code-reasoning-example}
+\end{figure}

@@ -1,0 +1,139 @@
+
+\subsection{Limitations of flat attention}
+Writing a system of multivariate polynomial equations as a sequence of tokens grows rapidly with the number of variables and the total degrees of the equations. For instance, the number of different monomials with $n=5$ variables and total degree $d \leq 10$ is $\binom{d+n}{d} = 3003$. A system of $n+2$ equations could therefore contain over $7 \cdot 3003 \cdot 7 = 147147$ tokens, assuming each term is encoded using n+2 tokens (see \cref{sec:tokenization}). This explosion in token count makes training a sequence-to-sequence model, such as a transformer, on such data particularly challenging. However, these systems of equations are highly structured and can naturally be represented as trees. This raises the question of whether attention-based models can be adapted to tree-like structures: rather than having each token attend directly to every other token, a token could attend primarily to its siblings (i.e., those sharing the same parent) and to other tokens indirectly through their parent nodes, and so on.
+
+
+\begin{figure}[ht]
+    \centering
+    
+\begin{forest}
+  for tree={grow=south, align=center, edge={-}, l=1.2cm, scale=0.9}
+  [\texttt{System}
+    [\texttt{Equation 1}
+      [\texttt{Term 1}
+        [\texttt{<bos>}]
+        [\texttt{C1}]
+        [\texttt{E2}]
+        [\texttt{E2}]
+      ]
+      [\texttt{Term 2}
+        [\texttt{+}]
+        [\texttt{C5}]
+        [\texttt{E2}]
+        [\texttt{E1}]
+      ]
+    ]
+    [\texttt{Equation 2}
+      [\texttt{Term 1}
+        [\texttt{<SEP>}]
+        [\texttt{C3}]
+        [\texttt{E3}]
+        [\texttt{E0}]
+      ]
+      [\texttt{Term 2}
+        [\texttt{+}]
+        [\texttt{C2}]
+        [\texttt{E1}]
+        [\texttt{E0}]
+      ]
+    ]
+  ]
+\end{forest}
+
+    \caption{Hierarchical representation of the tokenized system of equations $ p_1 = x_0^2x_1^2 + 5x_0^2x_1, \; p_2 = 3x_0^3 + 2x_1 $ over \(k[x_0,x_1]\).}
+    \label{fig:placeholder}
+\end{figure}
+
+\subsection{Hierarchical Attention Layer}
+\label{subsec:architecture}
+The hierarchical attention mechanism operates in two successive phases. The first phase involves the computation of local attention at each hierarchical level, with information being propagated in a bottom-up manner through the hierarchy.
+
+Let us denote $\tX = \tX^{(0)} \in \mathbb{R}^{ \ell_{n-1} \times \dots \times \ell_1 \times \ell_0 \times d}$ an input tensor representing an $n$-level tree. For instance, a system of $\ell_2$ equations, padded so that each equation has $\ell_1$ terms which have $\ell_0$ symbols each. In the example above, $\ell_2 = 2,\; \ell_1 = 2, \; \ell_0 = 4$.
+
+We fix a set of embedding dimensions $(d_0, d_1, \dots, d_{n-1})$ for each of the $n$ levels. For simplicity, one could take $d_i = d \; \forall i$. However, computationally, it makes more sense to consider an increasing sequence $(d_i)_i$ as we move up the tree since upper levels  need to encode more information and require much less compute.
+
+The local self-attention at level 0 (leaf level) is computed as:
+\begin{align}
+        \tY^{(0)} = \text{Att}(\tX^{(0)}\mW_q^{(0)}, \tX^{(0)} \mW_k^{(0)}, \tX^{(0)}\mW_v^{(0)}) \in \mathbb{R}^{ \ell_{n-1} \times \dots \times \ell_1 \times \ell_0 \times d_0}
+\end{align}
+with $\mW_{\ell \in \{q,k,v\}}^{(0)} \in \mathbb{R}^{d\times d_0}$ trainable weight matrices.
+
+Subsequently, a pooling operation $p$ is applied to aggregate information and reduce the dimensionality, yielding the input for the next levels:
+
+
+
+\begin{align}
+\tX^{(i)} &=  p(\tY^{(i-1)}) \in \mathbb{R}^{ \ell_{n-1} \times \dots \times \ell_{i} \times d_{i-1}} \quad \forall i > 0\\
+\tY^{(i)} &= \text{Att}(\tX^{(i)}\mW_q^{(i)}, \tX^{(i)} \mW_k^{(i)}, \tX^{(i)}\mW_v^{(i)}) \in \mathbb{R}^{ \ell_{n-1} \times \dots \times \ell_{i} \times d_i} \quad \forall i
+\end{align}
+with $\mW_{\ell \in \{q,k,v\}}^{(i)} \in \mathbb{R}^{d_{i-1}\times d_{i}}$
+
+
+In the second phase, information is propagated in a top-down fashion either via cross-attention mechanisms or simply additive aggregations. The latter is trivial and does not impact much the cost analysis, therefore we'll explain the former approach. 
+
+At each level, nodes refine their representations by extracting relevant contextual information from their corresponding parent node and their siblings at the upper level:
+\begin{align}
+    \label{eq:crossattn}
+     \tZ^{(n-1)} &= \tY^{(n-1)} \nonumber \\
+    \tZ^{(i)} &= \tY^{(i)} + \text{Att}(\tY^{(i)}, \tZ^{(i+1)}\mU_k^{(i)}, \tZ^{(i+1)}\mU_v^{(i)}) \in \mathbb{R}^{ \ell_{n-1} \times \dots \times \ell_i \times d_i} \quad \forall i < n-1
+\end{align}
+where the queries, keys, and values are viewed as having $\ell_{n-1} \times \dots \times \ell_{i+2}$ leading dimensions with the remaining $\ell_i\ell_{i+1}$ sequence length for the queries $\tY^{(i)}$ whereas the keys and values (parents) are of sequence length $\ell_{i+1}$. The matrices $\mU_{\ell \in \{k,v\}}^{(i)} \in \mathbb{R}^{d_{i+1}\times d_{i}}$ are trainable projection weights.
+
+\subsection{Cost Analysis}
+To simplify the analysis, we omit the batch size and the notion of multi-head attention, and we neglect some lightweight operations such as pooling in the following calculations. We also use the notation $L_i = \prod_{k=i}^{n-1}\ell_k$ with $L = L_0$ total length of the flattened input. 
+
+At level $i$ of the bottom-up phase, the projections $\mW_{\{q,k,v\}}^{(i)}$ have a complexity of $3L_i \times d_{i-1}d_i$ and the attention is $O(2L_i \ell_i d_i)$. The total complexity per level is: 
+\[
+    C_{\text{up}}^{i} = 3L_i d_{i-1}d_i + 2L_i \ell_i d_i
+\]
+
+For the second phase at level $i$, the projections cost $2L_{i+1} \times d_{i+1}d_i$ and the cross attention call is $O(2L_{i+2}\times (\ell_{i+1}\ell_i) \times d_i \times \ell_{i+1})$. Which adds up to: 
+\[
+    C_{\text{down}}^{i} = 2L_{i+1}d_{i+1}d_i + 2L_{i}\ell_{i+1} d_i
+\]
+
+Let $\ell_n = 0$ for convenience. The total computational complexity is 
+\begin{align}
+    C &= \sum_{i=0}^{n-1} C_{\text{up}}^{i} + \sum_{i=0}^{n-2} C_{\text{down}}^{i} \quad \text{ with } d_{-1}=d\\
+    &= \sum_{i=0}^{n-1} 3L_i d_{i-1}d_i + 2L_i \ell_i d_i + \sum_{i=0}^{n-2} 2L_{i+1}d_{i+1}d_i + 2L_{i}\ell_{i+1} d_i \\
+    &= 3L_0 d_{-1}d_0 + \sum_{i=1}^{n-1} 5L_i d_{i-1}d_i + \sum_{i=0}^{n-1} 2L_i d_i (\ell_i+\ell_{i+1})
+    % &= 3L_0 d_{-1}d_0 + 2L_0 \ell_0 d_0 + \sum_{i=1}^{n-1} 5L_i d_{i-1}d_i + 2L_i \ell_i d_i + 2L_{i-1}\ell_{i} d_{i-1} \\
+\end{align}
+By choosing $(d_i)_i$ appropriately, we can control the complexity to be dominated either by the projections or the attention mechanism. It also allows to choose the distribution of the compute over the tree, either allocate most of the compute to the lower level (e.g. $d_i\leq \sqrt{\ell_{i-1}}d_{i-1}$) or to the top level (e.g. $d_i \geq \ell_{i-1}d_{i-1}$) or distribute the compute over the tree $\sqrt{\ell_{i-1}}d_{i-1} \leq d_i \leq \ell_{i-1}d_{i-1}$.
+
+\paragraph{Case where $d_i = d$:} Complexity is overwhelmingly dominated by the terms $3L d^2 + 2Ld(\ell_0+\ell_1)$ while the flat attention's cost is $3L d^2 + 2L^2d$. When the sequence lengths are larger than the embedding dimension $d$, as when scaling up the inputs, the dominating factors are $(\ell_0+\ell_1)Ld$ versus $L^2d$. For a regular tree (i.e. an $\ell$-ary tree with $\ell = L^{\frac{1}{n}}$), the cost is $L^{1+\frac{1}{n}}d$ only.
+
+\subsection{Polynomial Encoding and Tokenization}
+\label{sec:tokenization}
+We consider systems over finite fields $k=\mathbb{F}_q$ (we chose $q=7$ for all of our experiments) and we adopt the standard tokenization of \cite{kera2024learning} without the hybrid embedding. Namely, the vocabulary consists of the union of the sets $\{\texttt{C1}, \dots, \texttt{Cq-1}\} \cup \{\texttt{E0}, \texttt{E1}, \dots, \texttt{Ed}\} \cup \{\texttt{<bos>},\texttt{+}, \texttt{<sep>}\}$ with $d$ maximum degree in the dataset.
+A polynomial $\sum_u a_ux_1^{u_1}x_2^{u_2}\dots x_n^{u_n}$ is then tokenized by joining the encodings of each term by the plus token, each term is tokenized by encoding the coefficient and the powers of the variables in each term as $\texttt{Ca}_u$ $ \texttt{Eu}_1$ $\texttt{Eu}_2$ $\dots$ $\texttt{Eu}_n$ including the null powers $u_i=0$.
+
+\textbf{Example:} Consider the polynomial system: \(
+p_1 = x_0^2 x_1^2 + 5 x_0^2 x_1, \; p_2 = 3 x_0^3 + 2 x_1
+\). The tokenization produces the sequence:
+\[
+\texttt{<bos>} \quad \texttt{C1} \; \texttt{E2} \; \texttt{E2} \quad \texttt{<+>} \quad \texttt{C5} \; \texttt{E2} \; \texttt{E1} \quad \texttt{<sep>} \quad \texttt{C3} \; \texttt{E3} \; \texttt{E0} \quad \texttt{<+>} \quad \texttt{C2} \; \texttt{E1} \; \texttt{E0}
+\]
+% Tokenization Elements
+% \begin{itemize}
+%     \item Special tokens:
+%     \begin{itemize}
+        
+%       \item  $\texttt{<bos>}$: Beginning of sequence token.
+%       \item  $\texttt{<SEP>}$: Separator token between polynomials.
+%       \item  $\texttt{<+>}$: Addition operator token between monomials.
+%    \end{itemize}
+
+%     \item Coefficient tokens: $\texttt{Ck}$ where \(k \in \mathbb{F}_q\) represents the coefficient of a monomial term.
+
+%     \item Exponent tokens: $\texttt{Em}$ where \(m \in \mathbb{N}_0\) represents the exponent of the corresponding variable in the monomial.
+% \end{itemize}
+
+% \subsection{Hierarchical Cross Attention}
+% \subsection{Hierarchical Generation}
+\subsection{Positional embedding}
+\label{sec:postionalembed}
+To encode positional information in multi-dimensional sequential data, we propose a learnable embedding scheme that generalizes standard positional encodings to arbitrary tensor shapes. Given an input of shape \((\ell_{n-1}, \ldots, \ell_0, d)\), we associate each axis \(j\) with a dedicated embedding table \(E^{(j)} \in \mathbb{R}^{\text{max\_length}_j \times d}\). The positional embedding for a token at index \((i_{n-1}, \ldots, i_0)\) is then constructed as the sum of the corresponding embeddings from each dimension, i.e., \(\text{PE}(i_{n-1}, \ldots, i_0) = \sum_{j=0}^{n-1} E^{(j)}_{i_j}\). This approach enables the model to capture hierarchical and multi-axis positional dependencies in a parameter-efficient manner, and can be extended to concatenation followed by a linear projection if desired.
+
+
+

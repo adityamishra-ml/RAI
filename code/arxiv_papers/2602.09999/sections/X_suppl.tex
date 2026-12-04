@@ -1,0 +1,274 @@
+\section{3DGS Training Details}
+\label{sec:training_details}
+To complement our brief summary of the 3DGS training schedule (\cref{ssec:3dgs_recap}), we supplement the remaining details and all relevant hyperparameter values in the following.
+Note that the specified hyperparameters precisely reflect the optimization schedule of the original implementation by Kerbl~\etal~\cite{kerbl3Dgaussians}.
+Recall that to reconstruct a scene from a set of training images, 3DGS first initializes Gaussians at random positions or based on an input point cloud.
+As this initial point cloud is often very sparse, Kerbl~\etal~\cite{kerbl3Dgaussians} introduce adaptive density control (ADC), a set of carefully tuned heuristics for cloning, splitting, and pruning Gaussians during optimization.
+Specifically, 3DGS tracks the magnitude of the $\mu_\text{2D}$ gradients during training for all Gaussians.
+At regular intervals, Gaussians for with the average magnitude of this gradient exceeds a predefined threshold are selected for densification.
+Of the selected Gaussians, large ones are each split into two new, smaller Gaussians with new positions being sampled from the respective parent Gaussian distributions, while those that are small are simply duplicated in place.
+Additionally, Gaussians that either have a very low opacity or are too large \wrt scene size are removed.
+Densification starts after a warm-up period of 600 iterations and is repeated every 100 iterations thereafter.
+Gaussians are split$\slash$cloned when their average positional gradient across all iterations where they were visible (\ie, inside the viewing frustum) since the previous densification step exceeds $2\text{e}\!-\!4$, and pruned when their opacity is below 0.05.
+After the final densification step in iteration 14900, Gaussians are no longer added or removed from the model.
+
+
+To further encourage pruning of floaters and incorrectly placed Gaussians, 3DGS resets the opacity of all Gaussians to a small value multiple times during the optimization.
+The opacity reset is performed every 3000 iterations while densification is active, \ie, four times in total and clips opacity values to 0.01 from above.
+
+
+For the loss function, 3DGS uses a weighted combination of L1 and D-SSIM (\ie $1-\text{SSIM}$) terms, with weights being 0.8 and 0.2 respectively.
+Parameter updates are then performed using the ADAM optimizer~\cite{kingma2014adam} with $\beta_1\!=\!0.9$, $\beta_2\!=\!0.999$, and $\epsilon\!=\!1\text{e}\!-\!15$.
+Learning rates are set to 0.005, 0.001, and 0.025 for scale, rotation, and opacity respectively.
+We again highlight an important change that has been integrated into the official 3DGS codebase of Kerbl~\etal~\cite{kerbl3Dgaussians} since the initial release is a change in the opacity learning rate, which was halved from 0.05 to 0.025 following Mallick~\etal~\cite{taming3dgs}.
+As stated in the main paper, this change affects how many Gaussians are created during optimization with the new, lower learning rate leading to slightly cleaner reconstructions with fewer Gaussians.
+For the Gaussian means, the learning rate is exponentially decayed from $1.6\text{e}\!-\!4$ to $1.6\text{e}\!-\!6$ during optimization and scaled by an additional constant factor that depends on the size of the scene to be reconstructed.
+For the three view-independent components of the SH coefficients a learning rate of $2.5\text{e}\!-\!3$ is used, while remaining components use $1.25\text{e}\!-\!4$.
+To prevent 3DGS from fitting diffuse color information with view-dependent SH coefficients, only the 0\textsuperscript{th} degree is used at the start of training and the next higher degree being enabled every 1000 iterations.
+
+
+
+\section{Implementation Details}
+In this section, we provide a detailed description of our refactored 3DGS implementation that is the \textit{basis} of our testbed as well details of our implementation for the improvements proposed in prior works (\cf \cref{ssec:improvements}).
+
+
+
+\subsection{Testbed Basis}
+\label{ssec:testbed_basis}
+As our goal is to investigate the effectiveness of recently proposed optimizations for the original implementation by Kerbl~\etal~\cite{kerbl3Dgaussians}, we first start off by creating a clean, refactored 3DGS implementation as the basis for our testbed.
+To avoid developing routines for data loading$\slash$management, logging, interactive viewing, and other functionalities commonly required for novel-view synthesis methods, we build our implementation on top on the NeRFICG framework~\cite{nerficg}.
+A key advantage of it is that our \textit{Faster-GS} implementation retains modularity, simplifying future integration into other codebases.
+Similar to Kerbl~\etal~\cite{kerbl3Dgaussians}, we use a PyTorch implementation with custom C++$\slash$CUDA extensions for frequently executed operations to ensure optimal performance.
+
+
+The most important of these extensions is the differentiable software rasterizer for 3D Gaussians.
+Our implementation is based on the original 3DGS, but features a complete rewrite of all CUDA kernels that includes various suitable simplifications and multiple small optimizations.
+One of these simplifications involves removing the reliance on the OpenGL projection matrix where we instead use the intrinsic camera parameters directly (see \cref{eq:mean_projection,eq:cov_projection}).
+This not only simplifies the math but also allows for properly rendering images with a non-centered optical center.
+An arguably more significant change is that we compute the gradients of the alpha blending (see \cref{eq:alpha_blending}) in front-to-back order.
+The original implementation does this in back-to-front order, which arguably makes the kernel code much more difficult to read.
+More importantly, however, back-to-front order requires additional workarounds to ensure numerically stable gradient computation.
+To this end, Kerbl~\etal first limit the maximum opacity a fragment can have when computing \cref{eq:alpha_computation} by computing $\hat{\alpha}=\min(0.99, \alpha)$, which ensures that repeated division by $(1 - \hat{\alpha_i})$ when computing the previous transmittance in the backward pass is stable.
+For similar reasons, they use a somewhat unconventional approach for stopping the computation of \cref{eq:alpha_blending} early once the transmittance falls below a threshold $\tau=1\text{e}\!-\!4$.
+Instead of first blending the fragment and checking whether to stop afterward, they first check whether the transmittance would be below $\tau$ if the fragment was to be blended and skip it if that check returns true.
+In combination these fixes ensure numerical stability but arguably also create counterintuitive behavior in certain edge cases.
+With our implementation using front-to-back order to compute the alpha blending gradients, we can get stable gradients without these workarounds.
+In a similar spirit, we also employ a more direct approach for handling degenerate 3D Gaussians created by the parameter updates during training.
+Specifically, a Gaussian in 3DGS is non-degenerate, if and only if its quaternion $q$ as well as all three of its scales are non-zero.
+To obtain numerically stable gradients in single precision, these values must also not be too small.
+Therefore, we do not render a Gaussian when $\|q\|<1\text{e}\!-\!4$ or $|\Sigma_\text{2D}|<1\text{e}\!-\!6$.
+Note that as the former of these conditions is not view-dependent, we add it as an additional pruning condition during densification.
+
+
+We also apply multiple small optimizations to the PyTorch-based frontend of our 3DGS framework.
+First, we replace the implicit approach Kerbl~\etal use to make the rasterizer return the $\mu_\text{2D}$ gradients and visibility masks required as the metrics for densification by passing a persistent buffer storing these values to the rasterizer and marking it as non-differentiable.
+This is slightly faster, requires less VRAM, and arguably much cleaner in general.
+We also investigate VRAM fragmentation issues originating to frequent changes in buffer sizes during densification.
+We find that, even when the maximum number of Gaussians is known before optimization, it will never be possible fully avoid these issues due to the number of tile instances being view- and optimization-dependent.
+Fortunately, recent PyTorch versions support expandable memory segments, which enables lower and more predictable VRAM consumption during training.
+
+
+Next, we revisit the implementation of the cloning, splitting, and pruning routines used for densification.
+We find that the original implementation copies the Gaussians' parameters much more often than needed, which we avoid to eliminate unnecessary overhead.
+Somewhat surprisingly, we also found that the official 3DGS implementation by Kerbl~\etal actually only performs 29855 optimizer steps with non-zero gradients because the densification routines zero out all gradients.
+We fix this in our implementation by performing the optimizer step right after the backward pass.
+While this means ours implementation performs 145 additional optimizer steps, it only makes a small difference in terms of runtime as the number of calls to the forward and backward passes of the rasterizer are not affected by this.
+
+
+Lastly, we find that after a recent update the official 3DGS codebase clips the colors of the rendered images to the $[0, 1]$ range during training.
+While the rendered colors can, due to the activation function applied to $c$, never take on negative values, values be larger than one are possible.
+However, as clipping sets the gradient to zero, pixels with a final color marginally above one would not be used for optimization.
+As this may cause unexpected behavior when the input images contain many white pixels due to, \eg, white walls or sky, we stick to the original approach of only clipping during inference.
+
+\input{tables/x1_inference_rendering}
+
+\subsection{Separate Sorting}
+\label{ssec:separate_sorting_details}
+As detailed in \cref{par:separate_sorting}, we follow Schütz~\etal~\cite{schuetz2025splatshop} and separate the sorting step for obtaining depth-sorted per-tile splat lists into two sorting routines, which has two key advantages.
+First, we no longer need a 64-bit data type to store the keys for sorting leading to reduced VRAM usage.
+The reason for this is that the first sort can use 32-bit keys for depth sorting while the second sort can use 16-bit (or 32-bit keys for very high image resolutions) for the tile sorting.
+This is possible because the tiled rendering approach with 16\texttimes16 pixel tiles makes it so for images up to a resolution of $2^{16} \cdot 256$, \ie roughly 16 megapixels, tile indices fit into a 16-bit unsigned integer.
+Note that this limit is slightly lower when image dimensions are not a multiple of 16.
+The second advantage is in the complexity of the sorting, which for radix sort is $\mathcal{O}(kn)$ with k being the number of bits in the sorting key.
+In the original 3DGS implementation, sorting is performed on a large buffer with 64-bit keys where each Gaussian can contribute an arbitrary amount of entries depending on the number of tiles it contributes to.
+Importantly, the depth value in the lower 32 bits of the key is the same for all entries from the same Gaussian, while the tile index in the higher 32 bits will be different.
+Assuming each of our $n$ Gaussians is visible in an average of 8 tiles, the complexity of the combined radix sort is $\mathcal{O}(8\cdot(16 + 32) n)\!=\!\mathcal{O}(384n)$
+Note that we assume a key size of 48 bits as the radix sort implementation used by Kerbl~\etal supports accounting for the fact that not all of the higher 32 bits are needed to store the tile indices (usually 16 bits suffice) and can therefore be disregarded during sorting.
+When separating the sorting, the complexities of the two steps become $\mathcal{O}(32n)$ and $\mathcal{O}(8\cdot16 n)$ respectively, \ie the combined complexity is $\mathcal{O}(32n) + \mathcal{O}(128n)$.
+This clearly shows the advantage of using the separate sorting approach with increasingly higher benefits as the number of Gaussians increases.
+
+
+Similar to Schütz~\etal~\cite{schuetz2025splatshop}, we identify the indices of all visible Gaussians as well as their depth during pre-processing and write them to compacted buffers used for depth sorting through the use of an atomic counter.
+An important change we make to optimize training performance is that we do not apply this compaction to the intermediate Gaussian values needed for rasterization and blending.
+This allows our implementation to avoid an additional indirection during gradient computation in the backward pass.
+
+
+
+\subsection{Per-Gaussian Backward}
+\label{ssec:per_gaussian_backward_details}
+A major part of the speedup in our optimized implementation comes from the per-Gaussian backward pass (\cref{par:per_gaussian_backward}) proposed by Mallick~\etal~\cite{taming3dgs}.
+It requires three major changes to the implementation.
+First, additional buffers are allocated to store the intermediate color and transmittance after every 32\textsuperscript{nd} Gaussian as well as the final number of contributing Gaussians at each pixel.
+Note that the size of these buffers can easily be determined from the known lengths of the per-tile lists.
+Second, the forward pass for blending needs to fill these buffers with the corresponding values, which introduces negligible overhead.
+Third, the backward pass for blending now operates on so-called buckets of 32 Gaussians each where each bucket is associated with a single tile.
+For each bucket, 32 threads (\ie, one warp) are launched with each thread accumulating the gradient of a single Gaussian across the tile associated with the respective bucket.
+Starting from the buckets initial color and transmittance at each pixel as written in the forward pass, the threads replay the blending process using warp-level primitives to efficiently compute the necessary gradients.
+Finally, each thread writes the accumulated gradients to global memory using atomics as Gaussians can be inside multiple buckets across tiles. 
+We refer the reader to the the original paper for further details~\cite{taming3dgs}.
+
+
+In addition to integrating our changes with respect to early stopping and numerical stability (see \cref{ssec:basis_impl}), we also extend the idea of Mallick~\etal for improved performance.
+In their implementation, the first thread in each warp repeatedly loads the alpha blending state for the next pixel from global memory.
+As threads must remain synchronized, the entire warp stalls on these global loads.
+We optimize this by having all 32 threads in the warp collaboratively load a batch of alpha blending states into shared memory (one per thread) before they are needed.
+From that point on, the first thread in each warp reads the next state directly from shared instead of global memory.
+Because shared memory access has much lower latency than global memory, this significantly reduces warp stalls.
+Profiling shows that this change improves the kernel runtime by up to 2\texttimes.
+
+
+
+\section{Further Experiments and Results}
+In the following, we present results of multiple experiments that are complementary to the evaluation in the main paper.
+
+
+
+
+\subsection{Inference Rendering Performance}
+\label{ssec:inference_fps}
+Apart from rapid optimization, another highly relevant aspect of efficient 3D Gaussian Splatting is fast inference rendering.
+
+Of course, many of the improvements that we implement in our testbed (\cref{sec:method}) positively influence frame rate.
+In \cref{tab:inference_fps}, we show that an inference-optimized version of the forward pass from our testbed leads to more than 3\texttimes\ faster rendering  during inference.
+
+
+\subsection{Efficient Anti-Aliasing}
+\label{ssec:aa_results}
+In Mip-Splatting~\cite{yu2024mip}, Yu~\etal propose two extensions for optimization and rendering that, in combination, effectively prevent aliasing artifacts that occur in the original 3DGS approach when changing the sampling rate after training, \eg, by adjusting the focal length or camera distance.
+
+
+The first extension is a 3D smoothing filter that prevents Gaussians from becoming smaller than the maximal sampling frequency induced by the images used for training.
+For each primitive, they define the maximal sampling rate of the $k$\textsuperscript{th} Gaussian as
+\begin{equation}
+\hat{\nu}_k = \max \left(\left\{ \mathds{1}_n(\mathbf{\mu}_k) \cdot \frac{f_n}{d_n}\right\}^{N}_{n=1}\right),
+\end{equation}
+where $\mathds{1}_n(\cdot)$ is an indicator function stating whether the input point is visible in the $n$\textsuperscript{th} training image, $N$ is the number of training images, $f_n$ is the focal length of the $n$\textsuperscript{th} training view in pixel units, and $d_n$ is the $z$-depth of $\mathbf{\mu}_k$ for the respective view.
+As $\hat{\nu}_k$ changes whenever $\mathbf{\mu}_k$ is updated during optimization, Yu~\etal recompute this value for all Gaussians every 100 iterations during training.
+
+
+For rendering, the 3D smoothing filter is applied through a Gaussian low-pass filter that influences the three scales $\mathbf{s}_k$ and the opacity $o_k$ of each Gaussian:
+\begin{equation}\label{eq:3dfilter_application}
+\hat{\mathbf{s}}_k = \sqrt{\mathbf{s}_k^2 + \frac{\kappa_\text{3D}}{\hat{\nu}_k^2}} \quad \text{and} \quad
+\hat{o}_k = \sqrt{\frac{|\text{diag}(\mathbf{s}_k^2)|}{|\text{diag}(\mathbf{s}_k^2 + \frac{\kappa_\text{3D}}{\hat{\nu}_k^2})|}} o_k,
+\end{equation}
+where $\kappa_\text{3D}$ is a hyperparameter controlling the variance of the Gaussian filter ($0.2$ by default).
+
+
+While disabled by default, we implement two version of this 3D smoothing filter in \textit{Faster-GS}.
+The first version closely matches the original implementation by Yu~\etal.
+For the second version, we closely adhere to the underlying theory but use a more direct and efficient approach for enforcing the implied size constraints during optimization.
+Specifically, we in-place clip the scales of each Gaussian from below based on the 3D smoothing filter after each optimizer step:
+\begin{equation}
+\mathbf{s}_k = \max(\mathbf{s}_k, \frac{\sqrt{\kappa_\text{3D}}}{\hat{\nu}_k}).
+\end{equation}
+We find that this retains all advantages while being significantly cheaper to compute as this update is independent of gradient computations.
+Furthermore, we find that accounting for the change in volume of each Gaussian by modifying its opacity is not needed in practice (\cf Steiner~\etal~\cite{steiner2025aaags}), allowing for further simplifications.
+To accelerate the repeated computation of $\hat{\nu}_k$ during training, we use a fused CUDA implementation by Hahlbohm~\etal~\cite{hahlbohm2025htgs}.
+
+
+The second extension of Yu~\etal is a 2D Mip filter that mitigates artifacts when rendering Gaussians from further away or with larger focal length than during training.
+It is an extension to the 2D Gaussian filter that Kerbl~\etal use in the original 3DGS~\cite{kerbl3Dgaussians} to prevent aliasing caused by projected 2D Gaussians falling between the pixels due to being too small.
+Kerbl~\etal use a 2D Gaussian filter with variance $\kappa_\text{3D}$ ($0.3$ by default):
+\begin{equation}\label{eq:original_2dfilter}
+\hat{\Sigma}_\text{2D} = \Sigma_\text{2D} + \kappa_\text{3D}\text{I}.
+\end{equation}
+While this approach of dilating every Gaussian works very well during optimization, it does cause aliasing issues during inference.
+As the virtual camera moves further from a Gaussian it becomes smaller and smaller until the point where $\hat{\Sigma}_\text{2D}$ in \cref{eq:original_2dfilter} is dominated by the dilation kernel, which leads to increasingly blurry renderings.
+To avoid this, Yu~\etal multiply a view-dependent compensation factor onto the opacity of each Gaussian:
+\begin{equation}\label{eq:filter2d_compensation}
+\hat{o} = \sqrt{\frac{|\Sigma_\text{2D}|}{|\hat{\Sigma}_\text{2D}|}} o.
+\end{equation}
+Note that because the full approach of Yu~\etal combines the 3D smoothing filter with this 2D Mip filter, they use a smaller variance for the 2D Gaussian filter ($0.1$ by default).
+
+\input{tables/x2_anti_aliasing}
+\input{figures/x1_anti_aliasing}
+
+To complement the 3D smoothing filter, we also integrate the 2D Mip filter into \textit{Faster-GS}.
+For optimal performance, we make sure to use the smaller opacity values resulting from \cref{eq:filter2d_compensation} to when computing opacity-aware bounding boxes (see \cref{par:splat_bounding}).
+We also find that the derivatives of \cref{eq:filter2d_compensation} \wrt $\Sigma_\text{2D}$ can be numerically unstable causing gradients to explode.
+When investigating this, we found that the original implementation~\cite{yu2024mip} frequently clips extreme values, while re-implementations~\cite{taming3dgs, radl2024stopthepop} compute gradients in a way that does not match the analytical derivative and it is unclear whether this is done on purpose.
+We find that a much more effective and practical approach to this issue is to simply detach the compensation factor \cref{eq:filter2d_compensation} from the gradient computation for $\Sigma_\text{2D}$.
+Note that we still provide a reasonably stable implementation for the full analytical derivative that can optionally be enabled.
+
+\input{tables/x3_multi_scale_evaluation}
+
+In \cref{tab:anti_aliasing}, we show results for a single-scale training and same-scale evaluation experiment on the nine scenes from the Mip-NeRF360 dataset~\cite{barron2022mipnerf360}.
+Our simplifications for the 3D smoothing filter effectively eliminate any training overhead compared to the original implementation~\cite{yu2024mip}.
+We also find that our changes to the backward pass of the 2D Mip filter result in more stable optimization behavior as indicated by the average number of Gaussians that is more similar to the baseline.
+Specifically, in the original implementation as well as in \textit{Faster-GS} with only the 2D Mip filter enabled, we find that the optimization sometimes creates additional tiny and elongated, \ie, degenerate Gaussians, which slightly reduce overall quality of the reconstruction.
+Most importantly, however, we find that our optimized implementation of the two extensions from Yu~\etal~\cite{yu2024mip} enables fully anti-aliased training and rendering inside our framework.
+Note that we adjusted the official Mip-Splatting implementation to use the fused SSIM implementation from Taming-3DGS~\cite{taming3dgs} and the updated opacity learning rate for fair comparison (\cf \cref{ssec:experiment_setup}).
+We further validate the effectiveness of the implemented anti-aliasing approach in \cref{tab:multi_scale_eval} and \cref{fig:aa_grid}.
+
+
+
+\subsection{Fast MCMC Densification}
+\label{ssec:mcmc_results}
+In their work 3DGS-MCMC, Kheradmand~\etal~\cite{kheradmand243dgsmcmc} propose an alternative approach for densification that treats the set of 3D Gaussians as Markov Chain Monte Carlo (MCMC) samples.
+Based on Stochastic Gradient Langevin Dynamics (SGLD) updates, they add noise to the Gaussian means after each training iteration.
+The splitting, cloning, and pruning steps used in adaptive density control~\cite{kerbl3Dgaussians} are replaced by a re-localization scheme that tries to preserves sample probability.
+Gaussian are selected for re-localization when they can no longer meaningfully contribute to renderings, \ie, when they are small or have low opacity.
+To encourage optimal distribution of a preset number of Gaussians, Kheradmand~\etal also add regularization terms to the loss function.
+
+
+This approach to 3DGS densification has three main advantages: it reduces reliance on the initial point cloud, allows for specifying the number of Gaussians prior to optimization, and it leads to improved rendering quality.
+These advantages motivate us to integrate an optimized version into our \textit{Faster-GS} framework.
+Specifically, we fuse the noise injection step into a single CUDA kernel, as we found that it is a main bottleneck \wrt training time.
+In \cref{tab:mcmc}, we compare our optimized version with the original implementation~\cite{kheradmand243dgsmcmc} on the nine scenes from the Mip-NeRF360 dataset~\cite{barron2022mipnerf360}.
+Note that we adjusted the original implementation of 3DGS-MCMC~\cite{kheradmand243dgsmcmc} to use the fused SSIM implementation from Taming-3DGS~\cite{taming3dgs} for fair comparison.
+
+
+For the sake of reproducibility, we provide the target number of Gaussians for the nine scenes in alphabetical order: 6131954, 1244819, 1222956, 3636448, 5834784, 1852335, 1593376, 4961797, 3783761 (values taken from Steiner~\etal~\cite{steiner2025aaags}).
+
+\input{tables/x4_mcmc}
+
+
+
+\subsection{About Gaussian Truncation and Opacity}
+In this subsection, we will investigate the effects of truncating Gaussians at different standard deviations as well as an alternative interpretation of the Gaussian opacities in 3DGS.
+
+By definition, Gaussians have infinite support, \ie, have a non-zero value at any query point.
+For rendering a Gaussian, however, the near-zero values obtained when querying it far away from its mean can safely be skipped.
+Therefore, the original 3DGS approach~\cite{kerbl3Dgaussians} truncates the projected 2D Gaussians at roughly $3.33\sigma$.
+Importantly, Kerbl~\etal do not solely truncate based on the standard deviation of the 2D Gaussian as defined by $\Sigma_\text{2D}$ (see \cref{eq:cov_projection}) but also factor in opacity.
+In their implementation, they achieve this by skipping all fragments during blending where the computed transparency value $\alpha$ (see \cref{eq:alpha_computation}) is below a threshold $\tau_\alpha\!=\!\nicefrac{1}{255}$.
+However, because computing $\alpha$ involves the opacity, a Gaussian with an opacity below $\tau_\alpha$ can never be visible or receive gradients in the original implementation.
+Therefore, the clipping value of $\nicefrac{1}{100}$ used by the opacity reset enforces an upper bound for $\tau_\alpha$.
+A larger threshold would result in all fragments being discarded after the first reset.
+This limit results in truncation at $\sqrt{-2\ln(\nicefrac{1}{100})}\approx\!3.03$ standard deviations for Gaussians that have an opacity close to one.
+In other words, the approach for implicit Gaussian truncation based on fragment $\alpha$ used in the original 3DGS implementation prevents consistent, opacity-independent truncation at fewer than $3.03$ standard deviations during training.
+
+\input{tables/x5_truncation}
+
+We propose a modification that can avoid this issue.
+Our idea is to check whether the response of a Gaussian at a given pixel is below $\tau_\alpha$ before multiplying by the opacity.
+This then allows for truncation at fewer standard deviations and also addresses an issue \wrt how 3DGS computes opacity gradients in the backward pass that was recently brought up by Hahlbohm~\etal~\cite{hahlbohm2025inpcv2}:
+The analytical derivatives of \cref{eq:alpha_computation,eq:alpha_blending} provide a non-zero gradient for the opacity of a Gaussian even when its value is zero.
+In the original implementation, Kerbl~\etal disregard these gradients as they interpret the opacity as part of the Gaussian response.
+While this is a reasonable approach that clearly works well in practice, we still think it is worth investigating.
+We also think that more aggressive truncation that uses, \eg, 2$\sigma$ could be an interesting avenue for future work that renders splats as opaque 2D ellipses to avoid the need for depth-ordered alpha blending.
+
+
+We show results for different truncation configurations in \cref{tab:truncation}.
+Note that all version use our full anti-aliasing as we find that it integrates particularly well with the opacity-independent approach for truncation.
+
+
+
+\subsection{Additional 4D Reconstruction Results}
+\label{ssec:n3dv_results}
+We also tested our extension to 4D Gaussians on three real scenes from the multi-view dataset by Li~\etal~\cite{li2022neural3dv}.
+We preprocess scenes similar to Yang~\etal to obtain an initial point cloud and use a consistent hyperparameter configuration for their baseline~\cite{yang20244dgaussians} and our implementation:
+Scenes are trained and evaluated at 1352\texttimes1014 using the provided train$\slash$test splits, models use the standard view-dependent color parametrization from 3DGS (SH up to degree three), and training is done for 30000 iterations with a batch size of four.
+Results are shown in \cref{tab:n3dv_results}.
+\input{tables/x6_n3dv_results}
+

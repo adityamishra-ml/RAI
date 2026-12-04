@@ -1,0 +1,77 @@
+\section{Accelerating Quadratic Programming via Deep Unfolding}
+\label{sec:deep_unfolding}
+
+\begin{figure}[h]
+\centering
+\includegraphics[scale=0.65]{figures/architecture.png}
+\caption{One layer of our proposed Deep FlexQP architecture. We learn dimension-agnostic feedback policies for the parameters while the propagation from one layer to the next is defined by the ADMM updates~\cref{eq:FlexQP_admm_updates}.}
+\label{fig:architecture}
+\end{figure}
+
+We focus our study on two recently proposed data-accelerated QP optimizers.
+The deep centralized QP optimizer from \citet{saravanos2025deep} is a version of deep-unfolded OSQP where the penalty parameters $\rho$ and relaxation parameter $\alpha$ are learned as feedback policies on the problem residuals using an analogy to feedback control. In our comparisons, we refer to their method as {\color{yellow}\textbf{Deep OSQP}}. The main limitation of their approach is that only scalar penalty parameters are learned, but it could be the case that different penalty parameters should be applied to different constraints to more effectively accelerate the optimizer. This was the main motivation for the deep QP method proposed by \citet{ichnowski2021accelerating}, where a policy that outputs a vector of penalty parameters is learned using reinforcement learning. The vector policy is applied across the constraint dimensions so it is dimension-agnostic and generalizes across different problem classes. The authors show that the vector policy outperforms the scalar one across a suite of QP benchmarks. However, unlike \citet{saravanos2025deep}, the authors do not learn the relaxation parameter $\alpha$, which can greatly improve the convergence of ADMM~\citep{boyd2011distributed}. We implement the approach from \citet{ichnowski2021accelerating} and train it using the supervised learning scheme from \citet{saravanos2025deep}, leading to the baseline {\color{red}\textbf{Deep OSQP --- RLQP Parameterization}}. Finally, we implement a best-of-both-worlds approach that learns a vector feedback policy for the penalty parameters $\rho$ while also learning a policy for the ADMM relaxation parameter $\alpha$, which we call {\color{orange}\textbf{Deep OSQP --- Improved}}.
+
+\subsection{Deep FlexQP Architecture}
+Our proposed {\color{green}\textbf{Deep FlexQP}} learns feedback policies for the algorithm parameters as a function of the current optimizer state as well as the QP and ADMM residuals (\cref{fig:architecture}). We learn separate policies $\pi_I$, $\pi_E$, and $\pi_\alpha$ for the inequality constraints, equality constraints, and relaxation parameter, respectively. The constraint policies $\pi_I$ and $\pi_E$ take as input the ADMM variables along with the primal and dual QP residuals, and are applied in a batched fashion per constraint coefficient, making the architecture independent of problem size and permutation. The relaxation policy $\pi_\alpha$ takes as input the infinity norms of each residual, providing a scale-invariant representation of the convergence progress. Full expressions for the policy inputs and outputs are given in \cref{appendix:residuals}.
+
+All policies are parameterized by long short-term memory (LSTM) networks~\citep{hochreiter1997long}, with the hypothesis that learning long-term dependencies can aid the selection of the optimal parameters. This furthers the idea from~\citet{saravanos2025deep} that time-varying feedback on the current (nominal) parameters can provide a large improvement. In our case, we are applying feedback based on a latent state capturing the optimization history. Our results show that LSTMs provide the most benefit for problems where the active constraints might change many times over the course of the optimization. An ablation analysis and further discussion is provided in \cref{appendix:ablation_lstm}.
+
+\subsection{Supervised Learning}
+
+For training Deep OSQP variants, we adopt the supervised learning approach from \citet{saravanos2025deep}. Let $x^k(\theta)$ be the $k^\text{th}$ iterate of Deep OSQP parameterized by $\theta$. The training objective is the weighted sum of the optimality gaps between the iterates $x^k(\theta)$ and the optimal solution $x^*$:
+\begin{equation} \label{eq:opt_gap_loss}
+    \minimize_\theta \sum_{k = 1}^K \gamma_k \norm{x^k(\theta) - x^*}_2,
+\end{equation}
+where $\gamma_k = \exp((k - K) / 5)$ is a per-iteration scaling factor.
+
+For training Deep FlexQP, we adopt a similar loss, but generalize it to incorporate the optimal Lagrange multipliers based on the discussion in \cref{sec:FlexQP}. We also use the normalized optimality gaps instead of the unnormalized ones so that the scale is automatically determined based on the distance from the optimal solution:
+% $\min_\theta \sum_{k=1}^K \norm{ \xi^k(\theta) - \xi^*}_2 / \norm{\xi^*}_2$,
+\begin{equation} \label{eq:new_supervised_loss}
+    \minimize_\theta \sum_{k=1}^K \norm{ \xi^k(\theta) - \xi^*}_2 / \norm{\xi^*}_2,
+\end{equation}
+where $\xi = (x, y_I, y_E)$.
+By including the Lagrange multipliers here, we are able to enforce the Deep FlexQP optimizer to select penalty parameters that meet the conditions of \cref{thm:minimizers}, namely that $\mu_I \geq \norm{y_I^*}_\infty$ and $\mu_E \geq \norm{y_E^*}_\infty$. This is due to the fact that the Lagrange multipliers of Deep FlexQP $y_I(\theta)$ and $y_E(\theta)$ are upper-bounded (in absolute value) by the current selection of $\mu$ (see \cref{thm:FlexQP_solution}). An ablation studying the effect of this loss is provided in \cref{appendix:ablation_lagr_mult_loss}.
+
+\subsection{PAC-Bayes Generalization Bounds}
+\label{sec:deep_unfolding:pac_bayes_bounds}
+
+Recent approaches have been proposed for establishing generalization bounds for guaranteeing the performance of learning-to-optimize methods, including a binary loss approach from \cite{sambharya2025data} as well as a more informative progress metric by \citet{saravanos2025deep}, given as
+\begin{equation} \label{eq:saravanos_gen_bound_loss}
+    L(\theta) = \min\left(\frac{\lVert x^K(\theta) - x^* \rVert_2}{\lVert x^0(\theta) - x^* \rVert_2}, 1\right).
+\end{equation}
+
+\begin{wrapfigure}{r}{0.33\textwidth}
+    \vspace{1em}
+    \centering
+    \includegraphics[width=0.33\textwidth,trim={0.0cm 0.2cm 0cm 0cm},clip]{figures/log_scale_loss_example.png}
+    \vspace{-0.2cm}
+    \caption{Log-scaled loss better captures small errors when the solution is close to the optimal.}
+    \label{fig:log_scale_loss_example}
+\end{wrapfigure}
+These approaches can be used to construct PAC-Bayes generalization bounds on the mean performance of the optimizer that hold with high probability. Nevertheless, a limitation of the resulting PAC-Bayes bound from \cref{eq:saravanos_gen_bound_loss} is that it assumes that the losses can fall anywhere within the range $[0, 1]$, despite the fact that, in practice, most of the final optimality gaps fall very close to 0 (on the order of $10^{-2}$ and smaller). In other words, the loss in \cref{eq:saravanos_gen_bound_loss} does not properly account for the scale of the errors, and as a result, obtaining a meaningful bound might require exponentially more training samples.
+For example, \cref{fig:gen_bound_comparison:prev_gen_bound} shows that training for this generalization bound loss results in a bound that is uninformative since it sits above even the vanilla optimizers and does not capture the behavior well at small errors.
+
+To address this, we design a loss that is zero when the learner performs as well as or better than the optimal solution, and increases linearly as the performance decreases on a log-scale; see \cref{fig:log_scale_loss_example} for a visualization. Furthermore, we penalize distance from the optimal solution with respect to the norm of the QP residuals, which better takes into account the problem scale:
+\begin{equation} \label{eq:new_gen_bound_loss}
+    L(\theta)
+    = \text{clip}\left( 1 - \frac{\log \lVert R(\xi^K(\theta)) \rVert_2}{\log \lVert R(\xi^*) \rVert_2}, 0, 1 \right),
+\end{equation}
+where $R(\xi) \defeq (Px + q + G^\top y_I + A^\top y_E, \max(Gx - h, 0), Ax - b)$ computes the residuals of the original QP in \cref{eq:qp}.
+As intended, training for this loss better captures the performance when the residuals are very small. Results are presented in \cref{fig:gen_bound_comparison:new_gen_bound} and \cref{appendix:gen_bounds}.
+
+\begin{figure}[h]
+\centering
+\hspace*{\fill}\begin{subfigure}[t]{0.45\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/gen_bounds/lasso_prev_gen_bound_comparison.pdf}
+    \caption{Deep FlexQP trained for the generalization bound loss \cref{eq:saravanos_gen_bound_loss}.}
+    \label{fig:gen_bound_comparison:prev_gen_bound}
+\end{subfigure}\hfill\begin{subfigure}[t]{0.45\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/gen_bounds/lasso_new_gen_bound_comparison.pdf}
+    \caption{Deep FlexQP trained for our proposed generalization bound loss \cref{eq:new_gen_bound_loss}.}
+    \label{fig:gen_bound_comparison:new_gen_bound}
+\end{subfigure}\hspace*{\fill}
+\caption{Optimizer comparison on 1000 test LASSO problems. Training using our log-normalized loss~\cref{eq:new_gen_bound_loss} results in a substantially more informative performance guarantee.}
+\label{fig:gen_bound_comparison}
+\end{figure}

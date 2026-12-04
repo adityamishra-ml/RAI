@@ -1,0 +1,483 @@
+\section{Experiment Setup}\label{app:setup}
+Here we outline the three tasks used to evaluate the TTT framework, along with the experimental setup.
+
+\PAR{Language Modeling}
+We use the 760M parameter LaCT-LLM~\cite{zhang2025test} as our baseline model.
+All models are trained on 100B tokens sampled from the FineWeb-Edu dataset~\cite{penedo2024fineweb}
+with a batch size of 4 per GPU across 8 NVIDIA A100 GPUs for 20K iterations,
+which takes approximately 56 hours to complete.
+All other hyperparameters follow the original~\cite{zhang2025test} configuration.
+For evaluation, we report perplexity on 2.5B tokens from the Book-3 dataset~\cite{gao2020pile}.
+All implementations are based on the Flame~\cite{yang2025flame} codebase.
+
+\PAR{Novel View Synthesis}
+We use 12-layer 768 hidden dimension LaCT-NVS~\cite{zhang2025test} model as baseline, totaling 114M parameters.
+We train our model on the RealEstate10K~\cite{zhou2018stereo} dataset
+with a batch size of 128 per GPU across 4 NVIDIA A100 GPUs for 20K iterations, 
+which takes approximately 38 hours to complete. 
+We use 2 input views and 6 target views for training, and 2 input views and 3 target views for evaluation. 
+All images are resized to $128 \times 128$ resolution.
+We train using only the MSE loss and evaluate using the Peak Signal-to-Noise Ratio (PSNR) metric.
+All other hyperparameters follow the original LaCT-NVS~\cite{zhang2025test} configuration.
+
+\PAR{Image Classification}
+We use ViTTT-B~\cite{han2025vit} as our baseline model, totaling 90M parameters.
+Follow~\cite{han2025vit}, we train our model on the ImageNet-1K~\cite{deng2009imagenet} dataset
+with a batch size of 256 per GPU across 2 NVIDIA H100 GPUs for 60 epochs,
+which takes approximately 16 hours to complete.
+We evaluate on the ImageNet-1K~\cite{deng2009imagenet} validation set using the top-1 accuracy.
+All other hyperparameters follow the original~\cite{han2025vit} configuration.
+
+
+\section{Proof of Theorem~\ref{thm:linearization}}\label{app:proof_linearization}
+
+\begin{proof}
+We explicitly unroll the single-step inner-loop update. Using the shorthand notation $\phi_t(\cdot) \triangleq \phi(\cdot;\Theta_t)$ and $f_t(\cdot) \triangleq \phi_t(\cdot) W_t$, the model output for the key input $k$ at step $t$ is
+\[
+f_t(k) = \phi_t(k)\, W_t.
+\]
+By the chain rule, the gradient of the last layer with respect to the loss $\mathcal{L}(f_t(k))$ is
+\[
+\nabla_{W_t} \mathcal{L} = \phi_t(k)^{\top} \frac{\partial \mathcal{L}}{\partial f_t(k)}.
+\]
+
+Applying one step of gradient descent with learning rate $\eta$ yields
+\begin{align*}
+W_{t+1}
+&= W_t - \eta \phi_t(k)^{\top} \frac{\partial \mathcal{L}}{\partial f_t(k)} \\
+&= W_t + \phi_t(k)^{\top} g_t(k)
+\end{align*}
+where we define
+\[
+g_t(k) \triangleq -\eta\, \frac{\partial \mathcal{L}}{\partial f_t(k)} \in \mathbb{R}^{D_{\mathrm{out}}}.
+\]
+The kernel function parameters $\Theta$ are also updated with gradient descent, yielding the updated function $\phi_{t+1}(\cdot) = \phi(\cdot;\Theta_{t+1})$.
+
+Evaluating the updated model on a query $q$ gives
+\begin{align*}
+o &= \phi_{t+1}(q)\, W_{t+1} \\
+&= \phi_{t+1}(q)\, \big(W_t + \phi_t(k)^{\top} g_t(k)\big)
+\end{align*}
+This expression is a linear attention operator of the form
+\[
+o = \hat q \left( S_0 + \hat k^{\top} \hat v \right),
+\]
+where
+\[
+\hat q = \phi_{t+1}(q), \quad
+\hat k = \phi_t(k), \quad
+\hat v = g_t(k), \quad
+S_0 = W_t .
+\]
+\end{proof}
+
+\section{Proof of Theorem~\ref{thm:unrolling_recurrence}}\label{app:proof_unrolling}
+
+\begin{proof}
+We prove by induction on the number of tokens processed.
+
+\paragraph{Base case.}
+Starting from initial parameters $(W_0, \Theta_0)$, processing token $0$ with key $k_0$ applies one gradient descent step. By Theorem~\ref{thm:linearization}:
+\[
+W_1 = W_0 + \phi_0(k_0)^{\top} g_0(k_0),
+\]
+where $g_0(k_0) = -\eta\, \frac{\partial \mathcal{L}}{\partial f_0(k_0)}$, and $\Theta_1$ is updated accordingly. This matches the claimed form with $t=0$.
+
+\paragraph{Inductive step.}
+Assume that after processing tokens $0, \ldots, t-1$, we have
+\[
+W_t = W_0 + \sum_{i=0}^{t-1} \phi_i(k_i)^{\top} g_i(k_i).
+\]
+Processing token $t$ with key $k_t$ applies another gradient descent step. By Theorem~\ref{thm:linearization}:
+\[
+W_{t+1} = W_t + \phi_t(k_t)^{\top} g_t(k_t).
+\]
+Substituting the inductive hypothesis:
+\[
+W_{t+1} = W_0 + \sum_{i=0}^{t-1} \phi_i(k_i)^{\top} g_i(k_i) + \phi_t(k_t)^{\top} g_t(k_t) = W_0 + \sum_{i=0}^{t} \phi_i(k_i)^{\top} g_i(k_i).
+\]
+
+\paragraph{Output computation.}
+Evaluating the model on query $q_t$ with the updated parameters gives:
+\begin{align*}
+o_t &= \phi_{t+1}(q_t)\, W_{t+1} \\
+&= \phi_{t+1}(q_t) \left( W_0 + \sum_{i=0}^{t} \phi_i(k_i)^{\top} g_i(k_i) \right)
+\end{align*}
+This is the extended linear attention form:
+\[
+o_t = \hat q_t \left( S_0 + \sum_{i=0}^t \hat k_i^{\top} \hat v_i \right),
+\]
+where $\hat q_t = \phi_{t+1}(q_t)$, $\hat k_i = \phi_i(k_i)$, $\hat v_i = g_i(k_i)$, and $S_0 = W_0$.
+\end{proof}
+
+\section{Proof of Theorem~\ref{thm:momentum}}\label{app:proof_momentum}
+
+\begin{proof}
+We prove by induction, extending the approach of Theorem~\ref{thm:unrolling_recurrence} to momentum updates.
+
+\paragraph{Base case.}
+At $t=0$, the momentum accumulator is initialized as $\Delta W_{-1} = 0$, so
+\[
+\Delta W_0 = \nabla_{W} \mathcal{L}(f_0(k_0)) = \phi_0(k_0)^\top \frac{\partial \mathcal{L}}{\partial f_0(k_0)}.
+\]
+Applying the update rule $W_1 = W_0 - \eta \Delta W_0$ gives
+\[
+W_1 = W_0 + \phi_0(k_0)^\top g_0(k_0),
+\]
+where $g_0(k_0) = -\eta\, \frac{\partial \mathcal{L}}{\partial f_0(k_0)}$. This matches the claimed form with $m_0(k_0) = g_0(k_0)$.
+
+\paragraph{Inductive step.}
+Define the cumulative momentum coefficient from step $i$ to step $j$ as:
+\[
+\beta_i^j \triangleq 
+\begin{cases}
+\prod_{s=i+1}^{j} \alpha_s & \text{if } i < j, \\
+1 & \text{if } i = j.
+\end{cases}
+\]
+Assume that after processing tokens $0, \ldots, t-1$, the momentum accumulator satisfies
+\[
+\Delta W_{t-1} = \sum_{i=0}^{t-1} \beta_i^{t-1}\, \phi_i(k_i)^\top \frac{\partial \mathcal{L}}{\partial f_i(k_i)}.
+\]
+At step $t$, the momentum update gives
+\begin{align*}
+\Delta W_t &= \nabla_{W} \mathcal{L}(f_t(k_t)) + \alpha_t \Delta W_{t-1} \\
+&= \phi_t(k_t)^\top \frac{\partial \mathcal{L}}{\partial f_t(k_t)} + \alpha_t \sum_{i=0}^{t-1} \beta_i^{t-1}\, \phi_i(k_i)^\top \frac{\partial \mathcal{L}}{\partial f_i(k_i)}.
+\end{align*}
+For terms $i \in [0, t-1]$, we have $\alpha_t \cdot \beta_i^{t-1} = \alpha_t \prod_{s=i+1}^{t-1} \alpha_s = \prod_{s=i+1}^{t} \alpha_s = \beta_i^t$. For the $i = t$ term, the coefficient is $\beta_t^t = 1$. Thus:
+\[
+\Delta W_t = \sum_{i=0}^{t} \beta_i^t\, \phi_i(k_i)^\top \frac{\partial \mathcal{L}}{\partial f_i(k_i)}.
+\]
+
+\paragraph{Weight accumulation.}
+From $W_{j+1} = W_j - \eta \Delta W_j$, we have $W_{t+1} = W_0 - \eta \sum_{j=0}^{t} \Delta W_j$. Substituting the closed form for $\Delta W_j$ and exchanging the order of summation:
+\begin{align*}
+W_{t+1} &= W_0 - \eta \sum_{j=0}^{t} \sum_{i=0}^{j} \beta_i^j\, \phi_i(k_i)^\top \frac{\partial \mathcal{L}}{\partial f_i(k_i)} \\
+&= W_0 + \sum_{i=0}^{t} \phi_i(k_i)^\top \underbrace{\left( -\eta \frac{\partial \mathcal{L}}{\partial f_i(k_i)} \sum_{j=i}^{t} \beta_i^j \right)}_{m_i(k_i)}.
+\end{align*}
+The momentum-weighted effective value is thus
+\[
+m_i(k_i) = g_i(k_i) \cdot \sum_{j=i}^{t} \beta_i^j.
+\]
+
+\paragraph{Output computation.}
+Evaluating the model on query $q_t$ with the updated parameters:
+\begin{align*}
+o_t &= \phi_{t+1}(q_t)\, W_{t+1} \\
+&= \phi_{t+1}(q_t) \left( W_0 + \sum_{i=0}^{t} \phi_i(k_i)^\top m_i(k_i) \right).
+\end{align*}
+This is the linear attention form with $\hat q_t = \phi_{t+1}(q_t)$, $\hat k_i = \phi_i(k_i)$, $\hat v_i = m_i(k_i)$, and $S_0 = W_0$.
+\end{proof}
+
+\section{Derivation: LaCT as Linear Attention}\label{app:lact_derivation}
+
+We provide the full derivation showing how LaCT~\cite{zhang2025test} can be written in the form of linear attention, following the framework of Theorem~\ref{thm:momentum}.
+
+\subsection{LaCT Architecture and Update Rule}
+
+LaCT adopts a bias-free SwiGLU MLP as its inner-loop mapping:
+\[
+f(x) = \bigl(\mathrm{silu}(x W_0)\odot(x W_2)\bigr) W_1,
+\]
+where $W_0, W_2 \in \mathbb{R}^{D_h \times D_k}$ and $W_1 \in \mathbb{R}^{D_h \times D_v}$.
+The inner-loop objective uses the Frobenius inner product:
+\[
+\mathcal{L}(f(k), v) = -\langle f(k), v \rangle.
+\]
+
+At each token $t$, LaCT performs gradient descent with per-token learning rate $\eta_t$, momentum $\alpha_t$, and Muon-style~\cite{jordan2024muon} gradient orthogonalization $\mathcal{M}(\cdot)$:
+\[
+\Delta W_{i,t} = \nabla_{W_{i,t}} \mathcal{L}(f_t(k_t), v_t) + \alpha_t \Delta W_{i,t-1}, \quad
+W_{i,t+1} = W_{i,t} - \eta_t\, \mathcal{M}(\Delta W_{i,t}),
+\]
+for $i \in \{0,1,2\}$.
+
+\subsection{Gradient Computation}
+
+The upstream gradient with respect to the output is $\frac{\partial \mathcal{L}}{\partial f_t(k_t)} = -v_t$.
+Using the chain rule, the gradient for the final layer $W_1$ is:
+\[
+\nabla_{W_1} \mathcal{L} = \phi_t(k_t)^\top \frac{\partial \mathcal{L}}{\partial f_t(k_t)} = -\phi_t(k_t)^\top v_t,
+\]
+where $\phi_t(x) = \mathrm{silu}(x W_{0,t})\odot(x W_{2,t})$ is the kernel function.
+
+\subsection{Linear Attention Form with Muon}
+
+Following the same induction as Theorem~\ref{thm:momentum}, but with the Muon orthogonalization $\mathcal{M}(\cdot)$ applied after each gradient accumulation, the weight update becomes:
+\[
+W_{1,t+1} = W_{1,0} - \sum_{j=0}^{t} \eta_j\, \mathcal{M}(\Delta W_{1,j}).
+\]
+Using the cumulative momentum coefficient $\beta_i^t$ defined in Theorem~\ref{thm:momentum}, the momentum accumulator for $W_1$ is:
+\[
+\Delta W_{1,t} = -\phi_t(k_t)^\top v_t + \alpha_t \Delta W_{1,t-1} = -\sum_{i=0}^{t} \beta_i^t\, \phi_i(k_i)^\top v_i.
+\]
+
+Substituting into the weight update and exchanging the order of summation (as in the proof of Theorem~\ref{thm:momentum}):
+\[
+W_{1,t+1} = W_{1,0} + \sum_{i=0}^{t} \mathcal{M}\!\left( \phi_i(k_i)^\top m_i \right),
+\]
+where the momentum-weighted effective value is:
+\[
+m_i \triangleq v_i \cdot \sum_{j=i}^{t} \eta_j\, \beta_i^j.
+\]
+
+Evaluating on query $q_t$:
+\begin{align*}
+o_t &= \phi_{t+1}(q_t)\, W_{1,t+1} \\
+&= \phi_{t+1}(q_t) \left( W_{1,0} + \sum_{i=0}^{t} \mathcal{M}\!\left( \phi_i(k_i)^\top m_i \right) \right).
+\end{align*}
+
+This is a linear attention--like form where $\phi_i(k_i)$ and $m_i$ play the roles of keys and values, and $\phi_{t+1}(q_t)$ acts as the query. The Muon orthogonalization $\mathcal{M}(\cdot)$ is applied element-wise to each key-value outer product before accumulation.
+
+\subsection{Effect of Weight Normalization}\label{app:weight_normalization}
+
+LaCT additionally applies weight normalization to $W_1$ after each update:
+\[
+W_{1,t+1} = \mathrm{Norm}\!\left( W_{1,t} - \eta_t\, \mathcal{M}(\Delta W_{1,t}) \right),
+\]
+where $\mathrm{Norm}(\cdot)$ applies channel-wise $\ell_2$ normalization.
+
+Weight normalization does \emph{not} break the linear attention perspective. Recall that in the linear attention formulation, the state matrix $S_t = W_{1,t}$ accumulates key-value outer products. With weight normalization, we simply normalize this state after each update:
+\[
+S_{t+1} = \mathrm{Norm}\!\left( S_t + \phi_t(k_t)^\top m_t \right).
+\]
+The output remains a linear function of the (normalized) state:
+\[
+o_t = \phi_{t+1}(q_t)\, S_{t+1}.
+\]
+Thus, LaCT with weight normalization is still a linear attention mechanism---the query linearly reads from a state that accumulates key-value information.
+
+However, the normalization prevents expressing the state as a \emph{simple sum} over history. Unlike the unnormalized case where $S_{t+1} = S_0 + \sum_{i=0}^{t} \phi_i(k_i)^\top m_i$, the nested normalization creates a sequential dependency:
+\begin{align*}
+S_{t+1} &= \mathrm{Norm}\!\left( \mathrm{Norm}\!\left( S_{t-1} + \phi_{t-1}(k_{t-1})^\top m_{t-1} \right) + \phi_t(k_t)^\top m_t \right).
+\end{align*}
+This has implications for parallelization, which we discuss in Appendix~\ref{app:non_reducible}.
+
+\section{Derivation: ViTTT GLU as Linear Attention}\label{app:glu_linear_attn}
+
+We show that the simplified GLU used in ViTTT~\cite{han2025vit} can be written into a linear attention form with element-wise multiplication.
+
+\subsection{Architecture and Loss}
+
+In ViTTT, the GLU is defined as:
+\[
+f_t(x) = \mathrm{silu}(x W_{0,t}) \odot (x W_{1,t}),
+\]
+where $W_{0,t}, W_{1,t} \in \mathbb{R}^{D_h \times D_h}$ are both square matrices. We define the kernel function as
+\[
+\phi_t(x) \triangleq \mathrm{silu}(x W_{0,t}).
+\]
+Unlike the general form where the kernel function output is followed by matrix multiplication with a final layer, here the GLU uses element-wise multiplication between the nonlinear gating $\phi_t(x)$ and the linear projection $x W_{1,t}$.
+
+The inner-loop loss uses the Frobenius inner product:
+\[
+\mathcal{L}(f_t(k_t), v_t) = -\langle f_t(k_t), v_t \rangle.
+\]
+
+\subsection{Gradient Computation}
+
+The upstream gradient with respect to the GLU output is $\frac{\partial \mathcal{L}}{\partial f_t(k_t)} = -v_t$.
+
+Applying the chain rule, the gradient of $W_{1,t}$ is:
+\[
+\nabla_{W_{1,t}} \mathcal{L} = k_t^{\top} \left( \frac{\partial \mathcal{L}}{\partial f_t(k_t)} \odot \phi_t(k_t) \right) = -k_t^{\top} (v_t \odot \phi_t(k_t)).
+\]
+
+\subsection{Linear Attention Form}
+
+After one step of gradient descent with learning rate $\eta$:
+\[
+W_{1,t+1} = W_{1,t} - \eta \nabla_{W_{1,t}} \mathcal{L} = W_{1,t} + \eta\, k_t^{\top} (v_t \odot \phi_t(k_t)).
+\]
+Similarly, $W_{0,t}$ is updated to $W_{0,t+1}$, yielding the updated kernel function $\phi_{t+1}(\cdot)$.
+
+Evaluating the model on query $q_t$ gives:
+\begin{align*}
+o_t &= f_{t+1}(q_t) = \phi_{t+1}(q_t) \odot (q_t W_{1,t+1}) \\
+&= \phi_{t+1}(q_t) \odot \bigl( q_t W_{1,t} + \eta\, (q_t k_t^{\top}) (v_t \odot \phi_t(k_t)) \bigr) \\
+&= \phi_{t+1}(q_t) \odot \Bigl( q_t \bigl( W_{1,t} + \eta\, k_t^{\top} (v_t \odot \phi_t(k_t)) \bigr) \Bigr).
+\end{align*}
+
+This is a linear attention form where:
+\begin{itemize}
+\item The second term computes a scalar attention weight $\langle q_t, k_t \rangle$ that modulates the value vector $v_t$
+\item $\phi_t(k_t)$ acts as a multiplicative gate on the values
+\item $\phi_{t+1}(q_t)$ gates the final output
+\end{itemize}
+
+The state matrix $S_t = W_{1,t}$ accumulates outer products of keys and gated values, consistent with the general linear attention framework.
+
+\section{Derivation: ViTTT Depthwise Convolution as Linear Attention}\label{app:conv_linear_attn}
+
+We show that the $3\times 3$ depthwise convolution layer in ViTTT~\cite{han2025vit} can be formulated as a form of spatially-local linear attention.
+
+\subsection{Architecture and Loss}
+
+Let $K, V \in \mathbb{R}^{C \times H \times W}$ be the spatial key and value tensors, and $W_t \in \mathbb{R}^{C \times 1 \times 3 \times 3}$ be the depthwise convolution weights at step $t$.
+The forward pass computes:
+\[
+f_t(K) = \mathrm{Conv}_{3\times 3}(K; W_t),
+\]
+where $\mathrm{Conv}_{3\times 3}$ denotes depthwise convolution with $3\times 3$ kernel.
+
+The inner-loop loss uses the Frobenius inner product:
+\[
+\mathcal{L}(f_t(K), V) = -\langle f_t(K), V \rangle = -\sum_{c,i,j} [f_t(K)]_{c,i,j} \cdot V_{c,i,j}.
+\]
+
+\subsection{Gradient Computation}
+
+The upstream gradient is $\frac{\partial \mathcal{L}}{\partial f_t(K)} = -V$.
+
+For depthwise convolution, the gradient with respect to the weight $W_t$ can be written as:
+\[
+\nabla_{W_t} \mathcal{L} = K \star \frac{\partial \mathcal{L}}{\partial f_t(K)} = -K \star V,
+\]
+where $\star$ denotes cross-correlation. Specifically, for each channel $c$ and offset $(\delta_y, \delta_x) \in \{-1, 0, 1\}^2$:
+\[
+[\nabla_{W_t} \mathcal{L}]_{c, \delta_y, \delta_x} = -\sum_{i,j} K_{c, i+\delta_y, j+\delta_x} \cdot V_{c, i, j}.
+\]
+
+\subsection{Linear Attention Form}
+
+After one step of gradient descent with learning rate $\eta$:
+\[
+[W_{t+1}]_{c, \delta_y, \delta_x} = [W_t]_{c, \delta_y, \delta_x} + \eta \sum_{i,j} K_{c, i+\delta_y, j+\delta_x} \cdot V_{c, i, j}.
+\]
+
+When evaluating on query $Q \in \mathbb{R}^{C \times H \times W}$, the output at position $(i, j)$ is:
+\begin{align*}
+O_{c, i, j} &= \sum_{\delta_y, \delta_x} [W_{t+1}]_{c, \delta_y, \delta_x} \cdot Q_{c, i+\delta_y, j+\delta_x} \\
+&= \underbrace{\sum_{\delta_y, \delta_x} [W_t]_{c, \delta_y, \delta_x} \cdot Q_{c, i+\delta_y, j+\delta_x}}_{[\mathrm{Conv}(Q; W_t)]_{c,i,j}} \\
+&\quad + \eta \sum_{i',j'} \underbrace{\Big(\sum_{\delta_y, \delta_x} Q_{c, i+\delta_y, j+\delta_x} \cdot K_{c, i'+\delta_y, j'+\delta_x}\Big)}_{\text{spatial attention weight}} \cdot V_{c, i', j'}.
+\end{align*}
+
+This is a linear attention form where:
+\begin{itemize}
+\item The first term corresponds to the initial state $S_0 = W_t$
+\item The attention weight between query position $(i, j)$ and key position $(i', j')$ is the sum of element-wise products over the $3\times 3$ neighborhood offsets
+\item This spatially-local attention allows each output position to attend to all key-value positions, weighted by the overlap of their local $3\times 3$ neighborhoods
+\end{itemize}
+
+Conceptually, since convolution is effectively a sliding-window linear layer, this TTT component is equivalent to a sliding-window linear attention mechanism.
+
+\section{Parallel Form of TTT}\label{app:parallel_form_proof}
+
+We present the parallel formulation for TTT when only $W_1$ is dynamic (while $W_0$ and $W_2$ are static) and weight normalization is omitted. Under these conditions, the kernel function becomes static:
+\[
+\phi(x) = \mathrm{silu}(x W_0) \odot (x W_2),
+\]
+and the state update is associative, enabling parallel computation.
+
+\subsection{Parallel Formulation}
+
+The parallel formulation operates on a sequence of $N$ chunks, each of size $L$. Let $\mathbb{Q}, \mathbb{K} \in \mathbb{R}^{(NL) \times D_k}$ and $\mathbb{V} \in \mathbb{R}^{(NL) \times D_v}$ denote the concatenated query, key, and value inputs across all chunks. Define the batched kernel function:
+\[
+\Phi(\mathbf{X}) = \mathrm{silu}(\mathbf{X} W_0) \odot (\mathbf{X} W_2) \in \mathbb{R}^{(NL) \times D_h}.
+\]
+
+To express chunk-wise operations, we introduce:
+\begin{itemize}
+\item Block-diagonal matrix $\mathbf{B} \in \mathbb{R}^{(NL) \times (NL)}$: $\mathbf{B} = \mathrm{diag}(I_L, \ldots, I_L)$ with $N$ identity blocks
+\item Per-chunk learning rate $\boldsymbol{\eta} \in \mathbb{R}^{N}$ and per-chunk momentum coefficient $\boldsymbol{\alpha} \in \mathbb{R}^{N}$
+\item Effective accumulation mask $\mathcal{C} \in \mathbb{R}^{N \times N}$ that folds the per-chunk learning rates into the cumulative momentum decay:
+\[
+\mathcal{C}_{ti} \;=\; \sum_{j=i}^{t} \eta_j \prod_{s=i+1}^{j} \alpha_s \quad \text{for } t \geq i, \quad 0 \text{ otherwise}.
+\]
+\end{itemize}
+
+The output can be computed in parallel as:
+\[
+\mathbb{O} = \Phi(\mathbb{Q})\, W_{1,0} + \big((\Phi(\mathbb{Q})\, \Phi(\mathbb{K})^\top) \odot \mathcal{C}^{\uparrow L}\big)\, \mathbb{V},
+\]
+where $(\cdot)^{\uparrow L}$ denotes the Kronecker product with $\mathbf{1}_{L \times L}$ to expand the $N \times N$ mask to $(NL) \times (NL)$.
+
+\subsection{Proof of Equivalence}
+
+We prove that this parallel formulation is equivalent to the sequential recurrence.
+
+\begin{proof}
+Consider the sequential formulation where at each chunk $t$, the weight update is:
+\[
+\Delta W_t = \nabla_{W_1} \mathcal{L}(f_t(K_t)) + \alpha_t \Delta W_{t-1}, \quad W_{1,t+1} = W_{1,t} - \eta_t \Delta W_t.
+\]
+Since $\nabla_{W_1} \mathcal{L} = \Phi(K_t)^\top \frac{\partial \mathcal{L}}{\partial f_t(K_t)}$ and using the Frobenius inner product loss, we have:
+\[
+\Delta W_t = -\Phi(K_t)^\top V_t + \alpha_t \Delta W_{t-1}.
+\]
+
+\paragraph{Step 1: Unroll the momentum recurrence.}
+Expanding $\Delta W_t$:
+\begin{align*}
+\Delta W_t &= -\sum_{i=0}^{t} \left(\prod_{s=i+1}^{t} \alpha_s\right) \Phi(K_i)^\top V_i.
+\end{align*}
+
+\paragraph{Step 2: Unroll the weight recurrence.}
+From $W_{1,t+1} = W_{1,0} - \sum_{j=0}^{t} \eta_j \Delta W_j$, substituting and rearranging:
+\begin{align*}
+W_{1,t+1} &= W_{1,0} + \sum_{i=0}^{t} \Phi(K_i)^\top V_i \cdot \underbrace{\sum_{j=i}^{t} \eta_j \prod_{s=i+1}^{j} \alpha_s}_{c_i^t}.
+\end{align*}
+
+\paragraph{Step 3: Compute the sequential output.}
+The output at chunk $t$ is:
+\begin{align*}
+O_t &= \Phi(Q_t)\, W_{1,t+1} = \Phi(Q_t)\, W_{1,0} + \sum_{i=0}^{t} \Phi(Q_t)\, \Phi(K_i)^\top V_i \cdot c_i^t.
+\end{align*}
+
+\paragraph{Step 4: Match with parallel formulation.}
+By construction, the mask $\mathcal{C}^{\uparrow L}$ at block $(t, i)$ has value $\mathcal{C}_{ti} = \sum_{j=i}^{t} \eta_j \prod_{s=i+1}^{j} \alpha_s = c_i^t$ for $i \leq t$. For any token position $p$ in chunk $t$, the parallel form therefore computes:
+\begin{align*}
+[\mathbb{O}]_p &= \Phi(Q_t)_p\, W_{1,0} + \sum_{i=0}^{t} \Phi(Q_t)_p\, \Phi(K_i)^\top V_i \cdot c_i^t,
+\end{align*}
+which exactly matches the sequential output.
+\end{proof}
+
+\section{Non-Reducible Case Analysis}
+\label{app:non_reducible}
+
+In Section~\ref{sec:parallel_form}, we showed that TTT becomes reducible (and thus parallelizable) when only $W_1$ is dynamic while $W_0$ and $W_2$ are static.
+Here, we analyze two cases that break reducibility: (1) updating the kernel function parameters $\Theta = \{W_0, W_2\}$, and (2) applying weight normalization.
+
+\subsection{Case 1: Dynamic Kernel Function (Updating $W_0$ and $W_2$)}
+
+When $W_0$ and $W_2$ are also updated, the kernel function $\phi_t(x) = \mathrm{silu}(x W_{0,t}) \odot (x W_{2,t})$ becomes history-dependent.
+Consider the gradient update for $W_0$ (the analysis for $W_2$ is analogous):
+\[
+\nabla_{W_{0,t}} \mathcal{L} = K_t^\top \Big(\frac{\partial \mathcal{L}}{\partial f_t(K_t)} W_{1,t}^\top \odot (K_t W_{2,t}) \odot \operatorname{silu}'(K_t W_{0,t})\Big).
+\]
+
+The weight update becomes:
+\[
+W_{0,t+1} = W_{0,t} - \eta_t \nabla_{W_{0,t}} \mathcal{L}.
+\]
+
+Expanding recursively, the kernel function at step $t$ depends on $W_{0,t}$:
+\[
+\phi_t(K_t) = \operatorname{silu}(K_t W_{0,t}) \odot (K_t W_{2,t}).
+\]
+
+Substituting the recursive expression for $W_{0,t}$, the kernel function involves nested nonlinearities:
+\[
+\phi_t(K_t) = \operatorname{silu}\Big(K_t \big(W_{0,t-1} - \eta_{t-1} \nabla_{W_{0,t-1}} \mathcal{L}\big)\Big) \odot (\cdots),
+\]
+where $\nabla_{W_{0,t-1}} \mathcal{L}$ itself contains $\operatorname{silu}'(K_{t-1} W_{0,t-1})$.
+
+The nested $\operatorname{silu}$ and $\operatorname{silu}'$ functions create a non-linear dependency chain: computing $\phi_t$ requires $W_{0,t}$, which depends on $\operatorname{silu}'(K_{t-1} W_{0,t-1})$, which in turn depends on $W_{0,t-1}$, and so on. This nested structure prevents expressing the output as a simple weighted sum over history, breaking the associativity required for parallel prefix scan.
+
+\subsection{Case 2: Weight Normalization}
+
+Even when only $W_1$ is dynamic, applying weight normalization (as in LaCT, see Appendix~\ref{app:lact_derivation}) introduces non-reducibility for the parallel formulation.
+
+As discussed in Appendix~\ref{app:lact_derivation}, weight normalization does not break the linear attention \emph{interpretation}---it simply normalizes the state $S_t$ after each token. However, it does prevent the \emph{parallel computation} enabled by the sum form.
+
+The key issue is that normalization is not associative:
+\begin{align}
+\text{Norm}(A + B) \neq \text{Norm}(A) + \text{Norm}(B).
+\end{align}
+
+The parallel formulation in Section~\ref{sec:parallel_form} relies on expressing the state as $S_{t+1} = S_0 + \sum_{i=0}^{t} \phi(K_i)^\top m_i$, which can be computed via associative parallel prefix scan. With weight normalization, the state becomes:
+\[
+S_{t+1} = \mathrm{Norm}\Big(\mathrm{Norm}(S_{t-1} + \phi(K_{t-1})^\top m_{t-1}) + \phi(K_t)^\top m_t\Big).
+\]
+
+This nested structure creates a strict sequential dependency: computing $S_{t+1}$ requires the fully normalized $S_t$, which requires $S_{t-1}$, and so on. The associativity required for parallel prefix scan is broken, forcing token-by-token sequential computation even though the underlying mechanism remains linear attention.

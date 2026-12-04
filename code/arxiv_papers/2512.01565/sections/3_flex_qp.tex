@@ -1,0 +1,126 @@
+\section{FlexQP: An Always-Feasible Quadratic Programming Solver}
+\label{sec:FlexQP}
+
+Our proposed QP solver, FlexQP, transforms the QP constraints using an exact relaxation and then solves the resultant problem using an operator splitting inspired by OSQP~\citep{stellato2020osqp}.
+We will assume the reader is familiar with ADMM; a good overview is provided by \citet{boyd2011distributed}.
+
+\subsection{Quadratic Programming}
+We are interested in solving convex QPs of the general form
+\begin{equation}
+    \minimize_x \hquad   \frac{1}{2} x^\top P x + q^\top x, \quad \st \hquad Gx \leq h, \hquad Ax = b, \label{eq:qp}
+\end{equation}
+where $x \in \sR^n$ is the decision variable. The objective is defined by the symmetric positive semidefinite quadratic cost matrix $P \in \sS_+^n$ and the linear cost vector $q \in \sR^n$. The inequality constraints are defined by the matrix $G \in \sR^{m \times n}$ and the vector $h \in \sR^m$. Similarly, the equality constraints are defined by the matrix $A \in \sR^{p \times n}$ and vector $b \in \sR^p$.
+
+The optimality conditions for \cref{eq:qp} are given by:
+\begin{equation} \label{eq:qp_optimality_conditions}
+    Px + q + G^\top y_I + A^\top y_E = 0, \hquad Gx - h \leq 0, \hquad Ax - b = 0, \hquad y_I \odot (Gx - h) = 0, \hquad y_I \geq 0,
+\end{equation}
+where $y_I \in \R^m$ and $y_E \in \R^p$ are the dual variables for the inequality and equality constraints, respectively.
+A tuple $(x^*, y_I^*, y_E^*)$ satisfying \cref{eq:qp_optimality_conditions} is a solution to \cref{eq:qp}.
+
+Throughout this work, we will avoid making any assumptions on $G$ or $A$, meaning that the constraints may be redundant, and in the worst case, there may not exist a feasible $x$ for the optimization. This allows for a unified way to handle infeasibilities when optimizations of the form \cref{eq:qp} are embedded as a subproblem in SQP, as in \cref{eq:qp_subproblem}.
+
+\subsection{Elastic Formulation}
+
+We start by introducing slack variables $s \in \sR^m$, so \cref{eq:qp} can be expressed equivalently as
+\begin{equation}
+    \minimize_{x, s \geq 0} \hquad \frac{1}{2} x^\top P x + q^\top x, \quad \st \hquad Gx + s - h = 0, \hquad Ax - b = 0. \label{eq:standard_form_qp}
+\end{equation}
+This standard technique is the basis of many interior point algorithms~\citep{nocedal2006numerical}.
+We then relax the set of equality constraints in \cref{eq:standard_form_qp} using $\ell_1$ penalty functions, yielding
+\begin{equation}
+    \minimize_{x, s \geq 0} \hquad \phi(x, s; \mu_I, \mu_E) \defeq \frac{1}{2} x^\top P x + q^\top x + \mu_I \norm{Gx + s - h}_1 + \mu_E \norm{Ax - b}_1, \label{eq:relaxed_qp}
+\end{equation}
+with elastic penalty parameters $\mu_I, \mu_E > 0$. This relaxation approach is known as \textit{elastic programming}~\citep{brown1975elastic}, and one of the most well-known SQP-based solvers, SNOPT, uses this technique in order to reduce the infeasibility of a QP subproblem~\citep{gill2005snopt}. This relaxation is also a fundamental step in the sequential $\ell_1$ quadratic programming method of \citet{fletcher1985l1}.
+Notably, if \cref{eq:qp} has a feasible solution and the elastic penalty parameters are sufficiently large, then the solutions to \cref{eq:qp} and \cref{eq:relaxed_qp} are identical --- this is why the relaxation is exact.
+On the other hand, if the original QP \cref{eq:qp} is infeasible, then solving \cref{eq:relaxed_qp} finds a point that minimizes the constraint violation~\citep{nocedal2006numerical}. This is formalized through the following theorem, which also describes what we mean by a sufficiently large penalty parameter.
+
+\begin{theorem} \label{thm:minimizers}
+    Let $(x^*, y_I^*, y_E^*)$ solve \cref{eq:qp}. Let $\mu_I^* = \norm{y_I^*}_\infty$ and $\mu_E^* = \norm{y_E^*}_\infty$. Then, for all $\mu_I \geq \mu_I^*$ and $\mu_E \geq \mu_E^*$, the minimizers of \cref{eq:qp} and \cref{eq:relaxed_qp} coincide.
+\end{theorem}
+
+This theorem is a generalization of the one by \citet{han1979exact} that shows we can select a different penalty parameter for the inequality vs. equality constraints. The proof, provided in \cref{appendix:minimizers_proof}, relies on two simple facts: the optimality conditions of \cref{eq:qp} and the convexity of the objective. The proof also shows that it is possible to select \emph{vectors} of penalty parameters $\mu_I$ and $\mu_E$, as long as each $\mu_{I,i}$ and $\mu_{E,j}$ obeys the constraints $\mu_{I,{i}} \geq |y_{I,i}|$ or $\mu_{E,j} \geq |y_{E,j}|$, respectively.
+
+\textbf{What happens when the penalty parameters $\boldsymbol{\mu}$ do not satisfy the conditions of \cref{thm:minimizers}?}
+Using the interpretation of the Lagrange multiplier $y_i$ representing the cost of an individual constraint $i$ with associated penalty parameter $\mu_i > 0$, if $\mu_i \geq |y_i|$ then the penalty on violating constraint $i$ in \cref{eq:relaxed_qp} is large enough such that \cref{thm:minimizers} holds. On the other hand, if $\mu_i < |y_i|$, then this constraint $i$ is not being penalized strong enough, and so the solution to \cref{eq:relaxed_qp} will violate this constraint, with the amount of violation proportional to the difference between $\mu_i$ and $|y_i|$. We use this interpretation in \cref{sec:deep_unfolding} to design feedback policies that select the best penalty parameters as a function of the optimizer state and enforce the condition $\mu_i \geq |y_i|$ during learning using a supervised loss that includes the Lagrange multipliers (see also \cref{thm:FlexQP_solution} below).
+
+\subsection{Operator Splitting \& ADMM}
+The optimization in \cref{eq:relaxed_qp} can be simplified further to make the terms appearing in the $\ell_1$ penalty functions easier to handle. Introducing decision variables $z_I \in \sR^m$ and $z_E \in \sR^p$, we have
+\begin{subequations} \label{eq:relaxed_qp_simplified}
+\begin{align}
+    \minimize_{x,s, z_I, z_E} \quad   & \frac{1}{2} x^\top P x + q^\top x + \mu_I \norm{z_I}_1 + \mu_E \norm{z_E}_1, \label{eq:relaxed_qp_simplified:obj} \\
+    \st \quad & z_I = Gx + s - h, \hquad z_E = Ax - b, \hquad s \geq 0. \label{eq:relaxed_qp_simplified:constraints}
+\end{align}
+\end{subequations}
+The variables $z_I$ and $z_E$ are equal to the constraint violation, so their optimal values can be viewed as a certificate of feasibility for \cref{eq:qp} if $z_I^* = z_E^* = 0$ and infeasibility if $z_I^* \neq 0$ or $z_E^* \neq 0$.
+While it may seem tempting to apply ADMM to this formulation, the resultant updates will not have a closed-form solution no matter how the variable splitting is performed.
+Inspired by OSQP~\citep{stellato2020osqp}, we perform a final transformation by introducing variables $\tilde{x}$, $\tilde{s}$, $\tilde{z}_I$, and $\tilde{z}_E$, yielding
+\begin{subequations} \label{eq:FlexQP}
+\begin{align}
+    \minimize_{\tilde{\boldsymbol{x}}, \boldsymbol{x}} \quad   & \underbrace{\frac{1}{2} \tilde{x}^\top P \tilde{x} + q^\top \tilde{x} + \gI_I(\tilde{\boldsymbol{x}}) + \gI_E(\tilde{\boldsymbol{x}})}_{\eqdef \, f(\tilde{\boldsymbol{x}})} + \underbrace{\gI_s(\boldsymbol{x}) + \mu_I \norm{z_I}_1 + \mu_E \norm{z_E}_1}_{\eqdef \, g(\boldsymbol{x})}, \label{eq:FlexQP:obj} \\
+    \st \quad & \tilde{\boldsymbol{x}}  = \boldsymbol{x},  \label{eq:FlexQP:constraints}
+\end{align}
+\end{subequations}
+where $\tilde{\boldsymbol{x}} = (\tilde{x}, \tilde{s}, \tilde{z}_I, \tilde{z}_E)$ and $\boldsymbol{x} = (x, s, z_I, z_E)$ for notational simplicity. The indicator functions $\gI_I$, $\gI_E$, and $\gI_s$ are defined as
+\begin{gather*}
+    \gI_I(\boldsymbol{x}) = \begin{cases}
+        0       & z_I = Gx + s - h, \\
+        +\infty & \text{otherwise},
+    \end{cases} \hquad
+    \gI_E(\boldsymbol{x}) = \begin{cases}
+        0       & z_E = Ax - b, \\
+        +\infty & \text{otherwise},
+    \end{cases} \hquad\gI_s(\boldsymbol{x}) = \begin{cases}
+        0       & s \geq 0, \\
+        +\infty & \text{otherwise}.
+    \end{cases}
+\end{gather*}
+
+Let the dual variables for the constraint $\tilde{\boldsymbol{x}}  = \boldsymbol{x}$ be $\boldsymbol{y} = (w_x, w_s, y_I, y_E)$. The ADMM updates for solving \cref{eq:FlexQP} are given by
+\begin{tcolorbox}[width=1.025\linewidth,boxrule=1pt,boxsep=0pt,colback=white,center]
+\begin{equation} \label{eq:FlexQP_admm_updates}
+\begin{aligned}[c]
+    \tilde{\boldsymbol{x}}^{k + 1} = \argmin_{\tilde{\boldsymbol{x}}} \hquad f(\tilde{\boldsymbol{x}}) + (\sigma_x / 2) \lVert \tilde{x} - x^k + \sigma_x^{-1} w_x^k \rVert_2^2 + (\sigma_s / 2) \lVert \tilde{s} - s^k + \sigma_s^{-1} w_s^k \rVert_2^2 \\
+    + (\rho_I / 2) \lVert \tilde{z}_I - z_I^k + \rho_I^{-1} y_I^k \rVert_2^2 + (\rho_E / 2) \lVert \tilde{z}_E - z_E^k + \rho_E^{-1} y_E^k \rVert_2^2,
+\end{aligned}
+\end{equation}
+\begin{alignat*}{2}
+    &\hspace{-0.75em}x^{k + 1} = \alpha \tilde{x}^{k + 1} + (1 - \alpha) x^k + \sigma_x^{-1} w_x^k, & &s^{k + 1} = \left(\alpha \tilde{s}^{k + 1} + (1 - \alpha) s^k + \sigma_s^{-1} w_s^k\right)_+, \\
+    &\hspace{-0.75em}z_I^{k + 1} = S_{\mu_I/\rho_I} ( \alpha \tilde{z}_I^{k + 1} + (1 - \alpha) z_I^k + \rho_I^{-1} y_I^k ), & &z_E^{k + 1} = S_{\mu_E/\rho_E} ( \alpha \tilde{z}_E^{k + 1} + (1 - \alpha) z_E^k + \rho_E^{-1} y_E^k ), \\
+    &\hspace{-0.75em}w_x^{k + 1} = w_x^k + \sigma_x (\alpha \tilde{x}^{k + 1} + (1 - \alpha) x^k - x^{k + 1}), &\hquad &w_s^{k + 1} = w_s^k + \sigma_s (\alpha \tilde{s}^{k + 1} + (1 - \alpha) s^k - s^{k + 1}), \\
+    &\hspace{-0.75em}y_I^{k + 1} = y_I^k + \rho_I (\alpha \tilde{z}_I^{k + 1} + (1 - \alpha) z_I^k - z_I^{k + 1}), & &y_E^{k + 1} = y_E^k + \rho_E (\alpha \tilde{z}_E^{k + 1} + (1 - \alpha) z_E^k - z_E^{k + 1}),
+\end{alignat*}
+\end{tcolorbox}
+where $\sigma_x, \sigma_s, \rho_I, \rho_E > 0$ are the augmented Lagrangian penalty parameters, $\alpha \in (0, 2)$ is the ADMM relaxation parameter, $(s)_+ = \max(s, 0)$ is the rectified linear unit (ReLU) activation function, and $S_{\kappa}(z) = (z - \kappa)_{+} - (-z - \kappa)_{+}$ is the soft thresholding operator, which is the proximal operator of the $\ell_1$ norm~\citep{boyd2011distributed}. Since $x$ is unconstrained in the second block, we have that $w_x^{k + 1} = 0$ for all $k \geq 0$, so the $w_x$ variable and update can be disregarded. The first block update is the most computationally-demanding step of the algorithm and requires the solution of an equality-constrained QP. We show how to solve this QP using either a direct or indirect method in \cref{appendix:eq_constrained_qp}; the indirect method becomes the only suitable choice for large-scale problems where the dimension can be very large. The final algorithm is summarized in \cref{alg:FlexQP} of \cref{appendix:algorithm}.
+
+\subsection{Convergence \& Theoretical Analysis}
+
+We establish the convergence of \cref{alg:FlexQP} by showing that there always exists a saddle point of the Lagrangian for \cref{eq:FlexQP} for any $\mu_I, \mu_E > 0$, as long as the relaxed QP objective in \cref{eq:relaxed_qp} is not unbounded below. Then, since the optimization is a composite minimization of two closed, proper, convex functions, the algorithm converges by the general convergence of two-block ADMM~\citep{boyd2011distributed}. The proof is provided in \cref{appendix:proof_of_convergence}.
+
+\begin{theorem} \label{theorem:convergence}
+    Assume the relaxed objective $\phi(x, s; \mu_I, \mu_E)$, defined in \cref{eq:relaxed_qp}, is not unbounded below.
+    Then, \cref{alg:FlexQP} for solving \cref{eq:FlexQP}, equivalently \cref{eq:relaxed_qp}, converges to a saddle point $(\hat{\tilde{\boldsymbol{x}}}, \hat{\boldsymbol{x}}, \hat{\boldsymbol{y}})$ of the Lagrangian for \cref{eq:FlexQP}, given by
+    \begin{equation} \label{eq:flexqp_lagrangian}
+        \mathcal{L}(\tilde{\boldsymbol{x}}, \boldsymbol{x}, \boldsymbol{y}) = f(\tilde{\boldsymbol{x}}) + g(\boldsymbol{x}) + \boldsymbol{y}^\top (\tilde{\boldsymbol{x}} - \boldsymbol{x}).
+    \end{equation}
+\end{theorem}
+The assumption that the objective is not unbounded below is called \emph{coercivity} and is relatively weak~\citep{bauschke2017convex}.
+Coercivity is only broken in the rare case when there exists an $x \neq 0$ such that $Px = 0$, $Gx = 0$, $Ax = 0$, and $q^\top x < 0$, which causes the optimal solution to diverge.
+In our cases of interest, we consider over-constrained problems with many more constraints than optimization variables, thus it is extremely unlikely that this assumption does not hold.
+Moreover, a bounded objective can be guaranteed if $P \succ 0$ or if $G$ or $A$ are full column rank.
+
+The following theorem establishes the relationship between the FlexQP solution and the solution to the original QP and can be proven using the definition of soft thresholding. The proof is given in \cref{appendix:proof_of_second_theorem}.
+\begin{theorem} \label{thm:FlexQP_solution}
+For any $\mu_I, \mu_E > 0$, let $(\hat{\tilde{\boldsymbol{x}}}, \hat{\boldsymbol{x}}, \hat{\boldsymbol{y}})$ solve the relaxed QP \cref{eq:relaxed_qp} using \cref{alg:FlexQP}. Then, $|\hat{y}_{I, i}| \leq \mu_I$ for all inequality constraints $i = 1, \ldots, m$ and $|\hat{y}_{E, j}| \leq \mu_E$ for all equality constraints $j = 1, \ldots, p$. Furthermore, let $(x^*, y_I^*, y_E^*)$ solve \cref{eq:qp}, if it is feasible.  If the conditions of \cref{thm:minimizers} hold, then $(\hat{x}, \hat{y}_I, \hat{y}_E) = (x^*, y_I^*, y_E^*)$. Otherwise, for any infeasible constraint $i$ with associated dual variable $y_i$, the FlexQP solution satisfies $|\hat{y}_i| = \mu_i$.
+\end{theorem}
+This shows that FlexQP solves \cref{eq:qp} if the original QP is feasible, and otherwise identifies a stationary point of the infeasibilities, similar to \citet[Theorem 17.4]{nocedal2006numerical}.
+
+Finally, we summarize the key roles of the different hyperparameters of our algorithm. These insights are important for understanding the parameterization of our deep-unfolded architecture presented in the next section.
+
+\textbf{Role of Elastic Penalty Parameters:} The parameters $\mu_I$ and $\mu_E$ only appear in a single step of the algorithm as part of the soft thresholding in the second block ADMM updates. Larger elastic penalties $\mu$ result in a larger threshold, meaning that a larger amount of constraint violation will be zeroed out. The choice of $\mu$ is key for satisfying the conditions of \cref{thm:minimizers}.
+
+\textbf{Role of Augmented Lagrangian Penalty Parameters:} The role of the parameter $\sigma_x$ is to regularize the quadratic cost matrix $P$ and allow the equality-constrained QP~\cref{eq:FlexQP_admm_updates} to admit a unique solution even if $P$ is not positive definite ($P = 0$ captures linear programs). We tested multiple fixed values of $\sigma_x$ along with adaptive and learned rules, but a fixed $\sigma_x = \num{1e-6}$ appears to work very well in practice. This is similar to the choice of the $\sigma$ parameter in OSQP~\citep{stellato2020osqp}.
+
+The parameter $\sigma_s$ plays the role of a quadratic cost on the slack variable $s$ when solving~ \cref{eq:FlexQP_admm_updates}. It also plays a small role in regularizing the constraint matrix $G$. In practice, tuning this parameter is the most difficult as the optimal value appears to depend strongly on the scaling of the objective and the constraints. This motivates our adaptive data-driven approach described in \cref{sec:deep_unfolding}.
+
+The penalty parameters $\rho_I$ and $\rho_E$ play two key roles in the algorithm. First, they regularize the constraint matrices $G$ and $A$ so that~\cref{eq:FlexQP_admm_updates} is solvable regardless of the rank of $G$ or $A$. Second, they weight the noise level in the soft thresholding operations, playing an inverse role to $\mu_I$ and $\mu_E$, where a larger $\rho$ results in a smaller threshold. Determining the optimal values of these parameters by hand is unintuitive as they can have varying effects on the optimization, further motivating the deep unfolding approach presented in the next section.

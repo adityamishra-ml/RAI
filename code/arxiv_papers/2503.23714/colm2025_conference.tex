@@ -1,0 +1,824 @@
+
+\documentclass{article} % For LaTeX2e
+\usepackage[T1]{fontenc}
+\usepackage[final]{colm2025_conference}
+
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+
+\usepackage{lineno}
+
+%additional package(s)
+\usepackage{graphicx}
+\usepackage{makecell}
+\usepackage{arydshln}
+\usepackage{amssymb}
+\usepackage{subcaption}
+\usepackage{amsmath}
+
+
+\definecolor{darkblue}{rgb}{0, 0, 0.5}
+\hypersetup{colorlinks=true, citecolor=darkblue, linkcolor=darkblue, urlcolor=darkblue}
+
+
+\title{Building Instruction-Tuning Datasets from Human-Written Instructions with Open-Weight Large Language Models}
+
+% Authors must not appear in the submitted version. They should be hidden
+% as long as the \colmfinalcopy macro remains commented out below.
+% Non-anonymous submissions will be rejected without review.
+\author{%
+\textbf{Youmi Ma}\textsuperscript{1}\quad
+\textbf{Sakae Mizuki}\textsuperscript{1,2}\quad
+\textbf{Kazuki Fujii}\textsuperscript{1,2}\quad
+\textbf{Taishi Nakamura}\textsuperscript{1,2}\quad \\
+\textbf{Masanari Ohi}\textsuperscript{1,2}\quad 
+\textbf{Hinari Shimada}\textsuperscript{1}\quad
+\textbf{Taihei Shiotani}\textsuperscript{1}\quad
+\textbf{Koshiro Saito}\textsuperscript{1}\quad \\
+\textbf{Koki Maeda}\textsuperscript{1}\quad 
+\textbf{Kakeru Hattori}\textsuperscript{1,2}\quad
+\textbf{Takumi Okamoto}\textsuperscript{1}\quad
+\textbf{Shigeki Ishida}\textsuperscript{1}\quad \\
+\textbf{Rio Yokota}\textsuperscript{1,2,3}\quad
+\textbf{Hiroya Takamura}\textsuperscript{2}\quad
+\textbf{Naoaki Okazaki}\textsuperscript{1,2,3}\quad
+\\
+\textsuperscript{1}\; \text{Department of Computer Science, School of Computing, Institute of Science Tokyo}\\
+\textsuperscript{2}\; \text{National Institute of Advanced Industrial Science and Technology}\\
+\textsuperscript{3}\; \text{Research and Development Center for Large Language Models, NII}\\
+\texttt{\{ma.y@, swallow@nlp., okazaki@\}comp.isct.ac.jp}
+}
+% \author{Antiquus S.~Hippocampus, Natalia Cerebro \& Amelie P. Amygdale \thanks{ Use footnote for providing further information
+% about author (webpage, alternative address)---\emph{not} for acknowledging
+% funding agencies.  Funding acknowledgements go at the end of the paper.} \\
+% Department of Computer Science\\
+% Cranberry-Lemon University\\
+% Pittsburgh, PA 15213, USA \\
+% \texttt{\{hippo,brain,jen\}@cs.cranberry-lemon.edu} \\
+% \And
+% Ji Q. Ren \& Yevgeny LeNet \\
+% Department of Computational Neuroscience \\
+% University of the Witwatersrand \\
+% Joburg, South Africa \\
+% \texttt{\{robot,net\}@wits.ac.za} \\
+% \AND
+% Coauthor \\
+% Affiliation \\
+% Address \\
+% \texttt{email}
+% }
+
+% The \author macro works with any number of authors. There are two commands
+% used to separate the names and addresses of multiple authors: \And and \AND.
+%
+% Using \And between authors leaves it to \LaTeX{} to determine where to break
+% the lines. Using \AND forces a linebreak at that point. So, if \LaTeX{}
+% puts 3 of 4 authors names on the first line, and the last on the second
+% line, try using \AND instead of \And before the third author name.
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\begin{document}
+
+\ifcolmsubmission
+\linenumbers
+\fi
+
+\maketitle
+
+\begin{abstract}
+Instruction tuning is crucial for enabling Large Language Models (LLMs) to solve real-world tasks.
+Prior work has shown the effectiveness of instruction-tuning data synthesized solely from LLMs, raising a fundamental question: Do we still need human-originated signals for instruction tuning?
+This work answers the question affirmatively: we build state-of-the-art instruction-tuning datasets sourced from human-written instructions, by simply pairing them with LLM-generated responses. 
+LLMs fine-tuned on our datasets consistently outperform those fine-tuned on existing ones.
+Our data construction approach can be easily adapted to other languages; we build datasets for Japanese and confirm that LLMs tuned with our data reach state-of-the-art performance.
+Analyses suggest that instruction-tuning in a new language allows LLMs to follow instructions, while the tuned models exhibit a notable lack of culture-specific knowledge in that language.
+The datasets and fine-tuned models will be publicly available\footnote{https://huggingface.co/datasets/tokyotech-llm/lmsys-chat-1m-synth}.
+Our datasets, synthesized with open-weight LLMs, are openly distributed under permissive licenses, allowing for diverse use cases.
+\end{abstract}
+
+\section{Introduction}
+
+Open-weight Large Language Models (LLMs) have seen rapid advancements over the past year.
+Models like Llama-3.1~\citep{grattafiori2024llama3herdmodels} and Qwen-2.5~\citep{qwen2024qwen25technicalreport} now achieve performance comparable to proprietary models such as GPT-4~\citep{openai2024gpt4technicalreport} and Gemini~\citep{geminiteam2024geminifamilyhighlycapable}. 
+A crucial technology behind this is instruction-tuning~\citep{wei2022finetuned}, a supervised fine-tuning process that equips models with abilities to engage in conversations and generate responses that satisfy human needs.
+%Instruction-tuned models can follow human instructions to solve various tasks such as proofreading and translation, providing tangible benefits for general users. 
+
+%Large Language Models (LLMs) have exhibited impressive capabilities in following human instructions to solve various tasks such as proofreading and translating.
+%Equipping LLMs with such capabilities requires instruction tuning, a supervised fine-tuning process that aligns models to generate outputs in response to human needs~\citep{wei2022finetuned}.
+%The supervisory signal comes from (\textit{instruction}, \textit{response}) pairs, where LLMs are fine-tuned to maximize the conditional probability of \textit{response} given \textit{instruction}.
+%Instruction tuning thus requires high-quality datasets: instructions should cover a wide range of tasks, and responses should reflect desired model behaviors. 
+
+%Synthesizing instruction-tuning data using LLMs has been a main stream~\citep{alpaca,wang-etal-2023-self-instruct,ding2023enhancing,xu-etal-2023-baize,xu2024wizardlm}.
+%The process typically utilizes GPT-3.5 or 4 to generate (\textit{instruction}, \textit{response}) pairs based on human-written prompts (examples).
+%Models fine-tuned on such datasets thus imitate the behavior of GPT-3.5 or 4, while this is unrecommended -- datasets synthesized with these proprietary models should not be utilized for developing LLMs\footnote{\url{https://openai.com/policies/row-terms-of-use/}}. 
+Unfortunately, even for LLMs whose weights are open, data used for instruction tuning are mostly closed.
+The data, typically consisting of (\textit{instruction}, \textit{response}) pairs, are keys to democratizing LLM: it remains an open question what kind of instructions are effective in enhancing LLMs' instruction-following abilities.
+\citet{xu2024magpie} proposed to ``extract'' the instructions directly from the instruction-tuned models by prompting with a pre-query template.
+Datasets constructed through this process, named Magpie, have demonstrated remarkable effectiveness, being state-of-the-art among all publicly available instruction-tuning datasets.
+The success of the self-synthesized data raises an important question: Do we still need human-originated signals for instruction tuning?
+In other words, are LLM-generated instructions truly superior to human-written ones?
+%However, usages of these proprietary models are heavily restricted -- In principle, datasets synthesized with these models cannot be utilized for developing commercial LLMs\footnote{\url{https://openai.com/policies/row-terms-of-use/}}.
+%There is thus an emerging need to construct high-quality instruction-tuning datasets usable for developing LLMs.
+%The need is especially urgent for non-English languages underrepresented in proprietary LLMs.
+%On the other hand, the past year has witnessed drastic developments in open-weight LLMs such as Llama 3.1 and Gemma 2.
+%It is worth shedding light on synthesized data generation with open-weight LLMs, as these models are more tolerant of how the outputs are used.
+%As a result, datasets synthesized by open-weight LLMs bring more benefits to the community of LLM development than proprietary LLMs.
+
+This work seeks an answer to the above question.
+To this end, we synthesize datasets from human-written instructions, as in Figure~\ref{fig:overview}.
+%of the highest quality, with a permissive license suitable for LLM development.
+%Specifically, several open-weight LLMs are employed to synthesize responses given human-written instructions.
+For instructions, we extract user utterances from LMSYS-Chat-1M~\citep{zheng2024lmsyschatm}, a dataset composed of real-world conversations between humans and chatbots.
+For responses, we synthesize assistant utterances using open-weight LLMs, namely Llama-3.1~\citep{grattafiori2024llama3herdmodels} and Gemma-2~\citep{gemmateam2024gemma2improvingopen} utilized for synthesizing Magpie~\citep{xu2024magpie}.
+We fine-tuned four leading base LLMs on our datasets 
+and compared their performance against those fine-tuned on Magpie.
+Three out of four models demonstrated superiority with our dataset, while the remaining model performed comparably.
+The results highlight the superiority of human-written instructions compared to LLM-generated ones.
+Pairing human-written instructions with LLM-generated responses thus leverages the strengths of both humans and LLMs, resulting in state-of-the-art datasets for instruction tuning.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/overview_colm.pdf}
+    \caption{Overview of how Magpie~\citep{xu2024magpie}, the existing state-of-the-art dataset and our dataset are collected. Starting from instructions written by humans, we synthesize responses by open-weight LLMs.}
+    \label{fig:overview}
+\end{figure}
+
+\begin{table}[t]
+    \scriptsize
+    \centering
+    \begin{tabular}{llllr}
+    \Xhline{3\arrayrulewidth}
+          \textbf{Dataset} & \textbf{Instruction} & \textbf{Response} & \textbf{Language} & \multicolumn{1}{c}{\textbf{\# Instances}} \\
+    \Xhline{2\arrayrulewidth}
+    Dolly~\citep{DatabricksBlog2023DollyV2} & Human & Human & en. & 15,011 \\
+    OpenAssistant2~\citep{kopf2023openassistant} & Human & Human & en. & 128,575\\
+    OpenOrca~\citep{OpenOrca} & Human & GPT-3.5, GPT-4 & en. & 4,233,923\\
+    LMSYS-Chat-1M~\citep{zheng2024lmsyschatm} & Human & 25 LLMs & en. & 1,000,000 \\
+    WildChat~\citep{zhao2024wildchat} & Human & GPT-3.5, GPT-4 & en. & 529,428\\
+    Alpaca~\citep{alpaca} & GPT-3.5 & GPT-3.5 & en. & 52,002 \\
+    Baize~\citep{xu-etal-2023-baize} & GPT-3.5 & GPT-3.5 & en. & 210,311 \\
+    UltraChat~\citep{ding2023enhancing} & GPT-3.5 & GPT-3.5 & en., zh. &  1,468,352 \\
+    Evol-Instruct~\citep{xu2024wizardlm}  & GPT-3.5 & GPT-3.5 & en. & 70,000\\
+    Magpie-Ultra-v0.1~\citep{xu2024magpie} & Llama-3.1-405B-Instruct & Llama-3.1-405B-Instruct & en. & 49,052 \\ 
+    Magpie-Pro-Filtered~\citep{xu2024magpie} & Llama-3.1-70B-Instruct & Llama-3.1-70B-Instruct & en. & 300,000  \\
+    Ja-Self-Instruct~\citep{sun2024rapidly}  & GPT-4 & GPT-4 & ja. & 52,002 \\
+    \hline
+    \multicolumn{5}{l}{\textbf{This work}} \\
+    Proposed-Llama-3.1-En & Human  & Llama-3.1-405B-Instruct & en. & 453,055 \\
+    Proposed-Gemma-2-En & Human & Gemma-2-27B-IT & en. &  453,671 \\
+    Proposed-Llama-3.1-Ja & Human  & Llama-3.1-405B-Instruct & ja. & 453,802 \\
+    Proposed-Gemma-2-Ja & Human & Gemma-2-27B-IT & ja. &  451,450 \\  
+    \Xhline{3\arrayrulewidth}
+    \end{tabular}
+    \caption{Statistics of existing and our datasets. The column \textbf{Language} shows the major language in each dataset. We are the first to publish datasets with human-written instructions and responses synthesized by open-weight LLMs. }
+    \label{tab:dataset}
+\end{table}
+
+
+A practical issue of our proposed method could be the difficulty of collecting large-scale human-written instructions, since existing resources are limited to English.
+To this end, we verify if our method is still effective in non-English languages based on machine translation. 
+Specifically, we translated English human-written instructions into the target language and then prompted LLMs to synthesize responses.
+% Our approach is easily applicable to constructing datasets for other languages.
+We chose Japanese as the target language and synthesized two datasets.
+Fine-tuning with the datasets significantly boosted the instruction-following abilities of all five base LLMs with different levels of Japanese proficiency.
+In total, this work built four datasets, with statistics shown in Table~\ref{tab:dataset}.
+We further analyzed how the instruction-following abilities transfer between languages.
+From the analyses, LLMs trained with Japanese datasets can solve surface-level editing (creative writing and roleplay) and region-agnostic knowledge domain (STEM) but are worse at instructions that require culture-specific knowledge.
+
+%This combination of instructions written by humans and responses synthesized by open-weight LLMs is worth exploring, given the significant advances of open-weight LLMs over the past year.
+%These models deliver performance comparable to proprietary models\footnote{\url{https://huggingface.co/spaces/lmarena-ai/chatbot-arena-leaderboard}} while offering more flexibility in how their outputs can be used. 
+%In addition to English instruction-tuning datasets, we synthesize Japanese datasets with a similar pipeline, with an extra initial step added to automatically translate the user instructions into Japanese.
+%We eventually obtain four synthesized datasets, with statistics shown in Table~\ref{tab:dataset}.
+
+
+%Looking into different tasks, it is particularly challenging to enhance LLMs' performance on tasks that require reasoning.
+% Looking across different languages, the performance gap between LLMs used for dataset generation and those fine-tuned on the dataset is larger in Japanese than in English.
+%These findings shed light on the limitations of imitating the output of LLMs, encouraging future works to develop more effective techniques for instruction tuning. 
+
+In short, the contributions of this work are:
+(1) We construct and publish state-of-the-art instruction-tuning datasets with permissive licenses, allowing for a wide range of use cases. Fine-tuning LLMs with our datasets yields the best performance among all publicly available datasets. 
+(2) We highlight the importance of human-written instructions collected from real-world human-chatbot interactions. By leveraging both human- and LLM-originated signals we obtain datasets with quality higher than those solely synthesized from LLMs.
+% %(3) We are the first to comprehensively compare the effectiveness of imitation learning between multiple LLMs and across multiple languages. Our experiment results portray the pros and cons of imitating merely the response of strong LLMs, providing insights for future work.
+(3) We demonstrate that instruction-tuning in a new language equips LLMs with abilities to follow instructions, but it does not improve culture-specific knowledge.
+
+\section{Synthesized Data Generation}
+\label{sec:method}
+
+Starting from human-written instructions, we synthesize responses with open-weight LLMs to construct instruction-tuning datasets.
+Here we note the dataset as $\mathcal{D} = \{(I_1, R_1), (I_2, R_2), \cdots, (I_n, R_n)\}$, where $I_k$ and $R_k$ $(k\in\{1,2,\cdots,n\})$ represent an instruction and its corresponding response.
+
+\paragraph{Instructions.} We collected instructions $\mathcal{I} = \{I_1, I_2, \cdots, I_n\}$ from LMSYS-Chat-1M~\citep{zheng2024lmsyschatm}\footnote{\url{https://huggingface.co/datasets/lmsys/lmsys-chat-1m}}, a dataset of one million real-world conversation records between human and LLMs. 
+The dataset was selected as our foundation as it covers a wide range of topics, with a permissive license for both academic and commercial use.
+Notably, some of the conversations in LMSYS-Chat-1M are flagged as toxic; these conversations were excluded as our focus here is to improve LLMs' instruction-following abilities, i.e., how accurately LLMs can fulfill user requests.
+After filtering out toxic conversations, we obtained 732,392 instances, from which the first user utterance is selected as the instruction.
+Further removal of duplications left us with 453,889 instructions directly adopted for synthesizing responses.
+
+\paragraph{Responses.} Instances in LMSYS-Chat-1M include model responses.
+Nevertheless, we excluded these responses from our dataset because they were collected from a mixture of models, including both proprietary and open-weight LLMs.
+To ensure the quality of responses and a permissive license, we employed a leading open-weight LLM $\hat{\pi}$ to generate response $R_k$ corresponding to each instruction $I_k$.
+This work synthesized two datasets from the same instruction set, utilizing different LLMs to generate responses: Llama-3.1-405B-Instruct and Gemma-2-27B-IT. 
+Responses from Llama-3.1-405B-Instruct were generated via the API provided by DeepInfra\footnote{\url{https://deepinfra.com/meta-llama/Meta-Llama-3.1-405B-Instruct}}, while responses from Gemma-2-27B-IT were generated using vLLM~\citep{kwon2023efficient} on a single NVIDIA H100 SXM5 GPU.
+Responses with over 2,000 tokens were considered repetitions and were evicted from the final dataset.
+
+Statistics of our datasets, \{Llama-3.1|Gemma-2\}-Proposed-En, are reported in Table~\ref{tab:dataset}.
+A dataset $D$ synthesized by an LLM $\hat{\pi}$ enables models to imitate how $\hat{\pi}$ responds to human-written instructions.
+We hereafter refer to the LLM utilized for response generation as a \textbf{teacher model} and the LLM fine-tuned on the dataset as a \textbf{student model}.
+
+\section{Experiments}
+\label{sec:exp}
+
+We validate if LLMs instruction-tuned on our datasets outperformed their counterpart tuned on the Magpie~\citep{xu2024magpie} family.
+Notably, the dataset family has been recognized as state-of-the-art among public instruction-tuning datasets. 
+We expect the results to explain whether human-written instructions are still necessary for instruction tuning.
+
+\begin{table*}[t]
+    \small
+    \centering 
+    \begin{tabular}{llrrr}
+    \Xhline{3\arrayrulewidth}
+     &   & \multicolumn{3}{c}{\textbf{MT-Bench}} \\
+    \cline{3-5}
+    \textbf{Base Model} & \textbf{SFT Dataset}  & \textbf{Average} & \textbf{1st Turn} & \textbf{2nd Turn}\\ 
+    \Xhline{2\arrayrulewidth}
+    \multicolumn{5}{l}{\textit{Reference: performance of teacher models}} \\
+    Llama-3.1-405B-Instruct & & 8.33\textsubscript{$\pm .08$} & 8.39\textsubscript{$\pm .08$} & 8.27\textsubscript{$\pm .12$}  \\
+    Gemma-2-27B-IT & & 7.89\textsubscript{$\pm .05$} & 8.19\textsubscript{$\pm .06$} & 7.54\textsubscript{$\pm .10$} \\
+    \hline
+    Llama-3.1-8B & LMSYS-Chat-1M-Random & 4.10\textsubscript{$\pm .08$} & 4.77\textsubscript{$\pm .15$} & 3.36\textsubscript{$\pm .14$} \\
+    & LMSYS-Chat-1M-Best & 4.15\textsubscript{$\pm .08$} & 4.89\textsubscript{$\pm .05$} & 3.36\textsubscript{$\pm .13$}\\
+    & Ultra-Chat & 5.13\textsubscript{$\pm .11$} & 5.76\textsubscript{$\pm .05$} & 4.43\textsubscript{$\pm .18$} \\
+    & Magpie-Ultra-v0.1 & 5.61\textsubscript{$\pm .11$} & 6.32\textsubscript{$\pm .06$} & 4.84\textsubscript{$\pm .27$} \\
+    & Magpie-Gemma2-Pro-Filtered & 5.82\textsubscript{$\pm .12$} & 6.30\textsubscript{$\pm .07$} & 5.24\textsubscript{$\pm .21$} \\
+    & Magpie-Llama-3.1-Pro-MT-Filtered & 6.40\textsubscript{$\pm .08$} & 6.86\textsubscript{$\pm .11$} & 5.90\textsubscript{$\pm .16$} \\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & \textbf{6.82}\textsubscript{$\pm .08$} & \textbf{7.54}\textsubscript{$\pm .08$} & 6.02\textsubscript{$\pm .15$}\\
+    & Proposed-Gemma-2-En & 6.40\textsubscript{$\pm .10$} & 6.58\textsubscript{$\pm .06$} & \textbf{6.21}\textsubscript{$\pm .17$} \\
+    \hline
+    Qwen-2.5-7B & Magpie-Llama-3.1-Pro-MT-Filtered & 5.61\textsubscript{$\pm .05$} & 6.33\textsubscript{$\pm .07$} & 4.82\textsubscript{$\pm .07$} \\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & \textbf{7.10}\textsubscript{$\pm .12$} & \textbf{7.67}\textsubscript{$\pm .06$} & \textbf{6.47}\textsubscript{$\pm .21$} \\
+    & Proposed-Gemma-2-En & 6.92\textsubscript{$\pm .06$} & 7.59\textsubscript{$\pm .07$} & 6.17\textsubscript{$\pm .13$} \\
+    \hline
+    Gemma-2-9B & Magpie-Llama-3.1-Pro-MT-Filtered & 6.47\textsubscript{$\pm .08$} & 7.23\textsubscript{$\pm .03$} & 5.65\textsubscript{$\pm .16$}\\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & \textbf{6.79}\textsubscript{$\pm .06$} & \textbf{7.39}\textsubscript{$\pm .07$} & \textbf{6.13}\textsubscript{$\pm .06$} \\
+    & Proposed-Gemma-2-En & 6.58\textsubscript{$\pm .06$} & 7.11\textsubscript{$\pm .03$} & 5.97\textsubscript{$\pm .12$} \\
+    \hline
+    OLMo-2-1124-13B & Magpie-Llama-3.1-Pro-MT-Filtered & \textbf{6.85}\textsubscript{$\pm .10$} & 7.16\textsubscript{$\pm .02$} & \textbf{6.50}\textsubscript{$\pm .21$} \\
+    & Tülu 3$^\dagger$ & 5.92\textsubscript{$\pm .16$} & 6.41\textsubscript{$\pm .13$} & 5.38\textsubscript{$\pm .22$} \\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & 6.49\textsubscript{$\pm .08$} & \textbf{7.50}\textsubscript{$\pm .04$} & 5.39\textsubscript{$\pm .18$}\\
+    & Proposed-Gemma-2-En & 5.44\textsubscript{$\pm .12$} & 6.95\textsubscript{$\pm .11$} & 3.75\textsubscript{$\pm .21$} \\
+    \Xhline{3\arrayrulewidth}
+    \end{tabular}
+    \caption{Model performance evaluated on MT-Bench. $\dagger$ represents the official recipe utilized in the supervised fine-tuning of OLMo-2-1124-13B, with evaluation results of \texttt{allenai/OLMo-2-1124-13B-SFT} reported. 3 out of 4 LLMs fine-tuned on our datasets outperform those fine-tuned on Magpie, the previous state-of-the-art dataset family.}
+    \label{tab:main_results}
+\end{table*}
+
+\subsection{Configurations}
+\label{sec:exp_config}
+\paragraph{Student Models.} We adopted popular open-weight LLMs as our test bed. 
+We experimented on Qwen-2.5-7B~\citep{qwen2024qwen25technicalreport}, Llama-3.1-8B~\citep{grattafiori2024llama3herdmodels}, Gemma-2-9B~\citep{gemmateam2024gemma2improvingopen}, and OLMo-2-1124-13B~\citep{olmo20242olmo2furious}.
+We used pre-trained models from Huggingface Hub.
+
+\paragraph{Training.} We conducted full-parameter Supervised Fine-Tuning (SFT) for every instruction-tuning experiment reported in this paper. 
+Specifically, all model parameters were updated to maximize the log probability of response $R_k$ given instruction $I_k$. 
+The training process utilizes Huggingface's transformers library~\citep{wolf2020huggingfacestransformersstateoftheartnatural}, and distributed across 4 or 8 NVIDIA H100 SXM5 GPUs using DeepSpeed ZeRO~\citep{zero}. 
+All experiments were finished in 24 hours except those with Gemma-2-9B, which took 40 hours at maximum.
+AdamW~\citep{loshchilov2018decoupled} was adopted as the optimizer, with $\beta_1=0.9$ and $\beta_2=0.95$. 
+The learning rate was adjusted following a cosine annealing schedule, which linearly increased to the peak at $2.5 \times 10^{-5}$ in the first 10\% number of steps, then smoothly decreased to $2.5 \times 10^{-6}$.
+Each training process ran for 2 epochs with batch size $512$ across all experiments.
+
+\paragraph{Evaluation.} The performance of trained models was evaluated on Multi-Turn Bench (MT-Bench), a benchmark known for high agreement with human preferences~\citep{zheng2023judging}\footnote{\url{https://github.com/lm-sys/FastChat}}.
+MT-Bench consists of 80 high-quality multi-turn data spanning eight categories.
+%The benchmark is recognized for its strong correlation with rankings on the Chatbot Arena LLM Leaderboard, an open platform where users interact with LLMs and vote for those that best match their preferences.
+MT-Bench follows an LLM-as-a-Judge scheme, utilizing GPT-4 to score model responses from 1 to 10.
+We adopted \textit{gpt-4-1106-preview} as the judge for all experiments.
+For each instruction in MT-Bench, we sampled five responses from each model, scored each response with the judge, and reported the average score and standard derivation of five runs.
+
+\subsection{Main Results}
+\label{sec:exp_en}
+
+
+This subsection explores how our synthesized datasets improve LLMs' abilities to follow instructions.
+We compare the performance of models fine-tuned using our datasets with \textbf{two groups of datasets}: baselines and strong competitors.
+
+\paragraph{Baselines.} 
+Comparison with baselines serves as a sanity check.
+To justify our efforts in synthesizing additional responses, it is necessary to show that LLMs fine-tuned on our datasets should outperform those fine-tuned on the baseline datasets.
+We included two baselines derived from the same dataset as ours, i.e., LMSYS-Chat-1M, by using the instruction-response pairs in their original form.
+For instructions with multiple responses, we either randomly picked one (noted as LMSYS-Chat-1M-Random) or chose the best one judged by Gemma-2-27B-IT (noted as LMSYS-Chat-1M-Best). 
+
+\paragraph{Strong Competitors.} 
+Comparison with existing datasets provides direct insights into answering the research question.
+Our major competitor is Magpie~\citep{xu2024magpie}, reporting state-of-the-art performance among all publicly available instruction-tuning datasets. 
+Here we include three variants: Magpie-Gemma2-Pro-Filtered, Magpie-Llama-3.1-Pro-MT-Filtered, and Magpie-Ultra-v0.1 synthesized with Gemma-2-27B-IT, Llama-3.1-70B-Instruct, and Llama-3.1-405B-Instruct, respectively.
+Additionally, we include UltraChat~\citep{ding2023enhancing} as the representative of datasets synthesized with proprietary LLMs.
+
+The results are presented in Table~\ref{tab:main_results}.
+We detail the results of Llama-3.1-8B tuned on each baseline, strong competitor, and our dataset.
+For other student models, only the strongest competitor, i.e., Magpie-Llama-3.1-Pro-MT-Filtered is included.
+
+Firstly, compared to the baselines, Llama-3.1-8B fine-tuned on Proposed-Llama-3.1-En leads its counterpart fine-tuned on LMSYS-Chat-1M-Best by over 2.5 points.
+Notably, the baselines include responses generated by proprietary LLMs such as the GPT and Claude families.
+Despite this, fine-tuning on baselines still underperforms ours.
+% We thus confirm the superiority of our datasets over baselines, benefiting from the high-quality responses generated by cutting-edge open-weight LLMs.
+Responses in LMSYS-Chat-1M were collected in mid-2023, nearly one year before the release of the teacher models we adopted.
+%The results highlight the rapid advancements in open-weight LLMs over the past year in providing high-quality responses to user instructions.
+%Our efforts to update assistant responses with cutting-edge LLMs are thus essential to fully leverage the user instructions in LMSYS-Chat-1M.
+The results show that thanks to the rapid advancements in open-weight LLMs over the past year, updating assistant responses with cutting-edge LLMs effectively enhances the utilization of LMSYS-Chat-1M.
+
+Next, compared to existing instruction-tuning datasets, Llama-3.1-8B fine-tuned on Proposed-Llama-3.1-En shows clear advantages.
+Compared to UltraChat, which is synthesized using GPT-4, our datasets exhibit better performance across all cases.
+Against the Magpie family synthesized using open-weight LLMs, i.e., the state-of-the-art datasets for instruction tuning, the performance benefits are also observable.
+Note that Proposed-Gemma-2-En and Magpie-Gemma2-Pro-Filtered, Proposed-Llama-3.1-En and Magpie-Ultra-v0.1 share the same LLM for synthesized data generation.
+The difference is instructions: while Magpie datasets employ LLM-generated instructions, our datasets utilize human-written ones.
+The superiority of our datasets, hence, stems from human-written instructions, answering our research question: \textbf{human-written instructions remain useful for instruction-tuning}.
+Our approach is thus promising for building instruction-tuning datasets by leveraging both human and machine resources.
+
+The superiority of our datasets can also be observed when fine-tuning Gemma-2-9B and Qwen-2.5-7B.
+For OLMo-2-1124-13B, our datasets slightly lag behind Magpie-Llama-3.1-Pro-MT-Filtered in overall performance but outperform it in the first turn.
+Notably, \textbf{Magpie-Llama-3.1-Pro-MT-Filtered is a multi-turn dataset, while ours are single-turn}.
+The superiority in first-turn performance can thus be considered sufficient validation of the effectiveness of our datasets.
+In addition, OLMo-2-1124-13B fine-tuned on our dataset surpasses the performance of the official model after SFT.
+As reported in \citet{olmo20242olmo2furious}, the recipe for SFT is a mixture of recent datasets such as WildChat~\citep{zhao2024wildchat} synthesized by GPT-4.
+Nevertheless, the performance is lower than OLMo-2-1124-13B fine-tuned on Proposed-Llama-3.1-En, suggesting the effectiveness of our datasets.
+
+% It is also worth mentioning that training OLMo-2-1124-13B with our dataset surpasses the performance of the official model after SFT.
+% \citet{olmo20242olmo2furious} reports that the recipe for SFT incorporates recent datasets such as WildChat and Tulu V3. 
+% This further validates the effectiveness of our datasets.
+
+% In addition, \textbf{the extent to which base models acquire multi-turn conversational abilities varies}.
+% While fine-tuning on Proposed-Llama-3.1-En yields better overall performance, the second turn performance is lower than its counterpart tuned on Proposed-Gemma-2-En.
+% This is interesting as we didn't incorporate any supervisory signal for multi-turn conversations in either of the datasets.
+% We leave deeper exploration for future work.
+
+\subsection{Instance-Wise Effectiveness}
+\label{sec:ana_same}
+
+% \begin{figure}
+
+% \begin{subfigure}{0.39\textwidth}
+%     \centering
+%     \includegraphics[width=\linewidth]{figures/plot1_bis.pdf}
+%     \caption{Caption}
+%     \label{fig:enter-label}
+% \end{subfigure}
+% \begin{subfigure}{0.5\textwidth}
+%         \begin{tabular}{lrr}
+%     \Xhline{3\arrayrulewidth}
+%     \textbf{SFT Data}  & \textbf{\# Instances} & \multicolumn{1}{c}{\textbf{MT-Bench}} \\
+%     \Xhline{2\arrayrulewidth}
+%     Magpie-Llama-3.1-Pro  & 300,000 & 6.40  \\
+%     Proposed-Llama-3.1-En & 300,000 & \textbf{6.54}  \\
+%     \hline
+%     Magpie-Ultra-v0.1 & 49,052  & 5.61  \\
+%     Proposed-Llama-3.1-En & 49,052 & \textbf{6.20}  \\
+%      \hline
+%     Magpie-Gemma2-Pro & 200,000 & 5.82  \\
+%     Proposed-Gemma-2-En & 200,000 & \textbf{6.50}  \\
+%     \Xhline{3\arrayrulewidth}
+%     \end{tabular}
+%     \caption{Performance of Llama-3.1-8B evaluated on MT-Bench when the number of training instances is aligned. Fine-tuning on our dataset, even downsampled, outperforms those fine-tuned on the magpie family.}
+% \end{subfigure}
+% \end{figure}
+
+
+
+\begin{table}[t]
+    \small
+    \centering
+    \begin{tabular}{lrr}
+    \Xhline{3\arrayrulewidth}
+    \textbf{SFT Data}  & \textbf{\# Instances} & \multicolumn{1}{c}{\textbf{MT-Bench}} \\
+    \Xhline{2\arrayrulewidth}
+    Magpie-Llama-3.1-Pro  & 300,000 & 6.40  \\
+    Proposed-Llama-3.1-En & 300,000 & \textbf{6.54}  \\
+    \hline
+    Magpie-Ultra-v0.1 & 49,052  & 5.61  \\
+    Proposed-Llama-3.1-En & 49,052 & \textbf{6.20}  \\
+     \hline
+    Magpie-Gemma2-Pro & 200,000 & 5.82  \\
+    Proposed-Gemma-2-En & 200,000 & \textbf{6.50}  \\
+    \Xhline{3\arrayrulewidth}
+    \end{tabular}
+    \caption{Performance of Llama-3.1-8B evaluated on MT-Bench when the number of training instances is aligned. Fine-tuning on our dataset, even downsampled, outperforms those fine-tuned on the magpie family.}
+    \label{tab:same_magpie}
+\end{table}
+
+LLMs fine-tuned on our datasets outperform those tuned on existing ones.
+However, the scales of datasets differ (Table~\ref{tab:dataset}): our datasets contain approximately 100K more instances than Magpie-Llama-3.1-Pro-MT-Filtered~\citep{xu2024magpie}.
+Here, we decouple the effect from the dataset scale and the quality of each instance by aligning the number of training instances to that of the competitors.
+
+\paragraph{Settings.}
+We downsampled (1) Proposed-Llama-3.1-En to compare with Magpie-Llama-3.1-Pro-MT-Filtered; (2) Proposed-Llama-3.1-En to compare with Magpie-Ultra; and (3) Proposed-Gemma-2-En to compare with Magpie-Gemma-2-Pro-Filtered.
+% Datasets synthesized by the same LLM are grouped together.
+For downsampling, we followed the same filtering strategy as~\citet{xu2024magpie} to assign a quality score to each synthesized response with LLM, then select the top-N (\textit{instruction}, \textit{response}) instances for instruction tuning.
+For Llama-based datasets, we adopted Llama-3.1-70B-Instruct for automatic scoring and selected the top 300K instances; for Gemma-based datasets, we adopted Gemma-2-27B-IT for scoring and selected the top 200K instances.
+The results on Llama-3.1-8B are reported in Table~\ref{tab:same_magpie}.
+
+\paragraph{Results.}
+Even when the number of training instances is controlled, Llama-3.1-8B fine-tuned with our datasets still outperforms those tuned with Magpie.
+The performance gap is consistent for all settings, verifying the instance-wise effectiveness of our datasets.
+Notably, the dataset pairs in the last two groups utilize the same LLM for generating responses, and the number of instances is controlled to be the same:
+The performance gap thus arises solely from differences in the instructions.
+This further validates the effectiveness of human-written instructions in LMSYS-Chat-1M.
+
+\section{Synthesizing Data in Other Languages}
+\label{sec:exp_ja}
+
+Section~\ref{sec:exp} witnessed the effectiveness of our datasets in instruction tuning.
+The data construction approach, however, is adaptable for synthesizing datasets in other languages.
+This section examines whether this approach can generate high-quality datasets for non-English instruction-tuning, using Japanese as the representative.
+
+To construct the instruction-tuning dataset, we translated the instruction set $\mathcal{I}$ from Section~\ref{sec:method} into Japanese with the DeepL translator API\footnote{\url{ https://www.deepl.com/en/translator}}.
+Given the translated instructions, Llama-3.1-405B-Instruct and Gemma-2-27B-IT were utilized for response generation.
+%Given that Japanese is usually less represented than English in leading open-weight LLMs, we incorporated an additional rejection sampling step to ensure the quality of the obtained datasets, following existing studies~\citep{grattafiori2024llama3herdmodels}.
+%Specifically, for each translated instruction, we generated 6 responses with LLM $\hat{\pi}$.
+%The same LLM was then adopted to score the generated responses, with only the best-scoring response included in the final datasets. 
+This process yields \{Llama-3.1|Gemma-2\}-Proposed-Ja in Table~\ref{tab:dataset}.
+
+\subsection{Configurations}
+
+The configurations are identical to those in Section~\ref{sec:exp_config}, except for the following differences.
+
+\paragraph{Student Models.} OLMo-2-1124-13B is excluded due to its limited proficiency in Japanese. 
+Instead, we added Llama-3.1-Swallow-8B~\citep{Fujii:COLM2024,Okazaki:COLM2024} and llm-jp-3-13b~\citep{llm-jp}, where the former undergoes continuous pre-training from Llama-3.1-8B on a Japanese corpus, and the latter is trained from scratch with a special focus on Japanese capability.
+
+\paragraph{Evaluation.} We adopt Japanese MT-Bench, a variant of MT-Bench that reflects Japan's language, education, society, and culture\footnote{\url{https://wandb.ai/wandb-japan/llm-leaderboard/reports/Nejumi-LLM-Neo--Vmlldzo2MTkyMTU0}}. 
+Japanese is one of few languages with reliable evaluation baselines, which motivated our choice. 
+In addition, we measure the \textbf{Japanese character ratio} (\textbf{Ja. char. ratio} in Table~\ref{tab:japanese}) in the generated outputs to assess the input-output language consistency. 
+A low Japanese character ratio indicates that the model generates output in off-target languages~\citep{sennrich-etal-2024-mitigating}.
+During pilot experiments, we empirically found that a Japanese character ratio below 0.60 indicates a noticeable presence of content written in off-target languages. 
+
+\subsection{Results}
+
+\paragraph{Competitors.} Unlike English, where extensive research has been conducted on instruction tuning, Japanese remains relatively underexplored in this area, with Ja-Self-Instruct being the most recent research introducing a dataset synthesized with GPT-4~\citep{sun2024rapidly}.
+We thus compare the performance of LLMs fine-tuned on our datasets with (1) their counterparts fine-tuned on Ja-Self-Instruct; and (2) their official post-trained versions. 
+Experimental results are presented in Table~\ref{tab:japanese}, including the performance of GPT-3.5, GPT-4, GPT-4o, and the teacher models for reference. 
+%Similarly to Section~\ref{sec:exp_en}, we present an exhaustive comparison on a subset of student models; on other models, we only present results of the strongest competitor and our proposals.
+
+\begin{table}[t]
+    \small
+    \centering
+    \begin{tabular}{llrr}
+    \Xhline{3\arrayrulewidth}
+    \textbf{Model}  & \textbf{SFT Data}  & \multicolumn{1}{c}{\textbf{MT-Bench}} & \textbf{Ja. char. ratio} \\\Xhline{2\arrayrulewidth}
+    \multicolumn{3}{l}{\textit{Reference: performance of teacher models}} \\
+    % gpt-4o-2024-05-13 & -- & \textbf{7.79} \\
+    % gpt-4-0613 & -- & 7.53 \\
+    Gemma-2-27B-IT & -- & 7.10\textsubscript{$\pm .06$} & 0.66 \\
+    Llama-3.1-405B-Instruct & -- & 6.79\textsubscript{$\pm .17$} & 0.67 \\
+    % gpt-3.5-turbo-0125 & -- & 6.66 \\
+    \hline
+    Llama-3.1-8B   & official & 4.65\textsubscript{$\pm .15$} & 0.65 \\
+    & Ja-Self-Inst & 3.85\textsubscript{$\pm .15$} & 0.77  \\
+    & Proposed-Gemma-2-Ja & \textbf{5.64}\textsubscript{$\pm .07$} & 0.65 \\
+    & Proposed-Llama-3.1-Ja & 4.42\textsubscript{$\pm .16$} & 0.66\\
+     \hline
+    Qwen-2.5-7B   & official & 6.13\textsubscript{$\pm .10$} & 0.82 \\
+    & Ja-Self-Inst & 4.24\textsubscript{$\pm .15$} & 0.73\\
+    & Proposed-Gemma-2-Ja & \textbf{6.39}\textsubscript{$\pm .09$} & 0.67 \\
+    & Proposed-Llama-3.1-Ja & 5.40\textsubscript{$\pm .09$} & 0.66\\
+    \hline
+     Llama-3.1-Swallow-8B &  official  & 5.33\textsubscript{$\pm .07$} & 0.68 \\
+     & Ja-Self-Inst & 4.53\textsubscript{$\pm .08$} & 0.73 \\
+     & Proposed-Gemma-2-Ja & \textbf{6.23}\textsubscript{$\pm .12$} & 0.65 \\
+     & Proposed-Llama-3.1-Ja & 5.18\textsubscript{$\pm .05$} & 0.69\\
+     \hline
+    Gemma-2-9B   & official &  \textbf{6.75}\textsubscript{$\pm .10$} & 0.66 \\
+    & Ja-Self-Inst & 3.98\textsubscript{$\pm .15$} & 0.72 \\
+    & Proposed-Gemma-2-Ja & 6.49\textsubscript{$\pm .17$} & 0.66 \\
+    & Proposed-Llama-3.1-Ja & 5.14\textsubscript{$\pm .16$} & 0.67\\
+     \hline
+     llm-jp-3-13b &  official  & 5.18\textsubscript{$\pm .08$} & 0.69 \\
+     & Ja-Self-Inst & 3.71\textsubscript{$\pm .06$} & 0.73 \\
+     & Proposed-Gemma-2-Ja & \textbf{5.38}\textsubscript{$\pm .07$} & 0.64\\
+     & Proposed-Llama-3.1-Ja & 4.74\textsubscript{$\pm .21$} & 0.71\\ 
+     \hline
+    \Xhline{3\arrayrulewidth}
+    \end{tabular}
+    \caption{Model performance evaluated on Japanese MT-Bench. 4 out of 5 LLMs show better performance when fine-tuned on our dataset than their official post-trained release.}
+    \label{tab:japanese}
+\end{table}
+
+
+Firstly, models fine-tuned with our datasets outperform those fine-tuned with Ja-Self-Instruct.
+As Ja-Self-Instruct is synthesized with GPT-4 (\textit{gpt-4-0613}), a proprietary LLM, this highlights the advancement of open-weight LLMs in the past year.
+Notably, when compared to their officially post-trained counterparts, models tuned on our datasets still exhibit comparable or better performance.
+Specifically, Gemma-2-9B tuned on our dataset slightly underperforms the official Gemma-2-9B-IT, whereas all other models surpass their official counterparts.
+Therefore, \textbf{the proposed approach of combining human-written instructions with LLM-generated responses for instruction tuning is effective for non-English languages as well}, with instructions translated from English into the target language.
+
+Next, we observe that the dataset synthesized with Gemma-2-27B-IT functions much better than that synthesized with Llama-3.1-405B-Instruct.
+While Gemma-2-27B-IT merely outperforms Llama-3.1-405B-instruct by 0.32 points, the gap between student models fine-tuned on the corresponding synthesized datasets is larger.
+% The disparity is especially evident for Gemma-2-9B and Llama-3.1-Swallow-8B-v0.1.
+This is counterintuitive, as we have witnessed the performance of the student model being proportional to that of the teacher model in English.
+This indicates that the effectiveness of model imitation for non-English languages does not necessarily align with the findings in English.
+% We provide in-detail analyses by comparing the experiment results of English and Japanese in Section~\ref{sec:analysis}. 
+
+In terms of the Japanese character ratio, models trained on our datasets consistently maintain a safe level above 0.60, matching that of their teacher models.
+Two native-level Japanese speakers with PhD degrees reviewed the responses generated by the teacher models and found off-target language in fewer than 0.5\% of cases. 
+Given that models fine-tuned on our datasets exhibit a similar Japanese character ratio as their corresponding teacher models, we conclude that the risk of these models producing responses in off-target languages is low.
+
+
+\section{Analysis}
+\label{sec:analysis}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1.\linewidth]{figures/topic_dist.pdf}
+    \caption{Counts of top-10 most frequent topics in Magpie-Llama-3.1-Pro-MT-Filtered~\citep{xu2024magpie} and Proposed-Llama-3.1-En. Topics in Magpie are skewed to mathematics, while those in the proposed dataset are more balanced.}
+    \label{fig:topic_dist}
+\end{figure}
+
+\subsection{Quantitative Analysis}
+\label{sec:quant_analysis}
+
+We have shown that human-written instructions in our proposed dataset are superior to the LLM-generated instructions in Magpie~\citep{xu2024magpie}. 
+To better understand their difference, we dive into the instructions in Magpie-Llama-3.1-Pro-MT-Filtered and Proposed-Llama-3.1-En.
+We use InsTag~\citep{lu2024instag} to annotate each user instruction with its semantic intent, referred to as the \textbf{topic}, to examine differences between Magpie and our dataset.
+
+Figure~\ref{fig:topic_dist} presents the top-10 most frequent topics and their counts.
+In Magpie, we observe a highly skewed distribution: the most frequent topic, namely \textit{mathematics}, appears 1,520 times—nearly three times more than the second most frequent topic (530 times).
+In contrast, our proposed dataset exhibits a more uniform distribution across the top-10 topics, covering diverse categories such as article writing, grammar checking, and general reasoning.
+This analysis reveals that Magpie's instruction set is heavily biased toward mathematical topics, whereas our dataset provides broader and more balanced topic coverage.
+Such diversity likely contributes to the superior performance of models fine-tuned on our data. 
+We also observe a correlation between the category-wise performance of fine-tuned models and the topic distributions quantified in this section.
+Further details are provided in Appendix~\ref{appx:analysis_category}.
+
+\subsection{Cross-Lingual Analysis}
+Our datasets enable cross-lingual analyses of instruction tuning. Here, we analyze how language capabilities are enhanced after instruction-tuning (IT) and distinguish them from those enhanced after continuous pre-training (CPT).
+Pretraining LLMs per language from scratch demands extensive data and computation resources~\citep{zeng2023glmb,llm-jp}; to avoid this, research has been conducted to adapt LLMs to underrepresented languages via IT~\citep{chen-etal-2024-monolingual,shaham-etal-2024-multilingual,zhang-etal-2024-plug}.
+Concurrent to this work, \citet{wang-etal-2025-language} have reported that incorporating CPT before IT better improves the capability in the target language.
+However, the role of CPT and IT in enhancing language capabilities remains unclear.
+We decouple the language capabilities into two categories, namely \textbf{language understanding} and \textbf{language utilization}, and investigate how CPT and IT contribute to acquiring these capabilities.
+
+% Ideally, if the instruction-following abilities of LLMs can be substantially enhanced through supervised fine-tuning in the target language, it would offer a resource-efficient alternative.
+
+\paragraph{Settings.}
+We fine-tuned Llama-3.1-8B and Llama-3.1-Swallow-8B-v0.1 with the Gemma-2 versions of the synthesized datasets.
+Compared to~\citet{wang-etal-2025-language}, which employs LlaMA-2 as the test bed, our setup is strong: Llama-3.1-Swallow-8B is the state-of-the-art Japanese LLM obtained through CPT from Llama-3.1-8B, and our datasets are the state-of-the-art for IT.
+% Llama-3.1-Swallow-8B-v0.1 is expected to possess stronger Japanese language abilities than Llama-3.1-8B as it undergoes continuous pre-training with additional Japanese corpus.
+For evaluation, we adopted the metrics from~\citet{Fujii:COLM2024} to assess LLMs' proficiency in language understanding\footnote{The benchmark covers a wide range of tasks such as Japanese question-answering, summarization, and translation. We only report the average across all tasks.}, and used the Japanese MT-Bench to evaluate their ability in language utilization.
+The results are presented in Figure~\ref{fig:cross-lingual}.
+
+\begin{figure}
+    \centering
+    \begin{subfigure}{0.5\textwidth}
+    \includegraphics[width=\linewidth]{figures/crosslingual.pdf}
+        \caption{Scores of MT-Bench are normalized to 0--1. IT(JA) enhances performance on MT-Bench but does not help academic tasks.}
+        \label{fig:cross-lingual}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.45\textwidth}
+    \includegraphics[width=\linewidth]{figures/crosslingual_category.pdf}
+        \caption{IT helps \texttt{writing}, \texttt{stem}, and \texttt{roleplay}, while CPT contributes to \texttt{humanities}.}
+        \label{fig:cross-lingual_cat}
+    \end{subfigure} 
+    \caption{Model performance on each sub-category of Japanese MT-Bench.}
+\end{figure}
+
+\paragraph{Language Understanding.}On academic tasks, we observe significant performance improvement in models that underwent CPT.
+In contrast, models without CPT show only subtle changes in performance, even after IT with the Japanese dataset.
+These results suggest that CPT is crucial in equipping LLMs with fundamental language understanding abilities. 
+
+\paragraph{Language Utilization.} On MT-Bench, Llama-3.1-Swallow fine-tuned on the Japanese dataset (Llama+CPT+IT(JA)) scores the highest.
+%This aligns with the findings of~\citet{wang-etal-2025-language}, which validated IT following CPT as the most effective in enhancing language capabilities.
+Interestingly, Llama-3.1 fine-tuned on the Japanese dataset (Llama+IT(JA)) and Llama-3.1-Swallow fine-tuned on the English dataset (Llama+CPT+IT(EN)) achieves comparable performance on MT-Bench, while the former underperforms the latter on the academic task.
+The result indicates a lack of factual knowledge about the Japanese language in Llama-3.1; nevertheless, the model follows Japanese instructions as well as Llama-3.1-Swallow fine-tuned on the English dataset.
+% This suggests that \textbf{the capability to follow instructions is, to some extent, transferable across languages}.
+% The findings correspond to the statements in \citet{gudibande2024the} that supervised fine-tuning via model imitation only enables LLMs to mimic the style of teacher models but not the factuality.
+
+
+\paragraph{Task-Wise Performance.} The performance of fine-tuned models on each sub-category of the Japanese MT-Bench as in Figure~\ref{fig:cross-lingual_cat}.
+The figure portrays a clear contribution of CPT in the \texttt{humanities} category, which includes topics about Japanese history, finance, and social manners.
+This indicates that following instructions related to cultural-specific topics requires CPT.
+The findings correspond to those reported in~\citet{romanou2025include}, saying that multilingual LLMs struggle with cultural questions, especially in languages not present in pre-training.
+Meanwhile, for categories that rely on global knowledge already present in the pre-trained LLM (i.e., \texttt{stem}) or those categories that require no factual knowledge (i.e., \texttt{roleplay}, \texttt{writing}, and \texttt{extraction}), IT works sufficiently well on its own.
+Capabilities to follow instructions in such categories are likely transferrable across languages.
+
+\section{Related Work}
+
+Instruction-tuning datasets are typically sourced from three origins: humans, human-LLM interactions, and LLMs~\citep{zhang2023instruction}.
+
+\paragraph{Humans.} \citet{wei2022finetuned} introduced the first instruction tuning dataset as a collection of academic tasks in NLP research.
+They constructed a dataset from existing datasets, covering tasks such as question answering, translation, and summarization.
+These language resources are of high-quality, but do not represent the real-world use cases of current AI assistants.
+Recently, efforts have been made to construct instruction-tuning datasets that better reflect real-world needs. 
+\citet{kopf2023openassistant} recruited crowd-source workers worldwide to collect a conversation corpus simulating human-assistant conversations. 
+To ensure the expertise of annotators, \citet{DatabricksBlog2023DollyV2} employed experts working in the data science domain.
+These datasets face challenges as being simulations, resulting in a gap between constructed data and real-world needs. 
+%Additionally, collecting instruction-tuning data is much more labor-intensive compared to classic NLP tasks.
+%This work leverages human-written instructions in real-world conversations to avoid such a gap.
+
+\paragraph{Human-LLM Interactions.} To build datasets that fit into real-world settings, efforts have been made to gather chatlogs between humans and AI assistants in the wild. 
+\citet{zheng2024lmsyschatm} collects human-AI conversations from a web service called Chatbot Arena with 25 LLMs. 
+\citet{zhao2024wildchat} is a concurrent work with the AI assistant restricted to the GPT family.
+While these datasets consist of diverse user instructions, the quality of assistant response could not be ensured.
+Moreover, responses generated from proprietary LLMs could not be utilized for LLM development due to the restrictiveness, in particular around the licensing of model outputs.
+This work values the diversity of user instructions in chatlogs by pairing them with responses generated from state-of-the-art open-weight LLMs.
+
+\paragraph{LLMs.} The community has been focusing on automatically constructing data with proprietary LLMs. 
+LLMs can generate instruction-tuning datasets based on a minimum set of high-quality human-written (\textit{instruction}, \textit{response}) pairs~\citep{alpaca,wang-etal-2023-self-instruct,sun2024rapidly}.
+The generated dataset can be improved by utilizing LLMs to rewrite the instructions~\citep{xu2024wizardlm} or utilizing multiple LLMs to chat with each other~\citep{ding2023enhancing,xu-etal-2023-baize}.
+However, synthesized with proprietary LLMs, the usage of these datasets is restricted due to license issues.
+More recently, \citet{xu2024magpie} synthesized datasets using open-weight LLMs by generating completions from system prompts.
+The datasets are purely ``extracted'' from LLMs, with limited investigation into the appropriateness and quality of the LLM-generated instructions.
+Moreover, whether this approach is effective for non-English languages -- often underrepresented in LLM training data -- remains uncertain.
+We compare the effectiveness of LLM-generated instructions with human-written ones and propose a strategy for synthesizing instruction-tuning data for non-English languages.
+%We utilize the same LLM for response generation to ensure fairness.
+%As a result, models fine-tuned on human-written instructions surpass those tuned on purely synthesized ones.
+%This again highlights the importance of utilizing human-written instructions in aligning LLMs with human preferences.
+%We also constructed a Japanese instruction-tuning dataset of the best quality.
+
+\section{Conclusion}
+
+Our work constructed datasets by leveraging open-weight LLMs to generate responses to human-written instructions.
+Three out of four LLMs fine-tuned with our datasets outperformed those fine-tuned with existing datasets built by self-synthesis, validating the usefulness of human-written instructions.
+Platforms like Chatbot Arena are thus essential for LLM development, serving not only as sites for manual evaluations but also as sources of real-world conversational data.
+
+We applied the same strategy and synthesized state-of-the-art datasets for Japanese.
+With the datasets, we explore the cross-lingual transferability of instruction tuning.
+Abilities transferrable across languages turn out to be those requiring no factual knowledge, or global knowledge already present in the pre-trained models. 
+Fundamental knowledge of a target language can only be enhanced by continuous pre-training.
+%The datasets introduced in this work democratize LLM development with permissive licenses.
+
+%In this work, we construct four instruction-tuning datasets for real-world LLM development in English and Japanese.
+%Unlike existing datasets built with proprietary LLMs, our datasets are generated using open-weight LLMs with flexible usages.
+%The datasets are constructed based on the idea of imitation learning, where we utilize state-of-the-art open-weight LLMs to generate responses to human-written instructions collected from chatbot logs.
+
+%We analyze how imitating the outputs of advanced LLMs enhances student models' ability to handle different task categories. 
+%Our findings indicate that the effectiveness of imitation learning is limited for tasks requiring reasoning, which we left as future work.
+While not explored in this study, we plan to enhance the utility of our datasets by incorporating support for safety and multi-turn conversations.
+Another future direction is to construct and evaluate the utility of synthesized datasets with instructions derived from human-written instructions that have been empirically validated as effective.
+
+\section*{Ethics Statement}
+This paper focuses more on improving the usefulness than the safety of LLMs.
+As a result, although we filtered out instructions flagged as toxic in LMSYS-Chat-1M, we acknowledge that \textbf{some toxic contents still remain in our datasets}. 
+LLMs trained with our datasets should undergo further fine-tuning or reinforcement learning to ensure their safety and fairness.
+Derived from LMSYS-Chat-1M~\citep{zheng2024lmsyschatm}, all instructions in our datasets have tokens that could reveal Personally Identifiable Information (PII) masked out.
+For LLM-generated responses, we leave them as-is, as the synthetic data generation process does not introduce any additional information about real individuals.
+
+
+\section*{Acknowledgments}
+
+This work was supported by JSPS KAKENHI Grant Number 25H01137.
+This work was also supported by JST K Program Japan Grant Number JPMJKP24C3.
+The research and development of the large language model Swallow has been supported by the AIST Project "Research and Development on Generative AI Foundation Models in the Physical Domain". 
+It was also supported by a project from the Ministry of Education, Culture, Sports, Science, and Technology (MEXT) aimed at "establishment of research and development centers to ensure the transparency and reliability of generative AI models", along with other contributions.
+This research was conducted using the ABCI large-scale generative AI research and development support program, and the TSUBAME 4.0 supercomputer at Institute of Science Tokyo.
+We thank Sangwhan Moon for his valuable suggestions on improving the manuscript.
+
+\bibliography{colm2025_conference}
+\bibliographystyle{colm2025_conference}
+
+\appendix
+\section{License Information}
+
+Our datasets are granted for both research and commercial uses, in compliance with the LMSYS-Chat-1M Dataset License Agreement, together with the Llama 3.1 Community License Agreement\footnote{\url{https://www.llama.com/llama3_1/license/}} for Llama-based datasets and the Gemma Terms of Use\footnote{\url{https://ai.google.dev/gemma/terms}} for Gemma-based datasets.
+
+\section{Additional Experiments}
+
+This section presents additional experiments not included in Table~\ref{tab:main_results}, as shown in Table~\ref{tab:addi_results}. 
+Results for LMSYS-Chat-1M-Random, LMSYS-Chat-1M-Best~\citep{zheng2024lmsyschatm}, and Ultra-Chat~\citep{ding2023enhancing} are omitted, as they serve as a weak baseline intended for sanity checks; Models fine-tuned on these datasets significantly underperform those fine-tuned on Magpie~\citep{xu2024magpie} and our proposed datasets.
+
+Table~\ref{tab:addi_results} shows trends consistent with Table~\ref{tab:main_results}, confirming the superiority of our proposed datasets over Magpie.
+
+\begin{table*}[t]
+    \small
+    \centering 
+    \begin{tabular}{llrrr}
+    \Xhline{3\arrayrulewidth}
+     &   & \multicolumn{3}{c}{\textbf{MT-Bench}} \\
+    \cline{3-5}
+    \textbf{Base Model} & \textbf{SFT Dataset}  & \textbf{Average} & \textbf{1st Turn} & \textbf{2nd Turn}\\ 
+    \Xhline{2\arrayrulewidth}
+    \multicolumn{5}{l}{\textit{Reference: performance of teacher models}} \\
+    Llama-3.1-405B-Instruct & & 8.33\textsubscript{$\pm .08$} & 8.39\textsubscript{$\pm .08$} & 8.27\textsubscript{$\pm .12$}  \\
+    Gemma-2-27B-IT & & 7.89\textsubscript{$\pm .05$} & 8.19\textsubscript{$\pm .06$} & 7.54\textsubscript{$\pm .10$} \\
+    \hline
+    Qwen-2.5-7B 
+    & Magpie-Ultra-v0.1 & 3.56\textsubscript{$\pm .19$} & 4.11\textsubscript{$\pm .22$} & 2.96\textsubscript{$\pm .26$}  \\
+    & Magpie-Gemma2-Pro-Filtered & 6.00\textsubscript{$\pm .07$} & 6.30\textsubscript{$\pm .08$} & 5.66\textsubscript{$\pm .14$} \\
+    & Magpie-Llama-3.1-Pro-MT-Filtered & 5.61\textsubscript{$\pm .05$} & 6.33\textsubscript{$\pm .07$} & 4.82\textsubscript{$\pm .07$} \\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & \textbf{7.10}\textsubscript{$\pm .12$} & \textbf{7.67}\textsubscript{$\pm .06$} & \textbf{6.47}\textsubscript{$\pm .21$} \\
+    & Proposed-Gemma-2-En & 6.92\textsubscript{$\pm .06$} & 7.59\textsubscript{$\pm .07$} & 6.17\textsubscript{$\pm .13$} \\
+    \hline
+    Gemma-2-9B & Magpie-Ultra-v0.1 & 5.99\textsubscript{$\pm .10$} & 6.82\textsubscript{$\pm .09$} & 5.09\textsubscript{$\pm .15$} \\
+    & Magpie-Gemma2-Pro-Filtered  & 5.81\textsubscript{$\pm .07$} & 6.63\textsubscript{$\pm .05$} & 4.83\textsubscript{$\pm .15$} \\
+    & Magpie-Llama-3.1-Pro-MT-Filtered & 6.47\textsubscript{$\pm .08$} & 7.23\textsubscript{$\pm .03$} & 5.65\textsubscript{$\pm .16$}\\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & \textbf{6.79}\textsubscript{$\pm .06$} & \textbf{7.39}\textsubscript{$\pm .07$} & \textbf{6.13}\textsubscript{$\pm .06$} \\
+    & Proposed-Gemma-2-En & 6.58\textsubscript{$\pm .06$} & 7.11\textsubscript{$\pm .03$} & 5.97\textsubscript{$\pm .12$} \\
+    \hline
+    OLMo-2-1124-13B & Magpie-Ultra-v0.1   & 3.14\textsubscript{$\pm .05$} & 4.42\textsubscript{$\pm .06$} & 1.79\textsubscript{$\pm .08$} \\
+    & Magpie-Gemma2-Pro-Filtered &  4.20\textsubscript{$\pm .15$} & 5.66\textsubscript{$\pm .08$} & 2.55\textsubscript{$\pm .27$}  \\
+    & Magpie-Llama-3.1-Pro-MT-Filtered & \textbf{6.85}\textsubscript{$\pm .10$} & 7.16\textsubscript{$\pm .02$} & \textbf{6.50}\textsubscript{$\pm .21$} \\
+    & Tülu 3$^\dagger$ & 5.92\textsubscript{$\pm .16$} & 6.41\textsubscript{$\pm .13$} & 5.38\textsubscript{$\pm .22$} \\
+    \cdashline{2-5}
+    & Proposed-Llama-3.1-En & 6.49\textsubscript{$\pm .08$} & \textbf{7.50}\textsubscript{$\pm .04$} & 5.39\textsubscript{$\pm .18$}\\
+    & Proposed-Gemma-2-En & 5.44\textsubscript{$\pm .12$} & 6.95\textsubscript{$\pm .11$} & 3.75\textsubscript{$\pm .21$} \\
+    \Xhline{3\arrayrulewidth}
+    \end{tabular}
+    \caption{Model performance evaluated on MT-Bench. $\dagger$ represents the official recipe utilized in the supervised fine-tuning of OLMo-2-1124-13B, with evaluation results of \texttt{allenai/OLMo-2-1124-13B-SFT} reported. This table is complementary to Table~\ref{tab:main_results}.}
+    \label{tab:addi_results}
+\end{table*}
+
+
+
+\section{Category-Wise Effectiveness}
+
+\begin{figure*}[t]
+ \begin{subfigure}{0.49\linewidth}
+     \centering
+     \includegraphics[width=\textwidth]{figures/llama_category_en.pdf}
+     \caption{Results on English MT-Bench. The teacher model is Llama-3.1-405B-Instruct.}
+     \label{fig:llama}
+     \end{subfigure}
+     \hspace{1em}
+     \begin{subfigure}{0.49\linewidth}
+     \centering\includegraphics[width=\textwidth]{figures/gemma_category_ja.pdf}
+     \caption{Results on Japanese MT-Bench. The teacher model is Gemma-2-27B-IT.}
+     \label{fig:gemma}
+    \end{subfigure}
+    \caption{Radar chart of the performance of models for each task category in MT-Bench.}
+    \label{fig:categories}
+\end{figure*}
+
+MT-Bench includes instructions across eight categories.
+Here, we examine how our collected datasets enhance performance in each category.
+Evaluation results for LLMs tuned on Proposed-Llama-3.1-En and Proposed-Gemma-2-Ja are shown in Figure~\ref{fig:llama} and~\ref{fig:gemma}, respectively.
+The performance of teacher models, i.e., LLMs utilized for generating responses, is also included to see how the student models inherited the capabilities.
+
+Firstly, we observe a similar tendency in both radar charts that our datasets effectively enhance LLMs' abilities in writing, coding, and extraction.
+Meanwhile, a common difficulty has been observed in inheriting the ability to reason.
+The results indicate that \textbf{imitating the response generated from stronger LLMs can be insufficient to equip weaker models with reasoning abilities}.
+
+On the other hand, in the math category for both languages, we observe that Qwen-2.5 leads in performance. The base models in the Qwen series are known for their strength in math tasks.
+Similarly, in the Japanese humanities category (Figure~\ref{fig:gemma}), Llama-3.1-Swallow outperforms Llama-3.1 and demonstrates the best performance among all student models. 
+Llama-3.1-Swallow, which was continuously pre-trained with Japanese corpus on Llama-3.1, gains a deeper understanding of Japanese local culture than Llama-3.1~\citep{Okazaki:COLM2024,Fujii:COLM2024}.
+These results suggest that \textbf{the inherent advantages in reasoning abilities and knowledge from base models persist even after instruction-tuning}.
+
+Based on the above observations, we conclude that instruction-tuning by imitating the responses of strong LLMs is effective for tasks related to writing or reformatting. 
+However, its effectiveness is limited for tasks that require deep knowledge and reasoning. 
+In these cases, the advantages of the base models remain even after instruction-tuning.
+
+
+\section{Instance-Wise Effectiveness: Japanese}
+
+\begin{table}[t]
+    \small
+    \centering
+    \begin{tabular}{lrr}
+    \Xhline{3\arrayrulewidth}
+    \textbf{SFT Data}  & \textbf{\# Instances} & \multicolumn{1}{c}{\textbf{MT-Bench}} \\
+    \Xhline{2\arrayrulewidth}
+    \multicolumn{3}{l}{\textbf{base model: Llama-3.1-8B}} \\
+    Ja-Self-Instruct  & 52,002 &  3.85  \\
+    Proposed-Gemma-2-Ja & 52,002 & \textbf{5.15}  \\
+     \hline
+    \multicolumn{3}{l}{\textbf{base model: llm-jp-3-13b}} \\
+    Ja-Self-Instruct & 52,002 & 4.91  \\
+    Proposed-Gemma-2-Ja & 52,002 &\textbf{5.64}  \\
+    \hline
+    \multicolumn{3}{l}{\textbf{base model: Llama-3.1-Swallow-8B-v0.1}} \\
+    Ja-Self-Instruct  & 52,002 & 4.53  \\
+    Proposed-Gemma-2-Ja & 52,002 & \textbf{5.71}  \\
+    \Xhline{3\arrayrulewidth}
+    \end{tabular}
+    \caption{Performance of LLMs evaluated on MT-Bench when the number of training instances is aligned. Fine-tuning on our dataset, even downsampled, outperforms those fine-tuned on Ja-Self-Instruct.}
+    \label{tab:same_jselfinstruct}
+\end{table}
+
+ \paragraph{Settings.}
+To match the dataset scale of Ja-Self-Instruct, we randomly sampled 52K (\textit{instruction}, \textit{response}) pairs from Proposed-Gemma-2-Ja.
+LLMs were fine-tuned on this subset and compared with those fine-tuned on Ja-Self-Instruct.
+The results are shown in Table~\ref{tab:same_jselfinstruct}.
+
+\paragraph{Results.}
+LLMs fine-tuned on our dataset outperform those fine-tuned on Ja-Self-Instruct, even when the number of training instances is aligned to the same.
+% The experiment results demonstrate that our datasets are the most effective in enhancing LLMs' instruction-following abilities in Japanese language.
+Compared to English settings, the performance gap between our datasets and the existing ones is more pronounced in the Japanese settings, underscoring a significant shortage of Japanese resources for instruction-tuning. 
+
+\section{Category-Wise Quantitive Analysis}
+\label{appx:analysis_category}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1.\linewidth]{figures/category_score.pdf}
+    \caption{Category-wise scores of models fine-tuned on Magpie-Llama-3.1-Pro-MT-Filtered and Proposed-Llama-3.1-En. The performance gap is larger in categories underrepresented in Magpie's topic distribution.}
+    \label{fig:cat_analysis}
+\end{figure}
+
+Corresponding to Section~\ref{sec:quant_analysis}, here we report the category-wise performance of Llama-3.1-8B trained on Magpie-Llama-3.1-Pro-MT-Filered and Proposed-Llama-3.1-En in Figure~\ref{fig:cat_analysis}.
+
+As shown in the plot, models trained on our dataset outperform those trained on Magpie in the \textit{Humanities} and \textit{Roleplay} categories, while the advantage diminishes in \textit{Reasoning} and \textit{Math}.
+This trend may reflect the topic distributions discussed in Section~\ref{sec:quant_analysis}, where our dataset is more balanced but Magpie is heavily skewed toward mathematics. 
+The skew likely boosts performance in Reasoning and Math, consistent with recent findings on the close relationship between mathematical and reasoning abilities~\citep{deepseekai2025deepseekr1}.
+
+\end{document}
