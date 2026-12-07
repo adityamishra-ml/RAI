@@ -18,15 +18,17 @@ Thinking / effort
 
 Usage
   # local server on this node (start it first, see README_open_models.md)
-  python run_deepseek.py --from-annotations runs/gpt56/annotations.jsonl --limit 1          # smoke test
-  python run_deepseek.py --from-annotations runs/gpt56/annotations.jsonl --workers 32
+  python deepseek.py --from-annotations runs/gpt56/annotations.jsonl --limit 1          # smoke test
+  python deepseek.py --from-annotations runs/gpt56/annotations.jsonl --workers 32
   # DeepSeek API
   export DEEPSEEK_API_KEY=...
-  python run_deepseek.py --backend deepseek --from-annotations runs/gpt56/annotations.jsonl --workers 8
+  python deepseek.py --backend deepseek --from-annotations runs/gpt56/annotations.jsonl --workers 8
 Re-running resumes: samples already answered without error are skipped.
 """
 import os
 import sys
+
+os.environ.setdefault("DEEPSEEK_API_KEY", "")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from oss_common import Backend, Spec, main                                # noqa: E402

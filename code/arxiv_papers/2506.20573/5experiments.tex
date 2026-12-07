@@ -1,0 +1,288 @@
+
+
+Previous results highlight an inherent trade-off when performing LARP: protecting a broader set of learners via the single prefiltering leads to more pessimistic accuracy guarantees compared to learner-specific instances.
+This reduction can be measured through the notion of price of learner-agnostic prefiltering as defined in \cref{sec:framework}.
+In this section we measure the price of learner-agnostic prefiltering in different realistic empirical setups.
+We conduct parametric analysis to investigate the dependence on contamination rate, learner heterogeneity and dataset size.
+We also measure the price of LARP in a modification of our framework which considers learners with heterogeneous downstream risk functions.
+Finally, we study a game-theoretic model in which downstream learners can split the cost of prefiltering, providing an additional theoretical argument for the benefits of LARP on large datasets from the perspective of saving on total data curation costs.
+
+
+
+\subsection{Price of LARP on real-world data} \label{subsec:experiments}
+In this section, we quantify the price of learner-agnostic prefiltering on datasets with inherent noise.
+Specifically, we conduct experiments in both the tabular and image classification settings in the presence of uniform label noise.
+In \cref{sec:additionalexp} we provide modifications of our setup which use different prefiltering procedures, data contamination or learner sets.
+In all cases, the price $P$ is computed using $\mathcal{U}_{red}(R_1,R_2) \defeq (R_1 - R_2) / R_2$, which measures the relative increase in classification risk when learner-agnostic prefiltering is used.
+
+\paragraph{Datasets}
+We consider several standard ML benchmarks. For each of them, we reserve a part of the dataset as risk evaluation data. This is uncorrupted data that we use to evaluate the quality of the resulting learners, which is never seen by the data provider and/or downstream learners. The remaining dataset corresponds to the dataset $S$ in our model, which gets corrupted and then prefiltered and fed as input to the downstream learners. Whenever the learners use validation data to set hyperparameters, this validation data is a subset of the prefiltered dataset $F(S)$.
+
+For image experiments we use CIFAR-10~\citep{krizhevsky2009learning}, using the train set as the dataset $S$ and the test set as risk evaluation data.
+Tabular experiments utilize Adult~\citep{adult_2}, randomly split into the data $S$ (80\%) and risk evaluation data (20\%).
+We apply $\epsilon = 30\%$ uniform label noise to $S$ and use the clean risk evaluation data to measure downstream learner generalization.
+For CIFAR-10, the risk metric $R$ is classification error rate, whereas for Adult we use macro-F1 score~\citep{manning2008introduction} to account for class imbalance.
+In \cref{sec:additionalexp} we provide additional experiments with \textbf{i)} CIFAR-10 with shortcuts, \textbf{ii)} CIFAR-10N dataset \citep{wei2022learning}, which contains human annotation label noise, and \textbf{iii)} Tiny ImageNet dataset \citep{wu2017tiny} with label noise.
+
+\paragraph{Prefiltering procedures}
+In \cref{alg:larp} we present a general description of the prefiltering procedures we use throughout our experiments. 
+	Given the dataset $S$, the algorithm first trains a scoring model $\mathcal{M}_{\theta}$ (e.g., ResNet-9~\citep{he2016deep} on CIFAR-10, and two-layer fully-connected NN on Adult, for our label noise experiments).
+Then, \cref{alg:larp} executes a scoring function $g$, assigning a score to each sample in $S$.
+For example, in the following experiments on label noise, we set $g(z, \mathcal{M}_\theta)$ as the loss of $\mathcal{M}_\theta$ on the particular data point $z$.
+This is motivated by the fact that neural networks tend to learn useful features before overfitting to label noise \citep{zhang2017understanding, arpit2017closer}, hence noisy points tend to have higher losses during early training iterations.
+Then, the algorithm gathers all the scores, computes a threshold $\tau$ as the $(1-p)$-th quantile of all scores, and filters out all points above that quantile threshold.
+Finally, the algorithm splits the prefiltered dataset $S'$ into train and validation sets, the latter being utilized by the learners for early-stopping.
+In \cref{sec:alg_additional} we discuss how \cref{alg:larp} captures our empirical setups, as well as real-world data curation strategies.
+We found this procedure effective in practice.
+In our setting with $\epsilon=30\%$, a removal fraction of $p=25\%$ successfully filtered $> 75\%$ of the corrupted samples.
+We also study a prefiltering procedure based on the Confident Learning (CL) approach \citep{northcutt2021confident} described in \cref{sec:additionalexp}, as well as oracle prefiltering as described in \cref{subsec:oracle}. 
+All prefiltering procedures are parametrized by the fraction $p$ of the dataset $S$ that is being prefiltered.
+
+\begin{algorithm}[h]
+\caption{General Prefiltering Procedure}
+\label{alg:larp}
+\begin{algorithmic}[1] %
+\Require Provider Dataset $S$, fraction $p \in [0, 1)$, scoring function $g(\cdot, \cdot)$, and scoring model/estimator $\mathcal{M}$
+\State $\mathcal{M}_\theta \leftarrow \text{Fit}(S, \mathcal{M})$ \Comment{Fit the scoring model}
+\State $Scores \leftarrow \emptyset$
+\For{$z_i \in S$}
+    \State $s_i \leftarrow g(z_i, \mathcal{M}_\theta)$ \Comment{Compute outlyingness (e.g., loss or z-score)}
+    \State $Scores.\text{append}(s_i)$
+\EndFor
+\State $\tau \leftarrow \text{Quantile}(Scores, 1-p)$ \Comment{Find the cutoff threshold}
+\State $S' \leftarrow \{z_i \in S \mid g(z_i, \mathcal{M}_\theta) < \tau \}$ \Comment{Keep only points below threshold}
+\State $S'_{train}, S'_{val} \leftarrow \text{TrainValSplit}(S')$ \Comment{Split into train and validation sets}
+\State \Return $S'_{train}, S'_{val}$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Learner sets}
+We evaluate LARP on sets of models with varying amounts of robustness and statistical efficiency.
+As we train a large number of models, for CIFAR-10 we opt to use convolutional networks (CNNs) with an architecture (see \cref{sec:expdesc}) optimized for fast training that still maintains good accuracy.
+As we observe that L2 regularization increases the robustness to noisy labels in practice, but is also susceptible to underfitting, we generate our set of 8 models $\mathcal{L}$ by varying the CNNs' L2 regularization parameter in the range $[3e{-3},2e{-2}]$.
+For Adult experiments, we opt to use XGBoost~\citep{chen2016xgboost}, AdaBoost~\citep{freund1997decision}, LogitBoost~\citep{friedman2000additive}, Bagging~\citep{breiman1996bagging}, RandomForest~\citep{breiman2001random}, SVM~\citep{cortes1995support}, as well as neural networks with two hidden layers and ReLU activations; in order to show how the price of LARP behaves under a diverse set of machine learning model types.
+
+We train all neural networks using PyTorch \citep{NEURIPS2019_bdbca288} with the Adam optimizer \citep{kingma2015adam} and the remaining models are trained using Scikit-learn \citep{scikit-learn}.
+Full experimental details can be found in \cref{sec:expdesc}.
+
+\begin{figure*}[t!]
+    \centering
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{ind_cifar10regL2.0v4_label.eps}
+        \caption{CIFAR-10, label noise.}
+    \end{subfigure}
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{ind_adultsfixeddefaultv3_partial_100.0_eps_0.0_annp_100.0_run_9.eps}
+        \caption{Adult, label noise.}
+    \end{subfigure}
+    \caption{Performance of learners in the absence of label noise (blue), in the presence of noise but no prefiltering (orange), and in the presence of prefiltering in the learner-specific regime (green).}
+	\label{fig:label_ind}
+\end{figure*}
+
+\begin{figure*}[t!]
+\centering
+
+\setlength{\tabcolsep}{0pt} %
+\renewcommand{\arraystretch}{0.85} %
+
+\begin{tabular}{@{}m{0.05\textwidth}@{}
+                m{0.24\textwidth}@{}m{0pt}
+                m{0.24\textwidth}@{}m{0pt}
+                m{0.24\textwidth}@{}m{0pt}
+                m{0.24\textwidth}@{}}
+
+& \multicolumn{1}{c}{\small \textbf{Heterogeneity}} & 
+\hspace{-1.1em} & \multicolumn{1}{c}{\small \textbf{Contamination Rate}} &
+\hspace{-1.1em} & \multicolumn{1}{c}{\small \textbf{Dataset Size}} \\[-0.0em]
+
+\rotatebox{90}{\small \textbf{Adult}} 
+& \includegraphics[width=\linewidth]{adultsfixeddefaultv2_partial_100.0_eps_0.0_annp_100.0_run_9.eps} & 
+\hspace{-1.1em} & \includegraphics[width=\linewidth]{adultsfixeddefaultv2_eps.eps} & 
+\hspace{-1.1em} & \includegraphics[width=\linewidth]{adultsfixeddefaultv2_partial.eps} \\[-0.4em]
+
+\rotatebox{90}{\small \textbf{CIFAR-10}} 
+& \includegraphics[width=\linewidth]{cifar10regL2.0v4_label.eps} & 
+\hspace{-1.1em} & \includegraphics[width=\linewidth]{cifar10_label_eps.eps} & 
+\hspace{-1.1em} & \includegraphics[width=\linewidth]{cifar10_label_partial.eps} \\[-0.4em]
+
+\end{tabular}
+
+\caption{
+	Price of learner-agnostic prefiltering for Adult (upper row) and CIFAR-10 (lower row). Each column corresponds to a different hyperparameter of the setup we measure the price against. %
+}
+\label{fig:eps_and_partial}
+\end{figure*}
+
+\paragraph{Results}
+
+	We begin by confirming that the prefiltering procedure we consider can improve learning performance despite label noise, by studying its effectiveness in the learner-specific setting.
+	In \cref{fig:label_ind} we see that the prefiltering procedures bring positive impact to downstream models.
+	This shows that the prefiltering procedures we use are effective for most downstream learners.
+	Most notably, downstream CNNs yield between 52\% and 62.5\% accuracy in the presence of noise and no prefiltering, whereas generalization accuracy increases to 67\% in the presence of prefiltering that is individually tailored to them.
+	On the other hand, the learners in our experiment with tabular data show different improvements in F1 score in the presence of prefiltering, from little improvement (e.g., FFN shows no statistically significant improvement, remaining at 0.63) to significant increases (e.g., SVM improves its average F1 score from 0.17 to 0.48).
+
+
+
+	The above results serve as an indication that the prefiltering procedures can improve the downstream performance of (most) learners.
+	However, providing simultaneous guarantees on the entire learner set is more difficult, as captured by the price of LARP $P(F)$.
+In \cref{fig:eps_and_partial} we show how $P(F)$ is affected by the different factors in the equation of the learner-agnostic risk $R_{agn}$ in \cref{thm:quantile}.
+In particular, we show the effects of the contamination rate $\epsilon$, the dataset size $n$, and the learner heterogeneity, expressed in terms of the average price $P$ on all subsets of size $k$ of the learner set $\mathcal{L}$.
+
+Crucially, we see a statistically significant price of learner-agnostic prefiltering $P$.
+This is in line with our results in \cref{thm:quantile}.
+Our results are consistent across setups, suggesting that the price of LARP can be incurred for different data modalities and learner sets.
+
+We observe that heterogeneity has the most pronounced effect on the price of LARP --- as $k$ and hence heterogeneity increases, the price increases, starting from $k=1$ where $P(F)=0$ by definition.
+In \cref{sec:additionalexp}, we study a different notion of learner heterogeneity --- learner diameter, which measures the range of regularization parameters used by the set of learners $\mathcal{L}$, again confirming the heterogeneity impact on $P$.
+
+Another important factor for the price $P$ is the contamination rate $\epsilon$.
+In our experiments, we observe that in general $P$ increases together with $\epsilon$.
+However, there are settings where too large $\epsilon$ leads to a decrease in $P$.
+In general, we observe that $P(F)$ attains its lowest values when $\epsilon$ is very small or very large.
+We believe the reason for this is that in the former case all learners prefer the values $p$ which result in the contaminated data being almost perfectly prefiltered, whereas in the latter case all learners prefer little to no prefiltering.
+
+Finally, the effect of the dataset size $n$ on $P(F)$ appears to be weak.
+This hints at increasing benefits of LARP as we scale $n$ since the accuracy drop can be offset by the growing cost of conducting a prefiltering procedure.
+We model and study this offset in detail in \cref{subsec:gtframework}.
+
+We also show a consistently significant signal of $P(F)$ across different prefiltering procedures.
+In \cref{tab:allprices} we present $P(F)$ for our default, oracle and CL-based prefiltering procedures.
+We show results in two settings, one with $k = 2$ learners (low heterogeneity), and one with all learners (high heterogeneity).
+In \cref{sec:additionalexp} we expand upon the results of \cref{tab:allprices}, showing the dependence of $P(F)$ on learner heterogeneity, dataset size, contamination rate, and effectiveness for the oracle and CL-based \citep{northcutt2021confident} methods.
+
+First, we observe that the price of LARP for both the default and the CL-based prefiltering procedures behaves similarly to the oracle instances.
+This confirms the validity of the former two prefiltering procedures as good proxies for the idealized, yet impractical, oracles.
+Furthermore, oracle prefiltering procedures allow us to study $P(F)$ as a function of the effectiveness of the prefiltering.
+In particular, we see that $P$ attains its lowest values when $t$ is either small or close to 1.
+This is in line with previous analysis of $P(F)$ as a function of $\epsilon$, as we generally observe an increase in $P(F)$ but we also observe that for large values of $t$ the price of LARP decreases.
+
+
+
+
+
+\begin{table*}[t]
+\centering
+
+\caption{Price of LARP $P(F)$ (mean and s.e., in \%) for default, oracle (by effectiveness $t$), and CL-based prefiltering procedures. The rows describe the dataset and whether the learner sets have low or high heterogeneity.}
+
+\begin{tabular}{l c c c c c c c c}
+\toprule
+ & Default & \multicolumn{6}{c}{Oracle} & CL-based \\
+\cmidrule(lr){3-8}
+ &  & t=65\% & t=70\% & t=75\% & t=80\% & t=85\% & t=90\% &  \\
+\midrule
+Adult(low) & $1.2 (0.4)$ & $1.7 (0.2)$ & $1.4 (0.2)$ & $1.3 (0.2)$ & $1.1 (0.2)$ & $1.2 (0.1)$ & $1.1 (0.2)$ & $2.0 (0.1)$ \\
+Adult(high) & $1.4 (0.4)$ & $2.2 (0.3)$ & $1.7 (0.3)$ & $1.8 (0.3)$ & $1.4 (0.3)$ & $1.6 (0.2)$ & $1.4 (0.3)$ & $2.7 (0.2)$ \\
+CIFAR-10(low) & $1.5 (0.1)$ & $1.0 (0.1)$ & $1.7 (0.2)$ & $1.5 (0.2)$ & $1.1 (0.2)$ & $1.4 (0.1)$ & $1.4 (0.2)$ & $1.3 (0.1)$ \\
+CIFAR-10(high) & $2.2 (0.2)$ & $1.4 (0.2)$ & $2.4 (0.2)$ & $2.3 (0.2)$ & $1.7 (0.3)$ & $2.1 (0.2)$ & $2.0 (0.4)$ & $2.0 (0.2)$ \\
+\bottomrule
+\end{tabular}
+\label{tab:allprices}
+\end{table*}
+
+\subsection{Price of LARP for heterogeneous risks} \label{subsec:fairness}
+In the previous subsection we explored an instance of LARP in which the heterogeneity in the learner set stems from the difference in the learning algorithms.
+However, it is often the case that the different downstream learners use the same learning algorithm, yet their risk functions differ.
+In this subsection we provide a modification of LARP in which the learners differ only in their risks.
+We consider a binary classification task in which learners balance accuracy and fairness.
+\begin{figure*}[t!]
+\centering
+
+\begin{tabular}{m{0.24\textwidth}@{}m{0pt}
+                m{0.24\textwidth}@{}}
+\multicolumn{1}{c}{\small \textbf{Heterogeneity}} & 
+\hspace{-1.1em} & \multicolumn{1}{c}{\small \textbf{Dataset Size}} \\[0.3em]
+
+\includegraphics[width=\linewidth]{baf_heterog-eps-converted-to_cropped.pdf} & 
+\hspace{-1.1em} & \includegraphics[width=\linewidth]{baf_partial-eps-converted-to_cropped.pdf} \\[-0.4em]
+\end{tabular}
+
+\caption{Price of learner-agnostic prefiltering for fair binary classification on the BAF dataset.}
+\label{fig:baf}
+\end{figure*}
+
+
+\paragraph{Setup}
+The unfiltered dataset is the base variant of the Bank Account Fraud (BAF) dataset suite \citep{jesusTurningTablesBiased2022}, which we split into train (80\%) and risk evaluation (20\%) sets.
+This dataset is doubly imbalanced with respect to both \textbf{i)} label distribution, and \textbf{ii)} the sensitive attribute.
+Our prefiltering procedure is the algorithm from \cite{yalcin2025fair}, which filters out data with specific proportions to alleviate such imbalance.
+We track the Matthews Correlation Coefficient (MCC) \citep{chicco2020advantages}, measuring model accuracy, and Disparate Impact rate (DI) \citep{feldman2015certifying}, measuring a model's fairness, and we define the risk as
+\[
+	R_{l} \defeq a_l \lvert 1 - MCC \rvert + b_l \lvert 1 - DI \rvert.
+\]
+All 7 learners use the same model (Random Forest with n\_estimators=200), but their risk metrics have $a_l = 1$ and differ in $b_l \in [0,2]$.
+This reflects the difficulty of a single prefiltering procedure to cater to conflicting objectives, even when the model is the same.
+In \cref{fig:baf} we show the effect of dataset size $n$ and heterogeneity (measured using $k$) on the price of LARP $P(F)$ ($\epsilon$ is not applicable to this setting), observing similar trends to the setup in \cref{subsec:experiments}.
+In particular, the prevalent weak dependence between $P(F)$ and $n$ motivates us to explore the practical benefits of LARP on large datasets in \cref{subsec:gtframework}.
+
+\subsection{Benefits of learner-agnostic prefiltering}\label{subsec:gtframework}
+
+In all prior results, we observe that while LARP can protect multiple downstream learners, model performance is usually more pessimistic than when learner-specific prefiltering is applied.
+At the same time, prefiltering for an individual use-case can be costly for a dataset user, due to, e.g., computational costs and expert hours.
+
+
+In this subsection we study a game-theoretic model where downstream learners can split the cost of the single prefiltering under LARP, enabling a comparison between the price of LARP and savings in repeated data curation efforts.
+In our model, each learner can either choose learner-specific prefiltering and pay the full cost of preprocessing the dataset, or opt for learner-agnostic prefiltering and split said cost with other learners.
+We provide sufficient conditions under which all learners are provably incentivized to participate in LARP.
+
+\paragraph{Definition} 
+Within the framework of LARP, we consider a game in which each learner $l \in \mathcal{L}$ is a player maximizing their utility.
+Each learner $l$ has utility $U^{l}$ that is a function of their risk $R_{l}(F)$, as well as the cost they pay for the prefiltering procedure.
+
+We model the total cost of prefiltering a dataset of size $n$ as $Cn^{\alpha}$ with $C > 0, \alpha\ge 1$.
+The constant $\alpha$ describes the complexity of conducting the prefiltering procedure, and $\alpha \ge 1$ is reasonable since each data point needs to be processed, which already induces linear complexity.
+
+Each learner selects an action $a_l \in \left\{ 0, 1 \right\} $ indicating if they prefer a learner-specific or learner-agnostic procedure.
+If learner $l$ picks $a_l = 0$, they receive individual prefiltering, which costs $Cn^{\alpha}$, and receive risk $R_{l}(F^{\ast}_{l})$, yielding final utility $U^{l}_{spec}$.
+If learner $l$ plays $a_l=1$, then they participate in learner-agnostic prefiltering with other players.
+Then, all learners split the cost $Cn^{\alpha}$ of prefiltering according to a vector $(p_{l})_{l \in \mathcal{L}}$, i.e., $\sum_{l \in \mathcal{L}}^{} p_l = Cn^{\alpha}$.
+Then learner $l$ loses $\mathcal{U}_{red}\left( R_l(F), R_l(F_l^{\ast}) \right)$ utility from reduced performance, but they lower their cost of prefiltering from $Cn^{\alpha}$ to $p_l$.
+The utility for player $l$ becomes $U^{l}_{agn} = U^{l}_{spec} - \mathcal{U}_{red}\left( R_l(F), R_l(F_l^{\ast}) \right) + Cn^{\alpha} - p_l$.
+These utilities connect directly to the price $P(F)$ defined in \cref{eq:pricedef}.
+
+We provide a sufficient condition for the utility benefit of LARP over learner-specific prefiltering.
+\begin{theorem} \label{lemma:priceutil}
+	Assume that in the aforementioned setup, the dataset size $n$ satisfies
+\begin{equation} \label{eq:pricecondition}
+n > \left[ \frac{\lvert \mathcal{L} \rvert}{C(\lvert \mathcal{L} \rvert -1)} P(F) \right]^{1 / \alpha} 
+.\end{equation} 
+Then, there is a payment scheme $(p_l)_{l \in \mathcal{L}}$ such that $U^{l}_{agn} \ge U^{l}_{spec} \text{   for all   } l \in \mathcal{L}$.
+In other words, no learner is incentivized to opt out of the learner-agnostic prefiltering scheme.
+\end{theorem}
+\begin{proof}
+	Suppose that the condition is satisfied.
+Let us pick a cost distribution $(p_l)_{l \in \mathcal{L}}$ such that
+\[
+p_{l} \propto Cn^{\alpha} - \mathcal{U}_{red}(R_l(F),R_l(F_l^{\ast}))
+\]
+and $\sum_{l \in \mathcal{L}}^{} p_l = Cn^{\alpha}.$
+As noted in \cref{subsec:gtframework}, we have the difference in utilities between learner-agnostic and learner-specific prefiltering for learner $l$ is given by
+\[
+	U^{l}_{agn} - U^{l}_{spec} = Cn^{\alpha} - p_{l} - \mathcal{U}_{red}(R_l(F),R_l(F_l^{\ast}))
+.\]
+On the other hand, we have for all $l \in \mathcal{L}$ the bound
+\begin{align*}
+\sum_{l \in \mathcal{L}}^{} \left[Cn^{\alpha} - \mathcal{U}_{red}(R_l(F),R_l(F_l^{\ast}))\right] =   \lvert \mathcal{L} \rvert Cn^{\alpha} - \lvert \mathcal{L} \rvert P(F) \ge \lvert \mathcal{L} \rvert Cn^{\alpha} - C\left( \lvert \mathcal{L} \rvert -1 \right) n^{\alpha} = Cn^{\alpha}
+.\end{align*}
+Hence, we have for all $l \in \mathcal{L}$ the inequality
+\begin{align*}
+	p_{l} = \frac{Cn^{\alpha} - \mathcal{U}_{red}(R_l(F),R_l(F_l^{\ast}))}{\sum_{l' \in \mathcal{L}}^{} \left[Cn^{\alpha} - \mathcal{U}_{red}(R_{l'}(F),R_{l'}(F_{l'}^{\ast}))\right]} Cn^{\alpha} \le Cn^{\alpha} - \mathcal{U}_{red}(R_l(F),R_l(F_l^{\ast}))
+.\end{align*}
+This implies that $U^{l}_{agn} \ge U^{l}_{spec}$ for all $l \in \mathcal{L}$, as desired.
+\end{proof}
+Note that since $P(F)$ may depend on $n$, \cref{eq:pricecondition} need not trivially hold for sufficiently large $n$.
+However, the next result gives sufficient conditions on $\mathcal{U}_{red}$ and $R_{agn}$.
+\begin{corollary} \label{cor:pricelargen}
+In the context of \cref{lemma:priceutil}, assume that either of the following two conditions holds:
+\begin{enumerate}[label=\roman*)]
+	\item $\mathcal{U}_{red}$ is bounded,
+	\item There exists $L>0$ such that $\mathcal{U}_{red}(x,y) \le L \lvert x-y \rvert$ for all $x\ge y \ge 0$ and $R_{agn} / n^{\alpha} \overset{\mathbb{P}}{\to} 0$ as $n \to \infty$.
+\end{enumerate}
+Then, for sufficiently large $n$, \cref{eq:pricecondition} holds with high probability over all randomness.
+\end{corollary}
+We refer to \cref{sec:pricefortheory} for discussion on why these assumptions are reasonable, and we present the proof of \cref{cor:pricelargen} in \cref{sec:proof-pricelargen}.
+Furthermore, we observe indications of sublinear growth across all experiments, and \cref{eq:pricecondition} holds for sufficiently large $n$ if $P(F)$ grows as $o(n^{\alpha})$.
+This gives us empirical and theoretical evidence for the overall benefit of LARP from the perspective of saving on data prefiltering costs for downstream dataset users, within the game-theoretic model of this section.
+

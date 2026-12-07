@@ -1,0 +1,61 @@
+\section{Methodology}
+\label{sec:methodology}
+
+In this section, we outline our approach to optimizing the reasoning capabilities of small large language models (LLMs) under computational constraints. Our methodology comprises two primary components: (1) the curation of a high-quality, mathematics-focused dataset, and (2) the application of a resource-efficient reinforcement learning (RL) algorithm. These components are designed to balance performance gains with practical limitations, such as reduced computational overhead and privacy considerations.
+
+\subsection{High-Quality Dataset Curation}
+\label{subsec:dataset_curation}
+
+To minimize training costs while maximizing reasoning performance, we curate a compact, high-quality dataset tailored to mathematical reasoning. This dataset is derived from two existing sources: the s1 dataset~\citep{s1simpletesttimescaling} and the DeepScaleR dataset~\citep{deepseekr12025}. By filtering and refining these datasets, we ensure that our training data is both relevant and challenging, enabling efficient learning for small LLMs.
+
+\paragraph{s1 Dataset}
+\label{subsubsec:s1_dataset}
+The s1 dataset~\citep{s1simpletesttimescaling} is a general-purpose reasoning corpus comprising 59,029 questions sourced from diverse domains, including NuminaMATH~\citep{numina_math_datasets}, AIME problems (1983--2021), OlympicArena~\citep{huang2024olympicarena}, OmniMath~\citep{gao2024omnimath}, AGIEval~\citep{zhong2023agieval}, probability questions from Stanford University's Statistics Department PhD Qualifying Exams (\url{https://statistics.stanford.edu}), and brain-teasers from PuzzledQuant (\url{https://www.puzzledquant.com}). Although the dataset spans multiple disciplines - such as Astronomy, Biology, Chemistry, Computer Science, Geography, Mathematics, and Physics - our focus is exclusively on mathematical reasoning. 
+
+To isolate mathematics-specific examples, we adopt a filtering workflow inspired by~\citep{s1simpletesttimescaling}. First, we retain only questions with solutions containing the LaTeX command \texttt{\textbackslash boxed\{\}}, a common indicator of mathematical answers, reducing the dataset to 31,323 examples. Next, we employ the distilled model \texttt{DeepSeek-R1-Distill-Qwen-1.5B} to eliminate trivial questions, yielding 21,533 examples. Finally, to ensure data quality, we use \texttt{Qwen2.5-7B-Instruct} to remove noisy or multi-part questions, resulting in a final set of 18,615 high-quality mathematical reasoning examples -- \textbf{open-s1} dataset.
+
+\paragraph{DeepScaleR Dataset}
+\label{subsubsec:deepscaler_dataset}
+The DeepScaleR dataset~\citep{deepscaler2025} contains 40,315 mathematics-specific questions drawn from AIME (1984--2023), AMC (prior to 2023), Omni-MATH, and the Still dataset. Unlike the s1 dataset, DeepScaleR is pre-filtered to focus solely on mathematics, with redundant questions removed and solutions extracted from raw text using retrieval-augmented generation (RAG) and advanced LLMs like \texttt{Gemini-1.5-Pro-002}. To further refine this dataset, we apply \texttt{Qwen2.5-Math-7B-Instruct} to exclude easy questions, reducing the set to 21,044 examples  -- \textbf{open-deepscaler} dataset. We opt for \texttt{Qwen2.5-Math-7B-Instruct} over \texttt{DeepSeek-R1-Distill-Qwen-1.5B} - used for the s1 dataset - to introduce diversity in filtering criteria and avoid excessive overlap between the two datasets. 
+\paragraph{Final Dataset}
+Combining the refined \textbf{open-s1} dataset (18,615 examples) and \textbf{open-deepscaler} (21,044 examples), we obtain a final high-quality dataset of 39,659 mathematical reasoning questions. This curated corpus strikes a balance between scale and specificity, enabling effective training of small LLMs under resource constraints.
+
+\subsection{Reinforcement Learning Algorithm}
+\label{subsec:rl_algorithm}
+
+To train small LLMs efficiently, we adopt the Group Relative Policy Optimization (GRPO) algorithm~\cite{deepseekmath}, as utilized in~\cite{deepseekr12025}. GRPO eliminates the need for a separate critic model - typically as large as the policy model - by estimating baselines from group scores, thereby reducing computational overhead. For each question \( q \), GRPO samples a group of \( G \) outputs \( \{o_1, o_2, \dots, o_G\} \) from the old policy \( \pi_{\theta_{\text{old}}} \) and optimizes the policy \( \pi_{\theta} \) by maximizing the following objective:
+
+% \begin{equation}
+% \begin{split}
+%     \mathcal{J}_{\text{GRPO}}(\theta) &= \mathbb{E}_{[q \sim P(Q), \{o_i\}_{i=1}^G \sim \pi_{\theta_{\text{old}}}(O|q)]} \\
+%     & \frac{1}{G} \sum_{i=1}^G \left( \min \left( \frac{\pi_\theta(o_i | q)}{\pi_{\theta_{\text{old}}}(o_i | q)} A_i, \text{clip} \left( \frac{\pi_\theta(o_i | q)}{\pi_{\theta_{\text{old}}}(o_i | q)}, 1 - \epsilon, 1 + \epsilon \right) A_i \right) - \beta \mathbb{D}_{\text{KL}}(\pi_{\theta} || \pi_{\text{ref}}) \right),
+% \end{split}
+% \label{eq:grpo_obj}
+% \end{equation}
+\begin{align}
+    \mathcal{J}_{\text{GRPO}}(\theta) &= \mathbb{E}_{[q \sim P(Q), \{o_i\}_{i=1}^G \sim \pi_{\theta_{\text{old}}}(O|q)]} \nonumber \\
+    & \quad \frac{1}{G} \sum_{i=1}^G \left( \min \left( \frac{\pi_\theta(o_i | q)}{\pi_{\theta_{\text{old}}}(o_i | q)} A_i, \right. \right. \nonumber \\
+    & \quad \quad \left. \left. \text{clip} \left( \frac{\pi_\theta(o_i | q)}{\pi_{\theta_{\text{old}}}(o_i | q)}, 1 - \epsilon, 1 + \epsilon \right) A_i \right) \right) \nonumber \\
+    & \quad - \beta \mathbb{D}_{\text{KL}}(\pi_{\theta} || \pi_{\text{ref}}) \label{eq:grpo_obj}
+\end{align}
+where the KL-divergence term is defined as:
+\begin{equation}
+    \mathbb{D}_{\text{KL}}(\pi_{\theta} || \pi_{\text{ref}}) = \frac{\pi_{\text{ref}}(o_i|q)}{\pi_{\theta}(o_i|q)} - \log \frac{\pi_{\text{ref}}(o_i|q)}{\pi_{\theta}(o_i|q)} - 1,
+\end{equation}
+and the advantage \( A_i \) is computed from a group of rewards \( \{r_1, r_2, \dots, r_G\} \):
+\begin{equation}
+    A_i = \frac{r_i - \text{mean}(\{r_1, r_2, \dots, r_G\})}{\text{std}(\{r_1, r_2, \dots, r_G\})}.
+\end{equation}
+Here, \( \epsilon \) and \( \beta \) are hyperparameters controlling the clipping range and KL penalty, respectively.
+
+\paragraph{Reward Models}
+\label{subsubsec:reward_models}
+The reward function is critical to guiding RL optimization. We employ a rule-based reward system comprising three components, designed to balance correctness, efficiency, and structure without relying on resource-intensive neural reward models:
+
+\begin{itemize}
+    \item \textbf{Accuracy Reward}: This evaluates whether the model’s response is correct, requiring the final answer to be presented in a \texttt{\textbackslash boxed\{\}} format for reliable verification. A binary score (1 for correct, 0 for incorrect) ensures simplicity and objectivity.
+    \item \textbf{Cosine Reward}: This augments the accuracy reward by scaling it based on response length using a cosine schedule. Shorter correct solutions receive higher rewards, while longer incorrect solutions are penalized less severely, incentivizing concise yet accurate reasoning.
+    \item \textbf{Format Reward}: This enforces structural clarity by requiring the model to encapsulate its reasoning process within \texttt{<think>} and \texttt{</think>} tags, awarding a positive score for compliance.
+\end{itemize}
+
+% We also avoid neural reward models (e.g., outcome or process-based) due to their susceptibility to reward hacking in large-scale RL and the additional computational burden of training and deployment. Our rule-based approach ensures scalability and alignment with the constraints of small LLMs.

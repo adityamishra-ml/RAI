@@ -1,0 +1,275 @@
+% Additional experiments and protocol details transcribed from the supplied
+% OpenReview author responses. Reported numbers have not been re-estimated.
+\section{Controlled Offline Baselines and Further Experimental Details}
+\label{app:rebuttal_experiments}
+
+\subsection{Comparison with Alternative Offline Objectives}
+\label{app:offline_alternatives}
+
+We compare \textsc{DR-BOLT} with multi-reference DPO (MR-DPO) and mode-conditioned reward-weighted SFT (Cond-RW). These methods use the same fast/slow response bank, scalar reward and length penalty, frozen references, Qwen3-VL-8B-Thinking initialization, and Phase-0 warm-up. Optimization and response-token budgets are matched. ScienceQA results use a ScienceQA-trained checkpoint; MathVision, DynaMath, and MMMU-Pro results use a ViRL39K-trained checkpoint. The cross-benchmark slow ratio aggregates the latter three evaluations only.
+
+\paragraph{Multi-reference DPO.}
+For each input, we construct preferences from strictly reward-ordered pairs of bank candidates, discard reward ties, and subsample pairs to match the response-token training budget. The reference is the exact mixture
+\[
+\rho(y|x)=\alpha\piF(y|x)+(1-\alpha)\piS(y|x),
+\]
+computed in log space from the two frozen reference likelihoods. The loss is
+\begin{equation}
+\mathcal{L}_{\mathrm{MR\text{-}DPO}}=-\E_{(x,y^+,y^-)}\log\sigma\!\left(
+\beta_{\mathrm{DPO}}\left[
+\log\frac{\pi_\theta(y^+|x)}{\rho(y^+|x)}-
+\log\frac{\pi_\theta(y^-|x)}{\rho(y^-|x)}\right]\right),
+\label{eq:mr_dpo_baseline}
+\end{equation}
+with \(\beta_{\mathrm{DPO}}=0.1\). Each optimizer step consumes an effective batch of 32 response sequences over four GPUs, with the same seed, LoRA configuration, and optimizer settings as \textsc{DR-BOLT}. This baseline tests mixture-reference preference optimization while converting scalar rewards to pairwise orderings.
+
+\paragraph{Mode-conditioned reward-weighted SFT.}
+Each candidate is prepended with its known source token \(z\in\{\texttt{<FAST>},\texttt{<SLOW>}\}\). With \(\Y(x)\) denoting the candidate bank, this baseline uses
+\begin{equation}
+\begin{aligned}
+w_{\mathrm{Cond\text{-}RW}}(x,y)&=\frac{\exp(r(x,y)/\beta)}{\sum_{y'\in\Y(x)}\exp(r(x,y')/\beta)},\\
+\mathcal{L}_{\mathrm{Cond\text{-}RW}}&=-\sum_{(x,z,y)}w_{\mathrm{Cond\text{-}RW}}(x,y)\log\pi_\theta(z,y|x).
+\end{aligned}
+\label{eq:conditioned_rw_baseline}
+\end{equation}
+At evaluation time, no mode token is supplied externally: the model first generates the token and then the response. Thus the comparison uses one adaptive generation model without oracle mode information. Unlike \textsc{DR-BOLT}, it has no behavior-reference correction.
+
+
+
+MR-DPO is the stronger alternative in Table~\ref{tab:offline_alternatives}, but \textsc{DR-BOLT} obtains higher scores and shorter responses on all four benchmarks in this setting. The comparison controls for the stronger slow teacher and candidate coverage. It supports the observed benefit of the full objective for this fixed scalar-reward bank; it does not establish universal superiority over pairwise preference learning, or isolate the causal contribution of each objective component individually.
+
+\subsection{Hyperparameter Sensitivity}
+\label{app:sensitivity}
+
+We vary one factor at a time around \(\alpha=0.5,q=0.7,\beta=1.0,\lambda=0.05\), keeping the remaining reward, model, decoding, and optimization settings fixed. The target prior \(\alpha\) expresses a desired fast/slow preference, \(q\) controls candidate collection, \(\beta\) controls reward-tilting sharpness, and \(\lambda\) controls the accuracy--length preference. For the \(q\) sweep, equal-size ten-candidate banks are drawn from a common fast/slow candidate superset, so only their mode proportions change.
+
+\begin{table}[t]
+\centering
+\small
+\caption{One-factor ScienceQA sensitivity study. Length is mean response words. Slow ratio is measured on the 100-prompt repeated-decoding calibration subset used for Figure~\ref{fig:partition_routing}, not the full ScienceQA test set.}
+\label{tab:scienceqa_sensitivity}
+\begin{tabular}{lccc}
+\toprule
+Change from default & Score & Length & Calibration slow ratio (\%) \\
+\midrule
+Default & \(0.967\) & \(20.4\) & \(51.4\) \\
+\(\alpha=0.3\) & \(0.968\) & \(25.5\) & \(71.1\) \\
+\(\alpha=0.7\) & \(0.964\) & \(15.2\) & \(31.2\) \\
+\(q=0.3\) & \(0.965\) & \(21.4\) & \(53.8\) \\
+\(q=0.5\) & \(0.966\) & \(20.8\) & \(52.2\) \\
+\(\beta=0.5\) & \(0.966\) & \(17.8\) & \(45.1\) \\
+\(\beta=2.0\) & \(0.963\) & \(23.7\) & \(57.8\) \\
+\(\lambda=0\) & \(0.968\) & \(28.9\) & \(59.2\) \\
+\(\lambda=0.025\) & \(0.969\) & \(24.6\) & \(55.4\) \\
+\(\lambda=0.10\) & \(0.964\) & \(15.7\) & \(43.8\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The prior \(\alpha\) changes slow usage monotonically: \(\alpha=0.3\) and \(0.7\) yield calibration slow ratios of \(71.1\%\) and \(31.2\%\). After correction, changing \(q\) from \(0.7\) to \(0.3\) changes score by \(0.002\) and calibration slow ratio by \(2.4\) percentage points. This is consistent with removing the systematic preference introduced by candidate collection, while finite-bank variance can remain. The \(\lambda\) sweep produces shorter responses as cost preference increases; the reported scores lie in \([0.964,0.969]\). Slow labels use the generated reasoning format, however short the trace, so a high slow-format fraction can coexist with a short mean response length.
+
+We also train ViRL39K checkpoints for the same \(\lambda\) sweep and evaluate each checkpoint on all three transfer benchmarks without selecting \(\lambda\) separately on their test sets. Table~\ref{tab:transfer_length_sensitivity} reports MathVision and MMMU-Pro; its slow ratio aggregates all three benchmarks.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Shared length-penalty sweep after ViRL39K training. Cells report score / mean response words; slow ratio aggregates MathVision, DynaMath, and MMMU-Pro.}
+\label{tab:transfer_length_sensitivity}
+\begin{tabular}{cccc}
+\toprule
+\(\lambda\) & MathVision & MMMU-Pro & Cross-benchmark slow ratio (\%) \\
+\midrule
+\(0\) & \(0.609/1396.3\) & \(0.578/512.8\) & \(31.8\) \\
+\(0.025\) & \(0.614/1208.6\) & \(0.585/445.2\) & \(27.7\) \\
+\(0.05\) & \(0.606/1058.1\) & \(0.581/385.7\) & \(24.1\) \\
+\(0.10\) & \(0.589/811.4\) & \(0.561/302.7\) & \(17.4\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both benchmarks become shorter as \(\lambda\) increases, with accuracy degrading under stronger compression. Their highest reported scores in this sweep occur at \(\lambda=0.025\); the shared main value \(0.05\) gives shorter responses with scores of \(0.606\) and \(0.581\). Thus the results characterize a utility trade-off rather than an accuracy-maximizing choice of \(\lambda\). Matched reward-based internal methods and both added offline baselines share the same reward and penalty. External adaptive-thinking reproductions preserve method-specific reward formulations and are therefore method-level comparisons rather than strictly \(\lambda\)-controlled ones.
+
+\subsection{Learned Routers and Deployment Controls}
+\label{app:learned_router}
+
+The two-policy learned router retains the frozen Qwen3-VL-8B-Instruct and Qwen3-VL-8B-Thinking experts. For each training input, a lightweight classifier on frozen multimodal representations predicts
+\[
+z^*(x)=\arg\max_{z\in\{\mathrm{f},\mathrm{s}\}}U_z(x),\quad
+U_{\mathrm{f}}(x)=\log\alpha+\log\widehat Z_{\mathrm{f}}(x),\quad
+U_{\mathrm{s}}(x)=\log(1-\alpha)+\log\widehat Z_{\mathrm{s}}(x).
+\]
+The classifier chooses one expert at inference. No evaluation-set correctness labels or rewards are used to train or operate it. A separate one-checkpoint prompt-router diagnostic uses the same classifier to choose direct-answer or reasoning prompts for the unadapted thinking checkpoint. It tests whether selecting a prompt is sufficient to realize both behaviors within an existing model.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Router controls. ScienceQA and transfer results use separately trained systems. Cells report score / mean response words; slow ratio aggregates the three transfer benchmarks.}
+\label{tab:router_controls}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+Method & ScienceQA & MathVision & DynaMath & MMMU-Pro & Slow ratio (\%) \\
+\midrule
+Two-policy router & \(0.958/64.7\) & \(0.401/2018.5\) & \(0.681/827.8\) & \(0.416/1054.6\) & \(28.9\) \\
+Thinking prompt router & \(0.953/252.4\) & \(0.366/5108.7\) & \(0.652/2396.4\) & \(0.375/2748.9\) & \(87.6\) \\
+\textsc{DR-BOLT} & \(0.967/20.4\) & \(0.606/1058.1\) & \(0.799/370.6\) & \(0.581/385.7\) & \(24.1\) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+For transfer evaluation, the router classifier is trained on ViRL39K and the expert checkpoints remain frozen; \textsc{DR-BOLT} trains the generation policy itself on ViRL39K. The prompt router has \(18.4\%\) fast-prompt compliance, defined as the fraction of inputs routed to the direct-answer prompt producing neither a reasoning marker nor more than 30 generated tokens. Its \(87.6\%\) slow-format rate shows that selecting a direct-answer prompt does not reliably induce fast behavior in the thinking checkpoint.
+
+The two-policy router needs two generation checkpoints and a separate classifier, whereas \textsc{DR-BOLT} needs one generation policy and no external router. This is a deployment distinction; we do not infer an exact serving-memory multiplier or latency advantage without measuring the loading strategy. The router comparison also changes whether generation policies are frozen or fine-tuned, so it does not isolate routing removal alone.
+
+\subsection{Deterministic Reward Extraction}
+\label{app:answer_extraction}
+
+The training reward is \(r=r_{\mathrm{acc}}+0.1r_{\mathrm{fmt}}-0.05\ell(y)\), where correctness and format validity are binary and \(\ell(y)\) is response word count divided by the longest response word count in the same input's candidate group. Correctness uses the extracted final answer; intermediate reasoning is not graded. The format term checks for a parseable final answer in the required format rather than semantic correctness or plausible reasoning. Parse failures receive zero correctness and zero format reward. A format bonus of at most \(0.1\) and length penalty of at most \(0.05\) cannot make an incorrect answer outrank a correctly parsed correct answer solely through formatting. All internal methods share the same parsers and ground-truth annotations; no LLM judge is used for rewards or evaluation.
+
+\paragraph{Answer span and option extraction.}
+The parser uses the text after the last \texttt{</think>} marker, or the response when there is no closing marker. ScienceQA and the multiple-choice MMMU-Pro protocol upper-case the extracted letter, require it to fall within the item's valid option range, and compare it exactly with the ground-truth option letter. MMMU-Pro uses the item's supplied options, normally A--J in the ten-option setting. ScienceQA ground-truth letters are derived from the official answer index; answer-text matching is not used. The disclosed letter-extraction precedence is:
+\begin{enumerate}
+\item the last \texttt{\textbackslash boxed\{...\}} whose first character is a valid option letter;
+\item a leading \texttt{A.} or \texttt{(A)} pattern;
+\item an \texttt{answer is}, \texttt{answer:}, \texttt{answer =}, or \texttt{answer should be} cue followed by an optionally bolded letter;
+\item a leading \texttt{**A**};
+\item a span consisting of exactly one letter;
+\item a leading letter followed by whitespace;
+\item any line reducing to a single letter after stripping surrounding periods and parentheses.
+\end{enumerate}
+Unrecoverable or out-of-range letters are incorrect. The parser also rejects a response naming multiple options, such as \texttt{E, H}, as a parse failure.
+
+\paragraph{MathVision and DynaMath normalization.}
+For MathVision items with options and a single-letter ground truth, the letter path uses the item's option range; the disclosed normalization additionally accepts the ground-truth option surface text as a case-insensitive substring. Otherwise, the numeric path uses the last boxed span when present, or the answer span, and takes its last numeric literal. The disclosed numeric pattern is
+\begin{center}
+\texttt{-?\textbackslash d+(\textbackslash .\textbackslash d+)?([eE][+-]?\textbackslash d+)?}
+\end{center}
+A parsed numeric value \(v\) matches ground truth \(g\) when \(|v-g|\leq 10^{-3}\max(1,|g|)\). For non-numeric ground truth, the disclosed fallback uses case-insensitive substring containment. DynaMath uses the same numeric extraction and tolerance, or substring matching for short non-numeric answers. Unparseable responses are incorrect. These are deterministic normalization rules and should not be interpreted as a general symbolic-equivalence verifier.
+
+The implementation uses the MathVision evaluator's extraction and equality utilities, the DynaMath scoring routine (an accuracy sub-score above \(0.5\) is treated as correct), and the MMMU multiple-choice parser for MMMU-Pro.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Representative parsing cases from generated responses.}
+\label{tab:parser_examples}
+\begin{tabular}{@{}p{0.17\linewidth}p{0.38\linewidth}p{0.37\linewidth}@{}}
+\toprule
+Dataset & Answer span & Parsing outcome \\
+\midrule
+ScienceQA & \texttt{B. New Hampshire} & Leading-option rule; B matches ground truth B. \\
+ScienceQA & \texttt{B} after a 168-word slow response & Reasoning is discarded; single-letter rule yields B. \\
+ScienceQA & \texttt{Neither.} & No option is recovered; zero correctness and format reward. \\
+MathVision & Unboxed arithmetic-sequence derivation & Last numeric literal is 60; matches ground truth 60. \\
+MathVision & \texttt{A} for a multiple-choice item & Letter path yields A; matches the correct option. \\
+MMMU-Pro & \texttt{E, H} & Multiple options; no unique answer, so zero correctness and format reward. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Pinned Checkpoints, Optimization, and Cost Provenance}
+\label{app:pinned_configuration}
+
+The exact checkpoints and snapshot revisions used for internal runs are listed in Table~\ref{tab:checkpoint_revisions}. The processor and tokenizer use the corresponding model snapshot. The FAST preview checkpoint is used to verify the Qwen3-VL-8B setup; the dual-reference candidates come from the Instruct and Thinking checkpoints.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Model snapshot revisions.}
+\label{tab:checkpoint_revisions}
+\begin{tabular}{p{0.30\linewidth}p{0.62\linewidth}}
+\toprule
+Role & Checkpoint and revision \\
+\midrule
+Fast reference & \texttt{Qwen/Qwen3-VL-8B-Instruct}\newline\texttt{0c351dd01ed87e9c1b53cbc748cba10e6187ff3b} \\
+Slow reference and initialization & \texttt{Qwen/Qwen3-VL-8B-Thinking}\newline\texttt{92f3c4b4feadd3a016ef468d103bb5f58b2a2c6b} \\
+FAST setup verification & \texttt{xiaowenyi/FAST-8B-Preview}\newline\texttt{45aa28a69976f14f295f34d4bde25099a84cf1e5} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Phase 0 is 100 optimizer steps of unweighted SFT on a 1:1 fast/slow mixture. It uses the same LoRA modules, AdamW optimizer, learning rate, and batch configuration as Phase 2, without reward or behavior-reference weights. The shared configuration is summarized in Table~\ref{tab:extended_training_configuration}.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Additional shared optimization and decoding configuration.}
+\label{tab:extended_training_configuration}
+\begin{tabular}{p{0.23\linewidth}p{0.69\linewidth}}
+\toprule
+Item & Value \\
+\midrule
+LoRA & Rank 8, scaling factor 64, dropout 0.05, no bias. \\
+Target modules & \texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj}, \texttt{o\_proj}, \texttt{gate\_proj}, \texttt{up\_proj}, \texttt{down\_proj}. \\
+AdamW & Learning rate \(5\times10^{-6}\), weight decay \(0.1\), moments \((0.9,0.95)\). \\
+Schedule & Cosine decay with warm-up ratio \(0.1\). \\
+Batch & Four GPUs, per-device batch 1, gradient accumulation 8; effective batch 32 response sequences. \\
+Precision / attention & bf16 / SDPA; key-value cache disabled during training. \\
+Masking & Prompt tokens and assistant header have label \(-100\). \\
+Checkpoint cadence & Every 25 optimizer steps for implicit-KL replay. \\
+Decoding & Temperature \(0.7\), top-p \(0.9\); maximum new tokens 2048 for ScienceQA and 8192 for ViRL39K, MathVision, DynaMath, and MMMU-Pro. \\
+Diagnostics & 500 steps; 200 held-out samples replayed every 25 steps. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The random seed for LoRA initialization and data order is shared across matched buckets, and the full benchmark optimization budget is matched. The 500-step budget refers to the white-box diagnostic experiment.
+
+All reported external score/length entries are our common-data reproductions, rather than scores copied from their original papers. FAST-GRPO follows its released recipe. TON retains its thought-dropout SFT plus GRPO procedure with ViRL39K converted to its expected multimodal schema. DualMindVLM is reimplemented from its two-stage mode-labeling and GRPO specification. Their cross-benchmark training data are ViRL39K and their evaluation inputs and answer parser are shared. The matched internal suite additionally controls references, candidates, reward values, initialization, optimizer, and data order wherever applicable.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Runtime provenance on four A100-80GB GPUs. Times are wall-clock hours from our reproduced runs.}
+\label{tab:runtime_provenance}
+\begin{tabular}{lcp{0.61\linewidth}}
+\toprule
+Method & Time (h) & Included stages \\
+\midrule
+GRPO & \(202.4\) & Online rollout generation and policy updates. \\
+FAST-GRPO & \(176.6\) & Online rollout generation and policy updates under the released FAST recipe. \\
+TON & \(248.9\) & Thought-dropout SFT, online rollouts, and policy updates. \\
+DualMindVLM & -- & Runtime is not reported. \\
+\textsc{DR-BOLT} & \(69.7\) & Fast/slow candidate generation, correctness and format rewards, weight construction, and policy optimization. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The \(2.90\times\) speedup is \(202.4/69.7\) and therefore includes offline response generation. Peak per-GPU memory is \(60.2\)GB for \textsc{DR-BOLT} and \(70.2\)GB for GRPO. The response bank, references, reward values, and weights are frozen before Phase-2 optimization, so no new on-policy rollouts or reference-likelihood recomputation are needed after each update.
+
+\subsection{Candidate Coverage and Scope of the Evidence}
+\label{app:candidate_coverage}
+
+The union of seven fast and three slow candidates on ViRL39K has reported oracle coverage
+\[
+A_{\mathrm{bank}}=\Pr\!\left[\exists y\in\Y_{\mathrm{f}}(x)\cup\Y_{\mathrm{s}}(x):r_{\mathrm{acc}}(x,y)=1\right]\approx0.947.
+\]
+This is the fraction of training inputs with at least one correct candidate, not a deployed model score or teacher pass@1 accuracy. Reward tilting can exploit complementary candidates, so either reference's single-decoding accuracy is not a strict ceiling on the learned policy. However, the finite bank supplies reward evidence only for sampled candidates and does not provide unconstrained online exploration.
+
+\subsection{Additional Same-Benchmark Evaluation on 3DSRBench}
+\label{app:3dsrbench}
+
+We additionally evaluate on 3DSRBench~\citep{ma20253dsrbench}, which covers height, location, orientation, viewpoint, and multi-object 3D spatial reasoning. Its real, synthetic-common, and synthetic-uncommon subsets are evaluation groups rather than a supervised train/test split. We therefore construct a disjoint training/test partition. The response bank and \textsc{DR-BOLT} training use only the training partition; all three methods in Table~\ref{tab:3dsrbench} are evaluated on the identical held-out test partition. No test examples or test rewards enter candidate generation or training. This is a same-benchmark experiment, separate from ViRL39K transfer evaluation.
+
+\begin{table}[t]
+\centering
+\small
+\caption{3DSRBench results on the constructed held-out test partition. Length is mean response words.}
+\label{tab:3dsrbench}
+\begin{tabular}{lcc}
+\toprule
+Method & Score & Length \\
+\midrule
+Fast reference & \(0.531\) & \(13.9\) \\
+Slow reference & \(0.548\) & \(1846.1\) \\
+\textsc{DR-BOLT} & \(0.546\) & \(452.2\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textsc{DR-BOLT} retains nearly all of the slow reference's accuracy, with a difference of \(0.002\), while reducing mean length by \(75.5\%\) (\(4.08\times\)). It improves on the fast reference by \(0.015\). This illustrates that adaptive reasoning can retain most of the correctness benefit of slow reasoning while removing unnecessary length; the intended utility trade-off does not require exceeding the slow reference in raw accuracy.
+
+
+
+\FloatBarrier

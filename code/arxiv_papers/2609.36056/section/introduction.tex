@@ -1,0 +1,44 @@
+\section{Introduction}
+\label{sec:intro}
+Low-altitude unmanned aerial vehicles (UAVs) are increasingly deployed for urban logistics, infrastructure inspection, mapping, environmental monitoring, and emergency response~\cite{yao2025unmanned,li2022application,smith2015use}. Across these applications, onboard energy remains a critical operational bottleneck that constrains flight range, payload capacity, and safety reserves~\cite{zhang2021energy,beigi2022overview}. Improving energy efficiency is therefore essential for extending mission capability, increasing robustness under uncertain operating conditions, and enabling scalable urban UAV operations. Wind makes this energy-planning problem fundamentally different from shortest-path planning: propulsion energy depends on the air-relative velocity along the trajectory, so a geometrically short route can be energy-inefficient if it exposes the vehicle to adverse wind conditions~\cite{rienecker2023energy}. In cities, buildings further reshape the ambient wind into spatially varying 3D flow: the same background wind can accelerate through street canyons, slow down in wakes, and turn around dense building clusters. As a result, a planner \revo{that} uses only a single wind vector or a height-only wind profile misses the local flow structures that determine the energy cost of a route. Prior work has shown that UAV trajectories in urban wind fields can exploit building-induced wind phenomena for lower energy consumption, but such methods typically assume that a realistic 3D wind field is already available to the planner~\cite{chan2023wind,ruijia2025integrating}. 
+
+Computational fluid dynamics (CFD) can provide building-resolved 3D urban wind fields, but it is not a viable mission-time wind source~\citep{tominaga2008aij, shao2023pignn}. The difficulty is not only computational cost; it is also the fixed-boundary-condition nature of CFD. A CFD wind field is one solution for one city geometry under one inflow direction, speed, and boundary profile. When the background wind direction or speed changes, the boundary-value problem changes and a new simulation is required. Since wind direction is continuous and urban missions occur under changing weather conditions, precomputing or rerunning CFD for all possible wind conditions is infeasible. In our experiments, a high-resolution $1.2\,\mathrm{km}$ urban CFD case takes roughly 8 hours. This gap motivates a mission-time wind prediction framework that can adapt to a background inflow vector without rerunning CFD.
+
+Learning-based flow prediction offers a promising route to this goal. Neural operators~\citep{kovachki2023neural,li2021fourier,li2024physics,gupta2021multiwavelet}, especially Fourier neural operators (FNOs)~\citep{li2021fourier}, learn mappings between function spaces and can approximate families of partial differential equation solutions much faster than classical solvers~\citep{berner2025principled}. Recent urban airflow models further show that localized training and building-aware geometric encodings, such as multi-directional distance features, can support high-resolution 3D wind prediction from limited CFD data~\cite{qin2025data}. However, turning a wind predictor into a mission-time UAV planning system still faces several key challenges: (i) high-fidelity 3D urban CFD labels are scarce, making it unrealistic to densely sample the product space of cities, wind directions, and wind speeds; (ii) high-resolution 3D wind fields contain millions of grid cells, while a UAV mission only needs the wind field in a task-relevant subset of the city; (iii) field-level accuracy alone does not determine planning value: a predicted wind field is useful only if it leads to a lower-energy trajectory when evaluated under the true urban wind.
+
+To address these challenges, we present \emph{GeoWind2Plan}, a mission-time geometry-to-wind-to-planning framework that couples 3D urban wind prediction with energy-efficient UAV trajectory optimization \rev{(Figure~\ref{fig:framework})}. GeoWind2Plan takes only a background wind vector, 3D building geometry, and a start-goal pair as input. To adapt to different incoming wind directions, it transforms the city geometry into a wind-aligned reference coordinate frame, applies a localized geometry-conditioned neural operator, and rotates the predicted vector field back to the original city frame. In terms of wind speed, GeoWind2Plan adapts to a mission background wind speed by multiplying the predicted mean wind field by the ratio between the background wind speed and the reference training speed. This rescaling is based on the mean-flow similarity of neutral high-Reynolds-number urban flows \citep{uehara2003critical,larose2006reynolds,chew2018flows}, where the mean flow normalized by the incoming wind speed is mainly controlled by building geometry and varies weakly with incoming wind speed. To make high-resolution 3D prediction practical at mission time, it evaluates only mission-relevant wind patches and stitches them into a queryable local wind field. This predicted field is then coupled with a physically grounded UAV energy model and \revo{a rapidly-exploring random tree (RRT)-initialized}~\cite{Lav98c} continuous trajectory optimizer to jointly optimize the 3D path and speed profile.
+
+GeoWind2Plan is designed for decision-useful wind prediction rather than CFD-perfect reconstruction. We therefore evaluate the full geometry-to-wind-to-planning loop at the trajectory level: the planner optimizes trajectories using predicted wind, and the resulting trajectories are evaluated under high-fidelity CFD wind. Across held-out urban geometries, wind speeds, city-scale domains, and tailwind, headwind, and crosswind mission regimes, GeoWind2Plan performs corridor-localized wind inference in about 3 seconds compared with roughly 8 hours for CFD, while substantially reducing energy relative to both wind-agnostic planning and a height-only wind-profile baseline, and recovering most of the savings achieved by CFD-reference planning.
+
+\begin{figure}[t]
+\centering
+    \includegraphics[width=1\linewidth]{figures_v2/FNO_uav.pdf}
+\caption{\textbf{Overview of the GeoWind2Plan framework.} Given a start-goal pair, 3D building geometry, and a background wind vector, GeoWind2Plan extracts a mission-relevant corridor, rotates the local geometry into a reference-wind frame, predicts corridor-relevant wind patches with a localized geometry-conditioned neural operator, stitches them into a queryable local 3D wind field, rescales the field from the reference training speed to the given background wind speed, and rotates the predicted wind field back to the city frame. The resulting local wind field is used by an RRT-initialized continuous optimizer to produce an energy-efficient 3D UAV path and speed profile.}
+
+\label{fig:framework}
+\end{figure}
+
+\paragraph{Contributions.}
+To the best of our knowledge, GeoWind2Plan is the first mission-time learning-based framework that couples ambient-wind-conditioned, building-resolved 3D urban wind prediction with CFD-evaluated UAV energy planning. It provides three key capabilities:
+
+\begin{enumerate}[leftmargin=1.35em, label=\arabic*., itemsep=2pt, topsep=2pt]
+\item \textbf{Wind-conditioned geometric generalization.}
+GeoWind2Plan learns a generalizable mapping from building geometry to urban wind
+fields. The predictor is conditioned on 3D geometric features rather than on a
+fixed city map, allowing it to infer local wind patches in unseen urban layouts.
+Mission-specific wind directions are handled by rotating the city into a
+reference-wind frame, so the model still performs geometry-conditioned inference
+under a fixed reference inflow; the predicted vector field is then rotated back. This makes geometry, rather than a precomputed CFD field, the object that the model learns to generalize over.
+
+\item \textbf{Mission-local 3D wind construction.}
+GeoWind2Plan converts patch-level geometry-to-wind predictions into a
+mission-specific 3D wind field. Given a start-goal pair, it evaluates only the
+high-resolution patches intersecting the route-relevant corridor and stitches
+them into a continuous, queryable wind field for planning. This avoids full-city
+inference while preserving local urban flow structures such as wakes,
+sheltering, channeling, and speed-up regions.
+
+\item \textbf{Continuous wind-aware UAV trajectory planning.}
+Unlike prior wind-aware planners that assume fixed speed or restrict routes to grid/graph edges, GeoWind2Plan plans the UAV trajectory and speed jointly in continuous 3D space. It uses multiple RRT warm starts to obtain feasible collision-free candidates, then refines each candidate by nonlinear trajectory optimization under wind-dependent energy and vehicle constraints. This allows the planner to adjust both position and speed to fully exploit local urban wind for lower energy.
+\end{enumerate}
+

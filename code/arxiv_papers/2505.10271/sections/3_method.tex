@@ -1,0 +1,113 @@
+\section{RainPro-8 Method}
+\label{s:method}
+
+\subsection{Probabilistic Precipitation Forecasting}
+Precipitation forecasting is a spatiotemporal prediction problem, where the goal is to predict \( T_{\text{out}} \) future radar frames \( Y \) based on a sequence of \( T_{\text{in}} \) past radar frames \( X \):
+%
+\begin{equation}
+\begin{aligned}
+    X &= [R_t]^0_{t=-T_\text{in}+1} \in \mathbb{R}^{T_\text{in} \times H \times W}, \\
+    Y &= [R_t]^{T_\text{out}}_{t=1} \in \mathbb{R}^{T_\text{out} \times H \times W},
+\end{aligned}
+\end{equation}
+where \(R_t\) represents the precipitation intensity at timestep \(t\) based on radar maps of size \(H \times W\).
+
+Radar data alone is insufficient for accurate precipitation forecasting over 8 hours because its ground-based systems limit its coverage and cannot capture atmospheric conditions beyond water vapor. Additional data sources like satellite or NWP offer broader coverage and a more comprehensive representation of the atmosphere. Such additional sources introduce challenges due to differences in temporal frequency and spatial resolution, requiring careful preprocessing and alignment as detailed in Appendix \ref{s:dataset}. The generalized input \(X\), with heterogenous sources \textit{Sources}, is given by:
+%
+\begin{equation}
+X= \bigcup_{S \in Sources} [S_t]^0_{t=-T_\text{in\_s}+1},
+\end{equation}
+where \(S_t \in \mathbb{R}^{C_s \times H_s \times W_s}\) represents a frame from the data source \(S\), characterized by a specific number of channels, spatial dimensions, and resolution.
+
+In addition to spatiotemporal accuracy, a critical priority are probabilistic forecasts: \textit{What is the probability of a specific amount of rainfall at a given location and time?} Commonly, quantifying uncertainty involves generating multiple forecasts for ensembles to calculate probabilities, suffering from substantial computational demands. Instead of ensemble methods, our approach directly predicts the probability distribution of precipitation intensities, similar to MetNet 1-3 \citep{metnet, metnet2, metnet3}. Our goal is to generate accurate probability maps to capture uncertainty and variability in precipitation patterns, instead of radar-like outputs, which become less reliable over longer lead times. To model probabilities for different precipitation intensity classes \(I\), we redefine the target as probability maps for each precipitation intensity class:
+%
+\begin{equation}
+Y= \bigcup_{t=1}^{T_\text{out}} \bigcup_{c=1}^{|I|} P_{t,c} \in \mathbb{R}^{T_\text{out} \times |I| \times H \times W},
+\end{equation}
+where \(I\) is the set of intensity classes that divides the possible precipitation intensities into ranges or bins, and \(P_{t,c}\) is the probability map for \(R_t\) with respect to class \(I_c\). 
+
+In MetNet, \(P_{t,c} = P(R_t \in I_c)\) predicts the probability of precipitation intensity within predefined ranges, trained under cross entropy loss. However, this approach ignores the intrinsic order of the intensity classes, which we address with our proposed \textit{Ordinal Consistent} loss.
+
+\subsection{Ordinal Consistent Loss}
+\label{ss:ordinal-consistent}
+To generate probabilistic forecasts that preserve ordinality among precipitation classes, we model \( P_{t,c} \) as \( P(R_t \geq \min(I_c)) \). To ensure monotonicity (\( P_{t,c} \leq P_{t,c-1} \)), we reformulate \( P_{t,c} \) using Bayes' theorem, given that \( P(R_t \geq \min(I_{c-1}) | R_t \geq \min(I_c)) = 1 \), and redefine the model outputs:
+%
+\begin{equation}
+\label{eq:bayes}
+\begin{aligned}
+P_{t,c} &= P(R_t \geq \min(I_c)) \\
+&= \frac{P(R_t \geq \min(I_c) | R_t \geq \min(I_{c-1})) \times P(R_t \geq \min(I_{c-1}))}{P(R_t \geq \min(I_{c-1}) | R_t \geq \min(I_c))} \\
+&= P(R_t \geq \min(I_c) | R_t \geq \min(I_{c-1})) \times P_{t,c-1}
+\end{aligned}
+\end{equation}
+
+Model output \(P(R_t \geq \min(I_c) | R_t \geq \min(I_{c-1}))\) for each intensity class \( c \) guarantees monotonic probabilities \(P_{t,c}\) that respect the inherent order of precipitation classes. For the lowest intensity class, the model outputs \(P(R_t \geq \min(I_1))\). This approach, as in \citet{ordinality} for semantic segmentation, improves both interpretability and consistency in the generated forecasts.
+%
+For any class, probability \(P_{t,c}\) is the cumulative product of  model outputs for all preceding classes:
+%
+\begin{equation}
+\label{eq:cumprod}
+\begin{aligned}
+P_{t,c} &= P(R_t \geq \min(I_c) \mid R_t \geq \min(I_{c-1})) \times P_{t,c-1} \\
+&= \prod_{j=2}^{c} P(R_t \geq \min(I_j) \mid R_t \geq \min(I_{j-1})) \times P(R_t \geq \min(I_1))
+\end{aligned}
+\end{equation}
+%
+The loss uses target binary masks indicating whether \(R_t \geq \min(I_c)\) for each class and timestep. The loss between the target masks and predicted probabilities is Binary Cross Entropy (BCE) without reduction to yield a per-pixel loss for each spatial location, class, and timestep. 
+%
+The ordinal consistent mask for every sample \((R_t \geq \min(I_{c-1}))\) ensures that for each intensity class \(c\), the loss is averaged only over pixels where the previous class is activated, encouraging the model to take advantage of class ordinality. Note that the loss is not averaged over prediction pixels that lack ground truth values (\(R_t(h,w)=-1\)), typically missing due to the limited coverage of radar data. %The loss function, based on BCE with the OC mask, is defined as:
+%
+% \begin{equation}
+% \begin{aligned}
+% \mathcal{L} &= \text{mean}\left( \text{loss}(t, c, h, w) \right) \quad \text{if} \quad \text{mask}(t, c, h, w) \neq 1, \\
+% &\text{with} \quad \quad \text{loss}(t, c, h, w) = \text{BCE}(t, c, h, w), \\
+% & \quad \quad \quad \quad \text{mask}(t, c, h, w) = \mathds{1}\left( R_t(h, w) = -1 \right) \lor \mathds{1}\left( R_t(h, w) < \min(I_{c-1}) \right),
+% \end{aligned}
+% \end{equation}
+% where \(R_t(h,w)=-1\) in areas without radar coverage.
+
+\begin{equation}
+\mathcal{L} = \frac{1}{|S|} \sum_{(t,c,h,w) \in S} \operatorname{BCE}(t,c,h,w), 
+\quad \text{where } 
+S = \{ (t,c,h,w) : R_t(h,w) \geq \min(I_{c-1}) \}
+\end{equation}
+
+
+%
+\subsection{Single-Pass Predictions}
+\label{ss:single-pass}
+Precipitation nowcasting becomes significantly harder as lead times increase, which can negatively impact the model training. Auto-regressive models focus on one step at a time for stability but struggle when input sources differ from targets. MetNet tackles this with lead time conditioning, which supports multiple sources, but this approach significantly reduces inference efficiency and may cause temporal inconsistencies between lead times.
+
+Instead, we make single-pass predictions to generate all forecast timesteps in one forward pass, reducing resource requirements, accelerating training convergence and inference, and improving temporal consistency in the outputs. The model encodes timestamps into the channel dimension, with the output \(B(TC)HW\) reshaped to \(B \, T \, C \, H \, W\), where \(T\) represents all timesteps. 
+
+MetNet-3 uses lead time sampling for more frequent use of samples with shorter lead times during training. In contrast, we propose lead time weights, where all lead times are included in every training sample, but are weighted in the loss function to reduce the impact of longer lead times. This ensures that the model still prioritizes earlier lead times during training, and improves performance across the entire range of lead times, including the more challenging longer ones. Thus, we multiply the pixel-wise loss function by lead time weight \(W_t\), normalized from an exponential distribution with decay rate \(\alpha\), determining the relative weight of the first timestep over the last one.
+%
+\begin{equation}
+\textrm{weights}_{\textrm{exp}}[t] = \exp(-\alpha \times t)
+\end{equation}
+\begin{equation}
+\textrm{weights}_{\textrm{norm}}[t] = \frac{\textrm{weights}_{\textrm{exp}}[t]}{\sum \textrm{weights}_{\textrm{exp}}[t]}
+\end{equation}
+\begin{equation}
+W_t = \frac{\textrm{weights}_{\textrm{norm}}[t]}{\overline{\textrm{weights}_{\textrm{norm}}}}\\
+\end{equation}
+where \(\textrm{weights}_{\textrm{exp}}\) is the weights based on exponential decay, \(\textrm{weights}_{\textrm{norm}}\) is the normalized weights, and \(W_t\) is the rescaled weights so the total loss scale remains consistent with the unweighted case.
+
+
+\subsection{Architecture}
+We design our architecture to forecast precipitation for a \(512 \times 512 \textrm{km}^2\) patch. Assuming an average precipitation displacement rate of 1km per minute \citep{metnet}, we use 512km of spatial context on every side of the target patch (\(\textrm{1536}^2\textrm{km}^2\)) to provide our model with enough input context for all 8-hours of lead time. % 
+We use a U-Net \citep{unet} with MaxViT \citep{maxvit} blocks to efficiently process multi-resolution data (Figure~\ref{arch}), similar to MetNet-3 \citep{metnet3}. Key differences include single-pass predictions without lead time conditioning (Section \ref{ss:single-pass}), early downsampling in the encoder, halving internal channels, and removing topographical embeddings, all contributing to a reduced parameter count of 36.7M from the original 227M.
+
+\begin{figure}[h]
+\begin{center}
+  \includegraphics[width=\columnwidth]{resources/arch.pdf}
+  \caption{RainPro-8 architecture, optimized for reduced parameter count and efficiency, integrating multiple data sources of varying resolution for simultaneous prediction of all lead times.}
+  \label{arch}
+\end{center}
+\end{figure}
+
+The architecture begins with data fusion on the encoder, using Space-to-Depth convolutions \citep{std-conv} and ResNet blocks \citep{resnet}. Input data is transformed from \(BTCHW\) to \(B(TC)HW\) and merged with sources at matching resolutions. To balance efficiency and performance, we only use the full input context of 512km at 8km and 16km inputs, and lower input context of 256km at 4km resolution. The encoder aggregates features for each resolution into a low-resolution representation while preserving skip connections for the U-Net decoder. To improve memory efficiency, we apply downsampling before ResNet blocks instead of after.
+
+The low-resolution representation is processed by 12 MaxViT blocks. Based on Vision Transformer \citep{vit}, they combine local neighborhood and global gridded attention aggregate information across the full \(\textrm{1536}^2\textrm{km}^2\) input patch. The decoder, using Transposed Convolutions \citep{transposed-conv} and ResNet blocks, reconstructs high-resolution probability maps from the MaxViT output, while leveraging encoder skip connections. All forecast timesteps and intensity classes are generated by outputting \(P(R_t \geq \min(I_c) | R_t \geq \min(I_{c-1}))\) (Section \ref{ss:ordinal-consistent}) in a single forward pass with timestamps encoded into the channel dimension (Section \ref{ss:single-pass}).
+%
+For geographical alignment, representations are padded and cropped at each resolution. For example, 4km representations are padded equally on all sides before concatenating with 8km inputs, and MaxViT output is cropped to the target region with extra context for upsampling, later cropped to \(\textrm{512}^2\textrm{km}^2\) for the final output.

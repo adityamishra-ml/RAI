@@ -1,0 +1,42 @@
+\newpage
+
+\section{Dataset}
+\label{s:dataset}
+
+\subsection{Data Sources}
+\label{ss:data_sources}
+We use RainViewer\footnote{\url{https://www.rainviewer.com/}} radar composite data over Europe, which consists of high-resolution rainfall intensity measurements at 10-minute intervals and a resolution of 2 kilometers per pixel. Geostationary satellite data is obtained from the European Organisation for the Exploitation of Meteorological Satellites (EUMETSAT)\footnote{\url{https://user.eumetsat.int/data/satellites/meteosat-second-generation}}, capturing cloud-related characteristics that significantly influence precipitation, despite its lower resolution (3-11km) and the challenges of correlating satellite and radar data \citep{srvit}. Topographical data is retrieved from the Copernicus Digital Elevation Model (DEM)\footnote{\url{https://registry.opendata.aws/copernicus-dem}}. Atmospheric observations and derived physical parameters are sourced from the Global Forecast System (GFS)\footnote{\url{https://registry.opendata.aws/noaa-gfs-bdp-pds}}, managed by the National Oceanic and Atmospheric Administration (NOAA) in the United States, with a spatial resolution of ~28km and update frequency of 6 hours. In contrast, MetNet \citep{metnet3} uses HRRR, with 3km resolution, hourly updates, and US-only coverage.
+
+\subsection{Data Preprocessing}
+Each data source is modified to match the desired resolution for model input, either through upsampling, such as GFS data from 28km/px to 16km/px, or downsampling, like radar data from 2km/px to both 4km/px and 8km/px. The time dimension also presents challenges to consider. Satellite data, for instance, has a 1-hour operational delay, making the most recent timestep available at -60 minutes. For the source \textit{gfs\_16km}, we select 122 channels representing multiple weather variables at different pressure levels (Appendix \ref{appendix:gfs}). As GFS is only initialized 4 times a day, we use the latest forecast lead time as our initial state. The subsequent lead times form the \textit{gfs\_forecast\_16km}, from which we use only the precipitation rate variable. Table \ref{data-table} summarizes all data sources with the corresponding spatial and temporal details.
+
+\begin{table}[H]
+  \caption{Outputs and inputs for the precipitation forecasting model.}
+  \label{data-table}
+  \begin{center}
+  \begin{tabular}{llcccccc}
+    \toprule
+    Variable & Source & \begin{tabular}[c]{@{}c@{}}Size\\ (px)\end{tabular} & \begin{tabular}[c]{@{}c@{}}Res.\\ (km/px)\end{tabular} & \begin{tabular}[c]{@{}c@{}}Size\\ (km)\end{tabular} & \begin{tabular}[c]{@{}c@{}}Timesteps\\ (min)\end{tabular} & Channels \\
+    \midrule
+    target\_2km & RainViewer & 256 & 2 & 512 & {[}10,20,...,480{]} & 1 \\
+    radar\_4km & RainViewer & 256 & 4 & 1024 & {[}-60,-50,...,0{]} & 1 \\
+    radar\_8km & RainViewer & 192 & 8 & 1536 & {[}0{]} & 1 \\
+    satellite\_8km & EUMETSAT & 192 & 8 & 1536 & {[}-120,-105,...,-60{]} & 11 \\
+    gfs\_16km & GFS & 96 & 16 & 1536 & {[}0{]} & 122 \\
+    gfs\_forecast\_16km & GFS & 96 & 16 & 1536 & {[}60,120,...,480{]} & 1 \\
+    xyz\_4km & DEM & 256 & 4 & 1024 & N/A & 3 \\
+    minute\_4km & - & 256 & 4 & 1024 & N/A & 1 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+\end{table}
+
+We tackle challenges such as varying data ranges and skewed distribution of precipitation intensities using normalization, clipping, and binning. Min-max normalization is applied to all data sources, as many variables are non-normally distributed. Radar reflectivity values (dBZ) are clipped to a range of -1 to 64 to remove outliers. To address rainfall skewness, target radar maps are categorized into predefined rain intensity classes for multi-label classification. Using the Marshall-Palmer equation \citep{Marshall-Palmer}, dBZ values are converted to mm/h, with finer granularity for light rain (\(\geq 0.1, \geq 0.2, \geq 0.4\)) and broader ranges for heavier rainfall (\(\textrm{up to} \geq 25.0\ \textrm{mm/h}\)) (Appendix \ref{appendix:buckets}). This approach captures subtle light rain variations while accounting for rare intense precipitation events, aligning with the original dBZ distribution.
+
+
+\subsection{Split Generation}
+Data spans from December 2023 to November 2024 and is partitioned into training, validation, and testing sets using multi-day cycles (12, 2, and 2 days, respectively). A 12-hour blackout period between cycles prevents data leakage.
+
+Samples are generated using a sliding window along the temporal dimension for non-overlapping \(512 \times 512 \mathrm{km}^2\) patches, ensuring alignment with the timesteps and spatial dimensions in Table \ref{data-table}. The training set includes 1,063,658 samples, each with at least 50\% radar coverage. During training, we apply uniform random offsets of ±256km horizontally and vertically to patches to make the training dataset as large as possible. Validation and test sets comprise 5,120 and 15,360 randomly selected samples, respectively, including challenging cases with radar coverage below 50\%. Although evaluation is limited to pixels with radar coverage, boundary regions remain more challenging to predict due to the absence of nearby radar coverage.
+
+\clearpage

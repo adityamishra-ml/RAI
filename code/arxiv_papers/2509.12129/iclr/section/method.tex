@@ -1,0 +1,226 @@
+% \section{Task: Cross-Embodiment and Cross-Task Navigation}
+
+
+\input{iclr/figure/pipeline}
+
+\section{Method}
+
+\textbf{Generalist Navigation Task}. We consider a general navigation setting in which a mobile embodiment is given a textual instruction $L$ and a sequence of images $I_{1:T}^{1:N} \in \mathbb{R}^{W \times H \times 3}$, captured on-the-fly from $N$ different cameras at time steps $\{1,...,T\}$. Given these observations and the instruction, our model $\pi$ is required to predict a navigation trajectory $\tau = \{\mathbf{a}_1, \mathbf{a}_2,...\}$, where each $\mathbf{a} \in \mathbb{R}^4 = (x, y, z, \theta)$ represents a position and orientation waypoint. Note that $z$ is only used when the embodiment is a UAV, and $\theta$ denotes the yaw angle (since our task does not require agile flight motions, the yaw angle suffices). The model drives the mobile embodiment to fulfill the instruction according to the mapping $\pi(L, I_{1:T}^{1:N}) \mapsto \tau_T$.
+
+
+% \in \mathbb{R}^{P \times C}$ ($P$ is set to 576) and $C$ is the embedding dimension)
+\textbf{Basic Architecture.} We extend vanilla video-based vision-language models (VLMs) \citep{li2023llama,shen2024longvu} to a dual-branch architecture for both navigation and question-answering \citep{wang2025trackvla}. For navigation, we first encode the observed images $I_{1:T}^{1:N}$ using vision encoders and a cross-modality projector~\citep{liu2023llava} to obtain visual tokens $E_{1:T}^{1:N}$. The instruction is embedded following common practices in existing language models~\citep{liu2023llava} to produce language tokens $E_L$. The visual tokens are then organized via temporal-viewpoint indicator tokens (sec.~\ref{sec:TVI_Tokens}) and budget-aware temporal sampling (sec.~\ref{sec:BATS}), concatenated with the language tokens, and fed into a large language model to predict the action token. This token is subsequently decoded by a planning model to generate a waypoint-based trajectory.
+\begin{equation}
+\begin{split}
+    % E_{1:T}^{1:N} &= \text{Encoder}(I_{1:T}^{1:N}), \\
+    E_T^A &= \text{LLM}({E_{1:T}^{1:N}, E_L}), \\
+    \tau_T &= \text{ActionModel}(E_T^A).
+\end{split}
+\end{equation}
+For the question-answering task, we follow existing methods~\cite{liu2023llava} and predict the next token in an auto-regressive manner. As in existing works~\citep{zhang2024navid,zhang2024uni,wang2025trackvla,cheng2024navila}, our model enables the co-tuning of both navigation and QA samples.
+
+
+\subsection{Navigation Foundation Model}
+\label{sec:nfm}
+
+
+% It has been studied~\citep{kim2024openvla,tong2024eyes} that using both DINOv2 and SigLIP leads to significant performance improvements in vision-centric tasks, as DINOv2 captures fine-grained geometric features while SigLIP provides semantic understanding.
+ 
+
+\textbf{Observation Encoding.}
+Given captured egocentric RGB sequences $I_{1:T}^{1:N} \in \mathbb{R}^{W \times H \times 3}$ from $N$ multi-camera views at time step $T$, we employ pre-trained visual encoders (DINOv2~\citep{oquab2023dinov2} and SigLIP~\citep{zhai2023siglip}, a widely used recipe~\citep{kim2024openvla,tong2024eyes}) to extract visual features $\mathbf{V}_{1:T}^\text{dino/SigLIP} \in \mathbb{R}^{P \times C}$, where $P$ is the number of patches (set to 576) and $C$ represents the embedding dimension. For token savings and computational efficiency, we directly concatenate $V_{1:T}^\text{dino}$ and $V_{1:T}^\text{siglip}$ along the channel dimension and denote the resulting representation as $V_{1:T}$.
+During navigation, on-the-fly captured videos leads an extensive number of frames, which subsequently produce an extensive set of visual features. To address this, we employ a grid pooling strategy~\citep{zhang2024navid,zhang2024uni} (Figure ~\ref{fig:pipeline}, Grid Average Pooling) on the visual features to generate more compact representations. Specifically, we utilize two resolution scales:
+\begin{flalign}
+\mathbf{V}^{\textcolor{blue}{\text{fine}} / \textcolor{mygreen}{\text{coarse}}} &= \text{GridPool}(\mathbf{V}, \textcolor{blue}{\frac{64}{P}} or \textcolor{mygreen}{\frac{4}{P}}),
+\end{flalign} 
+where $V^\text{fine}\in\mathbb{R}^{64 \times C}$ provides fine-grained observations, while $V^\text{coarse}\in\mathbb{R}^{4 \times C}$ offers coarse-grained observations. In this case, we use fine-grained features $V_\text{fine}$ for the latest navigation observation and image QA (at time step $T$), while using coarse-grained features for navigation history and video data (across time steps ${1:T}$).
+Finally, following established VLMs~\citep{liu2023llava,li2023llama}, we use a cross-modality projector $\mathcal{P}(\cdot)$ (a 2-layer MLP) to project visual features into the latent space of the Large Language Model: $\mathbf{E}^V_T = \mathcal{P}(V_{1:T}^{1:N})$.
+
+% To optimally balance token length and performance, we empirically use fine-grained features $V_\text{fine}\in\mathbb{R}^{64 \times C}$ for the latest tracking observation to enhance target identification, while coarse-grained tokens are used for historical tracking and VQA-based recognition.
+
+
+% \begin{flalign}
+% \mathbf{V}^{\text{fine}/\text{coarse}} &= GridPool(\mathbf{V}, \frac{64}{N}) \\
+% \mathbf{V}^\text{coarse} &= GridPool(\mathbf{V}, \frac{4}{N})
+% \end{flalign}
+
+% To ensure consistent inference speed during tracking, we employ a sliding window mechanism to retain only the latest $k$ frames (set to 32 in our implementation). For embodied visual tracking, we structure the visual token sequence as: $\mathcal{V}^\text{track}_T = \{\mathbf{V}^\text{coarse}_{T-k},..., \mathbf{V}^\text{coarse}_{T-1}, \mathbf{V}^\text{fine}_{T}\}$, while for the video question answering (VQA) recognition task, we construct the sequence as: $\mathcal{V}^\text{VQA}_T = \{\mathbf{V}^\text{coarse}_{1},..., \mathbf{V}^\text{coarse}_T\}$. 
+
+\input{iclr/figure/TVI_Tokens}
+
+\subsubsection{Temporal-Viewpoint Indicator (TVI) Tokens.} 
+\label{sec:TVI_Tokens}
+Given that visual tokens do not inherently incorporate viewpoint and temporal information, a key challenge in multi-view navigation models lies in enabling the LLM to discern which tokens correspond to different timesteps or distinct camera viewpoints. Previous approaches were limited to either specific camera configurations or embodiments \citep{long2024instructnav,gao2025octonav} or simply concatenated tokens from all viewpoint images \citep{zheng2024towards,fu2025orion}, thereby overlooking the flexibility of LLM token organization. To enable flexible processing of arbitrary camera arrangements, we introduce temporal-viewpoint indicator tokens, inspired by the demonstrated effectiveness of specially designed tokens for time/modality/task identification \citep{guo2025seed1,chen2023minigpt}, an approach that has been widely recognized to facilitate LLM learning. In our setting, the indicator tokens are used in diverse tasks, including image QA, video QA, and navigation, which should meet three important attributes:
+
+\begin{itemize}
+    \item \textbf{\textit{Viewpoint-Awareness}}: The token's angle embedding must preserve the circular continuity of azimuthal angles (\textit{e.g.}, $0\equiv2\pi$), ensuring that the distance metric between embeddings reflects geometric proximity (\textit{e.g.}, $d(0,\epsilon) < d(0,\pi)$ when $\epsilon\ne\pi$).
+    \item \textbf{\textit{Time-Awareness}}: The token must uniquely identify the temporal order of frames across all camera views, while maintaining robustness to irregular sampling intervals.
+    \item \textbf{\textit{Separability}}: The indicator tokens may encode either viewpoint or temporal information (for video QA) or may exclude such information entirely (for image QA).
+\end{itemize}
+
+To meet these requirements, our Temporal-Viewpoint Indicator (TVI) tokens $\mathbf{E}_\text{TVI} \in \mathbb{R}^C$ (where timestep and view angle are denoted as $t$ and $\phi$, respectively) consist of three types of embeddings: angle embedding $\text{AnglePE}(\phi)\in \mathbb{R}^C$, time embedding $\text{TimePE}(t) \in \mathbb{R}^C$, and a learnable base embedding $\mathbf{E}_\text{Base} \in \mathbb{R}^C$:
+\begin{equation}
+    \label{equ:TVI_Tokes}
+    \mathbf{E}_\text{TVIT} = 
+\begin{cases}
+    \mathbf{E}_\text{Base} +  \mathcal{P}_\text{time}(\text{TimePE}(t)) + \mathcal{P}_\text{angle}(\text{AnglePE}(\phi)), & \text{if Navigation} \\
+    \mathbf{E}_\text{Base} + \mathcal{P}_\text{time}(\text{TimePE}(t)),  & \text{if Video QA}\\
+    \mathbf{E}_\text{Base}, & \text{if Image QA}
+\end{cases}
+\end{equation}
+where $\text{AnglePE}(\phi)$ is implemented using a concatnation of sinusoidal position encodings~\citep{vaswani2017attention} applied to the cosine and sine values of the azimuthal angles separately, and $\text{TimePE}(t)$ is implemented as a sinusoidal position encoding of $t$. Here, $\mathcal{P}_\text{time}$ and $\mathcal{P}_\text{angle}$ are both implemented as two-layer MLPs (similar in design to those used in~\cite{liu2023llava}).
+For different tasks and TVI tokens, we employ different combinations of indicator token components to represent the attributes of various visual tokens. For the navigation task, we include both temporal and viewpoint information. For the video QA task, we incorporate temporal information. For the image QA task, we use only $E_\text{Base}$ as an indicator that the subsequent tokens are visual tokens. This strategy offers a flexible approach to organizing significantly different sample types and facilitates LLM learning (Sec.~\ref{sec:llm_forwarding}). We provide a plot of the clustering results~\citep{mcinnes2018umap} of TVI Tokens in Figure~\ref{fig:tvi_tokens}, where we observe that the tokens are distinguished from one another according to the viewpoint $\theta$ (represented by a rainbow colorbar) and the timestep $t$ (represented by color value).
+
+Note that while alternative techniques for inovling multi-view infomration such as positional encoding exist~\citep{zheng2024towards}, we empirically find (Table~\ref{tab:ablation_study_BATS_TVI}) that leveraging additional indicator tokens demonstrates the most robust performance during training and strong performance in evaluation. We believe this is because adding such tokens does not disrupt the off-the-shelf visual token space. This finding has also been reported in related literature~\citep{guo2025seed1,chen2023minigpt}.
+
+
+
+
+% We provid detial elabration of using TVI tokens in (Sec). \haoran{whether or not to cite figure 4 here, show that figure 4 is captured at the end of training and explain what is UMAP}
+
+% we find that common position encoding techniques (Equation~\ref{equ:embedding}) can meet our demands (See Figure~\ref{}). We find that the embedding space of our latent token is angle-aware and time-aware, and also tightly coupled with latent space of landuge models.
+% \todo{Time use low-frequence and angle use high-frequence?}
+
+
+% \textbf{Budget-Constrained Curve Sampling (BCCS). } Vision foundation models~\cite{radford2021clip,sun2023eva-clip,oquab2023dinov2,zhai2023siglip} combined with panoramic cameras generate excessive visual tokens, increasing inference time and hindering real-world deployment. While abundant tokens enrich information, compressing them within a fixed budget while preserving critical information is essential. 
+%  \textbf{Budget-Aware Temporal Sampling (BATS). }To further compress visual information, thereby facilitating model operation across diverse computational resource constraints, while simultaneously enhancing inference efficiency and optimizing real-world deployment performance, we propose Budget-Aware Temporal Sampling (BATS), a visual information sampling strategy specially designed for visual navigation model. Motivated by the empirical rule for navigation tasks that recent observations are more salient, and inspired by psychology’s forgetting curve~\addcite, we define the sampling probability for the $t$-th frame as: 
+% \begin{equation}
+%     \label{equ: forgetting curve}
+%     P(t) := e^{k(t-T)/{T}}, k<0
+% \end{equation}
+
+% where $k$ is a parameter determined in the following. The expected quantity of sampled frames is: 
+% \begin{equation}
+%     \label{equ: exp samples}
+%     \mathbb{E}(\text{samples}) = T \cdot \mathbb{E}_{t \sim \text{U}(0, T)} [P(f_t)] \approx \int_0^T e^{{k(t - T)}/{T}} dt = \frac{1 - e^{-k}}{k} \cdot T, 
+% \end{equation}
+
+% where $\text{U}$ denotes uniform sampling. Given a token budget $B_{\text{token}}$, we convert it into the budget for frame count $B_{\text{frame}}$:
+% \begin{equation}
+%     \label{equ: token to frame budget}
+%     B_{\text{frame}} = \frac{B_{\text{token}} - \textcolor{blue}{\frac{64}{N}} }{C \cdot \textcolor{mygreen}{\frac{4}{N}}}, 
+% \end{equation}
+
+% then apply it as a constraint to $\mathbb{E}(\text{samples})$:
+% \begin{equation}
+%     \label{equ: formula for k}
+%     \mathbb{E}(\text{samples}) \approx \frac{1 - e^{-k}}{k} \cdot T = f(T, B_{\text{frame}}),
+% \end{equation}
+
+% where 
+% \begin{equation}
+%     \label{equ: fTB}
+%     f(T, B_{\text{frame}}) = (1-e^\frac{T}{B_{\text{frame}}})\cdot B_{\text{frame}}
+%         % min(1, \frac{B_{\text{frame}}}{T})
+% \end{equation}
+% is a constraint function constantly below $f(T, B_{\text{frame}})=T$ and $f(T, B_{\text{frame}})=B_{\text{frame}}$ whenever $T>0$. We solve for $k$ via a numerical root-finding method, specifically the Brent's method implemented in scipy package\addcite. The finally obtained probability function for sampling visual information can demonstrate an effect of sampling visual information 1) according to chronological importance and 2) under the visual token budget $B_{\text{token}}$. 
+
+% Furthermore, the choice of constraint function $f$ is not limited. We test different $f$ in Section \todo{add ref}.  Further studies \todo{add ref} demonstrate the effectiveness of the proposed token compression strategy. Specifically, we point out that the stochasticity introduced by the estimations here may contribute to the robustness of our model. 
+
+
+\subsubsection{Budget-Aware Temporal Sampling (BATS). } 
+\label{sec:BATS}
+During navigation, on-the-fly captured video can generate an excessive number of visual tokens, increasing both inference and training time and hindering real-world deployment. Previous methods address this challenge in two ways: (1) Token Merging \citep{zhang2024uni}, which introduces additional computational overhead during training and leads to inconsistent inference speeds during evaluation; (2) Uniform Sampling \citep{cheng2024navila}, which often fails to adequately capture recent observations due to a lack of short-term context. Moreover, in scenarios involving variable camera-view settings (where the number of frames increases significantly) both strategies require additional modifications.
+\input{iclr/figure/BATS}
+
+To this end, we propose \emph{Budget-Aware Temporal Sampling (BATS)}, which is designed for (a) practical purposes (i.e., constraining the maximum token length to accommodate inference speed and GPU memory limitations), (b) retaining more recent information to enhance understanding and planning while preserving sufficient historical context for navigation, and (c) direct adaptability to varying numbers of cameras. Specifically, given a token budget $B_\text{token}$ and a multi-view video sequence ${I_{1:T}^{1:N} \in \mathbb{R}^{W \times H \times 3}}$, we employ an exponential growth based sampling probability $P(t)$, which is inspired by the “forgetting curve”. In this case, when the number of captured frame tokens exceeds the token budget, we compute a sampling probability for each frame:
+\begin{equation}
+    \label{equ: forgetting curve}
+    % \begin{split}
+        P(t) = (1-\epsilon)e^{k(t-T)/T} + \epsilon,  \quad k > 0,
+    % \end{split}
+\end{equation}
+where the $\epsilon$ (we use $\epsilon = 0.1$) ensures that the lower bound of sampling probability is in the approximate range and the $k$ denotes the exponential decay rate. Therefore the expected number of sampled frames can be computed as:
+\begin{equation}
+    \label{eq:bats}
+   \mathbb{E}_\text{frames}  \approx \int_{0}^{T}P(t) dt = (1-\epsilon) \frac{1 - e^{-k}}{k} T + \epsilon T   \\
+\end{equation}
+
+We constrain the expected number of tokens $((\textcolor{mygreen}{4}+1)\mathbb{E}_\text{frame}+(\textcolor{blue}{64}+1))N$ to be no larger than $B_\text{token}$. This implies $\mathbb{E}_\text{frame}\le\frac{B_\text{token}-(\textcolor{blue}{64}+1)N}{(\textcolor{mygreen}{4}+1)N}$, and with sufficiently large number of frames $T$, the number of sampled frames will converge to the expectation (Figure~\ref{fig:BATS} (c)).  
+We can offline calculate $k$ for different $T$ using Brent’s method~\citep{brent2013algorithms}, leading correspongding $P(t)$ (Equation~\ref{equ: forgetting curve}). Note that since we set the lower-bound probability $\epsilon$, Equation~\ref{eq:bats} may become unsolvable for very large $T$  
+% $T < B_{\text{frame}}/\epsilon$ 
+(\textit{e.g.}, $T=1120$ under a four-camera setup with a token budget $B_\text{token} = 2048$). However, this situation rarely occurs (for the list task in Figure~\ref{fig:teaser_comp}), as most timesteps are approximately $122$ steps in VLN-CE RxR~\citep{anderson2020rxr}. We provide the details of using BATS in Appendix~\ref{appendix:BATS}.
+
+
+We plot the distribution of timestep sampling probability and time efficiency in Figure~\ref{fig:BATS}. It can be observed that our method smoothly obtains reasonable $P(t)$ under different token budgets $B$ and timesteps $T$. With a higher token budget, the BATS strategy adaptively samples more historical tokens; even with fewer tokens, our strategy still maintains a reasonable lower bound. Furthermore, we note that BATS maintains a stable inference speed throughout the entire navigation process.
+
+
+% . We observe that our sampling strategy effectively balances long-term history and current observations in a soft manner. Additionally, the token budget constraint can be dynamically adjusted when greater computational capacity becomes available. \todo{add figure explanation}
+
+
+
+
+% Note that the choice of $f$ is flexible; alternative forms are evaluated in Section~\addref{}.  
+% Additional experiments~\addref{} validate the effectiveness of this token compression approach and suggest that the stochasticity introduced by our sampling strategy may further enhance model robustness.
+
+
+
+% \begin{equation}
+%     \label{equ: exp samples}
+%     \mathbb{E}[\text{samples}] 
+%     = T \cdot \mathbb{E}_{t \sim \mathrm{U}(0, T)}[P(f_t)]
+%     \approx \int_{0}^{T} e^{k(t-T)/T} dt
+%     = \frac{1 - e^{-k}}{k}\,T \leq B_\text{frame},
+% \end{equation}
+% where $\mathrm{U}(0,T)$ denotes uniform sampling.
+
+% Given a token budget $B_{\text{token}}$, we convert it to an equivalent frame budget $B_{\text{frame}}$:
+% \begin{equation}
+%     \label{equ: token to frame budget}
+%     B_{\text{frame}}
+%     = \frac{B_{\text{token}} - \textcolor{blue}{\frac{64}{N}}}{C \cdot \textcolor{mygreen}{\frac{4}{N}}}.
+% \end{equation}
+
+% \begin{equation}
+%     \label{equ: formula for k}
+%     \frac{1 - e^{-k}}{k} T
+%     = f(T, B_{\text{frame}}),
+% \end{equation}
+% where the constraint function
+% \begin{equation}
+%     \label{equ: fTB}
+%     f(T, B_{\text{frame}})
+%     = \left( 1 - e^{-T/B_{\text{frame}}} \right) B_{\text{frame}}
+% \end{equation}
+% remains strictly below $\min(T, B_{\text{frame}})$ for $T > 0$.  
+% We solve for $k$ numerically using Brent's method as implemented in \texttt{scipy}~\addcite.
+
+
+
+
+\input{iclr/figure/token_organization}
+
+\subsubsection{LLM Fowarding} 
+\label{sec:llm_forwarding}
+\textbf{Token Organization.} After obtaining the visual tokens $E_{1:T}^{1:N}$(sampled via BATS, Sec.~\ref{sec:BATS}) and the language tokens $E_L$, we organize these tokens using TVI Tokens (Sec.~\ref{sec:TVI_Tokens}) for forwarding through the LLM. We provide a detailed illustration of the token organization strategy for different tasks in Figure~\ref{fig:token_organ}. For Image QA, we use $E_\text{Base}$  along with fine-grained visual tokens (64 tokens per image) to represent the image. For Video QA, we incorporate $\mathbf{E}_\text{Base} + \mathcal{P}_\text{time}(\text{TimePE}(t))$
+ to encode temporal information for each frame, and employ coarse-grained visual tokens (4 tokens per frame) to avoid an excessive number of tokens. For navigation, we use $\mathbf{E}_\text{Base} +  \mathcal{P}_\text{time}(\text{TimePE}(t)) + \mathcal{P}_\text{angle}(\text{AnglePE}(\phi))$ to represent both temporal and viewpoint information. Here, fine-grained visual tokens are used for the most recent observations, while coarse-grained tokens are utilized for historical observations. Our token organization strategy enhances the LLM's understanding of the input tokens and supports a unified framework for Image QA, Video QA, and navigation tasks. 
+
+
+
+% all tokens of different sample types in a suitable way for the LLM to process. There are two key factors: (1) The temporal and spatial attributes of visual tokens from different data types may vary. For instance, Image-QAs do not require temporal and spatial information, while navigation tasks need both. (2) Image QA and the latest observation in navigation require relatively richer visual information compared to long-horizon video QA and navigation history.
+
+% Additionally, we use fine-grained visual tokens $E^\text{fine}$ (64 tokens per frame) for Image QA and current navigation observations, while employing coarse visual tokens $E^\text{coarse}$ (4 tokens per frame) for video QA and navigation history. For more details, please refer to Appendix~\addref{}.
+
+
+% \textbf{Large Language Model Fowarding.} After obtaining the visual tokens $E_{1:T}^{1:N}$ (selected by BCS) and language tokens $E_L$, we have to orgianize all tokens of different sample types \revise{to a suitable way} for LLM to process. There are two key factors, (1) the temporal and spatial attribute of visual tokens of differnt data could be different, like Image-QAs do not need temproal and spatial information while navigation need both temproal and spatial information. (2) Image QA and latest observation of navigation need relatviely richful visual information compared to long-hroizion video QA and navigation histroy.
+
+
+% To this end, we use different combinenation of componnets of indicator tokens to indicate the attibute of different visual tokens (as illustreated in Fig.~\addref{}). For image-QA data, indicator tokens we use only $E_\text{Base}$ as a indictor of following tokens are visual tokens, while for single-view video-QA data, we use $E(t) = E_\text{Base} + \text{TimePE}(t)$ to indicate the time infromation. For multi-view video QA and navigation data, we use both time and viewpoint information $E(t, \phi) = E_\text{Base} + \text{AnglePE}(\phi) + \text{TimePE}(t)$. This strategy enable a flexbilbel way to oraginzie dramatically different samples, and facilabte the learning of LLM. Besides, we use fine-grained visual tokens $E^\text{fine}$ ($64$ tokens per frmae) for image QA and current navigation observation, while use coarse visula tokens $E^\text{coarse}$ ($4$ tokens per frame) for video QA navigation histroy. More detilas please refer to Appendix~\addref{}.
+
+
+
+
+
+
+\textbf{Trajectory prediction.} For the navigation task, given the predicted action hidden state  $E^\text{A}_T$ from the forward pass of the LLM, we apply a plannning model $\mathcal{A}_\theta$ (implemented as a three-layer MLP) to extract the trajectory information ${\tau}_T$. Note that the original trajectory may range from a few meters (indoor navigation) to tens of meters (autonomous driving and drones). In this case, directly predicting the raw trajectory could lead to divergence in the waypoint distribution. Therefore, following previous methods~\cite{shah2023gnm}, we normalize the waypoints of trajectories to a distribution of $[-1, 1]$ using a task-specific scaling factor $\alpha_\text{task}$. Here, we use three different scaling factors for indoor navigation, UAVs, and cars, as shown in Appendix~\ref{appendix:action}. We can formulate the trajectory prediction as follows:
+\begin{equation}
+\label{eq:action_model}
+\tau_T = \{\mathbf{a}_1,...,\mathbf{a}_M\}_T = \alpha_\text{task} \cdot \mathcal{A}_\theta(E^\text{A}_T),
+\end{equation}
+where $M$ is set to $8$, and the normalized trajectory is rescaled to absolute values by multiplying by $\alpha_\text{task}$. The trajectory loss is computed using the mean squared error (MSE) $L_\text{nav} = \text{MSE}(\tau^\text{idx},\tau^\text{idx}_\text{gt})$, there idx denotes the valid action indices. For wheeled robots/car embodiments, $\mathbf{a}^{\text{idx}} = (x, y, \theta)$; for UAVs, $\mathbf{a}^{\text{idx}} = (x, y, z, \theta)$. For the question-answering task, we employ the cross-entropy loss $L_\text{QA}$ under a next-token-prediction supervision framework. Given a batch containing both navigation and QA samples, the total loss is defined as $L = \beta L_\text{nav} + L_\text{QA}$. Here, $\beta$ is a constant scaling factor (set to 10) used to amplify the navigation loss, which tends to be numerically small since it is derived from mean squared error.
+
+
+
+
+
+

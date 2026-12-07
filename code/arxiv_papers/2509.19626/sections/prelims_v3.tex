@@ -1,0 +1,39 @@
+\section{Preliminaries and Problem Statement} 
+\subsection{Optimal Transport}
+\label{sec:ot}
+
+\textbf{Optimal Transport for Domain Adaptation.}
+Optimal Transport (OT) offers a principled framework for comparing probability distributions by considering the geometry of their sample spaces. Given two distributions, $\mu_S$ (source) and $\mu_T$ (target), over a common metric space $\mathcal{X}$, and a cost function $\mathcal{C}(x^S, x^T)$ measuring the effort to move mass from $x^S \in \mathcal{X}$ to $x^T \in \mathcal{X}$, OT finds a probabilistic coupling $\gamma \in \mathcal{P}(\mathcal{X} \times \mathcal{X})$ that minimizes the expected transport cost:
+\[
+\gamma^* = \arg\min_{\gamma \in \Pi(\mu_S, \mu_T)} \mathbb{E}_{(x^S, x^T) \sim \gamma} [\mathcal{C}(x^S, x^T)],
+\]
+where $\Pi(\mu_S, \mu_T)$ is the set of all joint distributions whose marginals are $\mu_S$ and $\mu_T$. For discrete empirical distributions from $N_S$ source samples $\{x^S_i\}$ and $N_T$ target samples $\{x^T_j\}$, the cost matrix is $C_{ij} = \mathcal{C}(x^S_i, x^T_j)$, and the total cost is $\langle \gamma, C \rangle_F = \sum_{i,j} \gamma_{ij} C_{ij}$.
+
+\textbf{Differentiable Optimal Transport as a Loss Function.}
+When used as a cost function to align representations, the standard OT problem is often regularized. The Sinkhorn algorithm~\cite{cuturi2013sinkhorndistanceslightspeedcomputation} introduces an entropic regularization term to the OT objective, yielding a differentiable approximation $T^*_\epsilon$ to the optimal transport plan:
+\[
+T^*_\epsilon = \arg\min_{T \in \Pi(\mu_S, \mu_T)} \mathbb{E}_{(x^S, x^T) \sim T} [\mathcal{C}(x^S, x^T)] - \epsilon H(T),
+\]
+where $\epsilon > 0$ is the regularization strength and $H(T)$ is the entropy of the coupling. This regularization makes the problem strictly convex and efficiently solvable. The resulting regularized optimal transport cost, $\sum_{i,j} (T^*_\epsilon)_{ij} C_{ij}$, is differentiable with respect to the cost matrix $C$. This allows OT to serve as a loss function within deep learning frameworks, enabling the learning of feature encoders that map inputs to a space $\mathcal{X}$ where their distributions are aligned by minimizing this transport cost.
+
+\subsection{Human and Robot Data Sources}
+
+We consider egocentric human data ($\mathcal{D}_H$) and teleoperated robot data ($\mathcal{D}_R$). $\mathcal{D}_H = \{ (o^H_t, a^H_t) \}_{t=1}^{N_H}$ consists of $N_H$ egocentric human demonstrations, where $o^H_t \in \mathcal{O}^H$ are observations from wearable sensors (e.g., head-mounted cameras) and $a^H_t \in \mathcal{A}$ are human actions in a common action space (e.g., robot end-effector and human hand poses). This data is abundant and captures natural, diverse behaviors. Conversely, $\mathcal{D}_R = \{ (o^R_t, a^R_t) \}_{t=1}^{N_R}$ comprises $N_R$ robot experiences, typically from teleoperation, with $o^R_t \in \mathcal{O}^R$ being robot sensor observations (e.g., ego-centric/wrist cameras, joint states) and $a^R_t \in \mathcal{A}$ the robot actions. This data is often scarce. We describe how each data source is captured and processed in more detail in Sec.~\ref{ssec:detail}. We assume actions are in trajectory chunks, which is shown to improve prediction temporal consistency of the trained policies ~\cite{zhao2023learning, chi2024diffusionpolicy}.
+
+\subsection{Cross-Embodiment Imitation Learning: Challenges and Objectives}
+\label{sec:CEchallenges}
+
+Our primary goal is to effectively learn from both limited robot demonstrations ($D_R$) and more abundant, diverse egocentric human demonstrations ($D_H$). We train a feature encoder $f_\phi: \mathcal{O}^H \cup \mathcal{O}^R \rightarrow \mathcal{Z}$ to project observations from both human ($\mathcal{O}^H$) and robot ($\mathcal{O}^R$) into the shared latent space $\mathcal{Z}$. We jointly train a policy $\pi_\theta$ that maps these learned latent representations $z \in \mathcal{Z}$ to actions $a \in \mathcal{A}$.
+
+\textbf{Cross-Embodiment Co-Training.} A popular approach~\cite{kareer2024egomimicscalingimitationlearning,qiu2025-humanpolicy} involves training the policy end-to-end using a standard Behavior Cloning (BC) loss on the aggregated dataset:
+\[
+\mathcal{L}_{\text{BC-cotrain}}(\phi, \theta) = \mathbb{E}_{(o,a) \sim D_H \cup D_R} [\mathcal{L_{\text{BC}}}(\pi_\theta(f_\phi(o)), a)],
+\] To effectively learn from both data sources, a critical assumption is that a shared latent space $\mathcal{Z}$ would naturally emerge where the mapping from latent states to actions is domain-invariant, resulting in $P_R(a | f_\phi(o_R)) \approx P_H(a | f_\phi(o_H))$ for observations $o_R$ and $o_H$ from aligned underlying states.
+
+\textbf{Challenge: Observation Covariate Shift.} However, we argue that, without explicit mitigation, the induced marginal distributions over these latents, $\mu_H = P(f_\phi(\mathcal{O}^H))$ and $\mu_R = P(f_\phi(\mathcal{O}^R))$, will exhibit a significant \emph{covariate shift} ($\mu_H \neq \mu_R$). This shift arises from inherent domain gaps in observations (e.g., differing visual appearances, viewpoints, sensor modalities like robot wrist cameras absent in human setups) and embodiment kinematics. We also empirically show that such co-trained representations often form disjoint latent clusters (Sec.~\ref{ssec:exp:real_result}). This covariate shift in the marginal latent distributions undermines the foundational assumption of consistent conditional action distributions across domains, thereby limiting effective knowledge transfer from human to robot.
+
+
+
+\textbf{Goal: Generalizable Cross-Embodiment Transfer.}
+This motivates our method that aims at \emph{joint domain adaptation} (Sec.~\ref{ssec:joint}), where we explicitly seek to align the latent representations from human and robot data while preserving action-relevant information. Successfully addressing this latent misalignment should enable two crucial levels of generalization: First, for tasks present in both $\mathcal{D}_H$ and $\mathcal{D}_R$, the system must achieve \textbf{observation generalization}. This involves effectively bridging visual and sensor gaps, which include appearance changes that do not affect behaviour. Second, and more ambitiously, the system should enable \textbf{behavior generalization} \textit{(Beh. Gen.)} allowing the robot to perform tasks or handle novel situations (e.g. task variations) observed \emph{only} in $\mathcal{D}_H$. This requires the learned encoder $f_\phi$ to generalize beyond scenarios with paired human and robot data which require motion information to be transferred, such as spatial variations in goal pose.
+

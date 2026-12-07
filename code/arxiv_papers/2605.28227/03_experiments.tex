@@ -1,0 +1,59 @@
+\section{New Approaches to Speech\newline Translation Evaluation}\label{sec:experiments}
+
+Having established that existing metrics are not sensitive to speech-specific phenomena, we investigate whether this limitation is architectural. We train SpeechCOMET, an adaptation of COMETKiwi with a speech encoder, and evaluate a state-of-the-art SpeechLLM as a judge to test whether either approach can capture speech-specific phenomena. 
+
+\subsection{SpeechCOMET}
+\paragraph{Architecture.}
+Reference-free text-based QE models \citep{rei-etal-2022-comet} encode the source sentence and the hypothesis separately using a shared multilingual encoder, and feed
+their representations into an MLP estimator. Concretely, let $\mathbf{s}_t \in \mathbb{R}^d$ and $\mathbf{h}_t \in \mathbb{R}^d$ denote the pooled source and hypothesis embeddings, respectively. The estimator receives the concatenation of four interaction features:
+\begin{equation}
+    \mathbf{e} = \bigl[\mathbf{h}_t;\, \mathbf{s}_t;\,
+                       |\mathbf{h}_t - \mathbf{s}_t|;\,
+                       \mathbf{h}_t \odot \mathbf{s}_t \bigr] \in \mathbb{R}^{4d},\label{eq:4way}
+\end{equation}
+and produces a scalar quality score $\hat{y} = \text{MLP}(\mathbf{e})$, where the MLP is a two-layer feed-forward network with Tanh activations.
+
+
+In SpeechCOMET, we replace the text source encoder with a speech representation $\mathbf{s}_a \in \mathbb{R}^d$ that is projected to match the text encoder dimension $d$ via a learned linear layer. The hypothesis is still encoded by a text encoder, and the same four-way interaction is applied.
+% \begin{equation}
+%     \mathbf{e} = \bigl[\mathbf{h}_t;\, \mathbf{s}_a;\,
+%                        |\mathbf{h}_t - \mathbf{s}_a|;\,
+%                        \mathbf{h}_t \odot \mathbf{s}_a \bigr] \in \mathbb{R}^{4d}.
+% \end{equation}
+Two alternative fusion strategies are described and 
+evaluated in \cref{app:harris_fusion}. They perform worse than the four-way interaction.
+
+
+We further extend SpeechCOMET to take \emph{both} the source speech and source text as input. The two source representations are fused into a single embedding
+$\mathbf{s} = f(\mathbf{s}_t, \mathbf{s}_a)$, where $f$ is one of three strategies: element-wise average, element-wise sum, or a learned linear projection applied to their concatenation $[\mathbf{s}_t;\, \mathbf{s}_a] \in \mathbb{R}^{2d}$. The fused embedding $\mathbf{s}$ then replaces $\mathbf{s}_t$ in \cref{eq:4way}.
+
+
+\paragraph{Speech and Text Embedding Models.}
+We encode the hypothesis text using \hfmodel{FacebookAI/XLM-RoBERTa-base}~\citep{roberta-base-2019}, a multilingual transformer model, choosing the base model over the larger InfoXLM-large~\citep{chi-etal-2021-infoxlm} used by COMETKiwi~\citep{rei-etal-2022-comet} for efficiency. To enable a direct comparison at equal encoder capacity, we additionally train our best model with InfoXLM-large (SpeechCOMET$^{\text{XL}}$). We also train a text-only baseline using the smaller encoder to isolate the contribution of speech input.
+
+For source speech, we investigate two encoders. SONAR~\citep{Duquenne:2023:sonar_arxiv} is a multilingual speech encoder that produces fixed-size sentence-level embeddings.
+\hfmodel{openai/whisper-large-v3}~\citep{pmlr-v202-radford23a} outputs a variable-length sequence of frame-level representations. For the latter, we use only the encoder component and evaluate two aggregation strategies: average pooling and attention-based pooling over the encoder output.
+
+\paragraph{Training Details.}
+For both speech encoders, we experiment with frozen and fine-tuned variants. For SONAR, we partially fine-tune by freezing the bottom four transformer layers and updating the remainder, motivated by probing studies showing that phonetic information is concentrated in the middle to upper-middle layers~\citep{which_sonar_layers_1, which_sonar_layers_2}. For Whisper, full fine-tuning is memory-prohibitive, so we instead use LoRA~\citep{lora-hu-2021} while keeping the base weights frozen. We train on a single NVIDIA A100-SXM4-40GB GPU. Hyperparameters are listed in Table~\ref{tab:speechcomet-hyperparams}.
+
+
+
+\paragraph{Data.}
+All models are trained on source-hypothesis pairs annotated with human direct assessment scores, where the source is either text or speech depending on the model variant.
+The \hfdata{maikezu/IWSLT2026-metrics-shared-train-dev} dataset \citep{adelani-etal-2026-iwslt} provides paired source speech and source text alongside human quality scores, comprising 229 hours of audio across 33{,}721 samples. 
+As the IWSLT training set is relatively small, we investigate whether augmenting with text-quality-score pairs from \hfdata{zouharvi/WMT-human-all} dataset~\citep{kocmi-etal-2025-findings} improves performance. The two sets differ in domain, as WMT covers text translation with gold segmentation, while IWSLT covers speech translation with automatic segmentation. WMT provides only the source text, so we synthesise speech for the 490{,}943 WMT samples using \hfmodel{hexgrad/Kokoro-82M} TTS to obtain 1{,}114 hours of paired audio-quality-score examples. Language pairs and further dataset details are provided in \cref{app:data}.
+We continue to evaluate all models on the test sets described in \cref{subsec:test_data}.
+
+\input{tables/speech_comet_results}
+
+\paragraph{Model Variants.}
+We train the following model variants. \textit{Text models} are trained on two datasets: WMT direct assessment data, which provides a large amount of training signal, and the IWSLT dataset using source texts. The latter enables a fair comparison with speech models, which are trained on IWSLT only. \textit{Speech models} use source speech encoded by SONAR or Whisper and are trained in frozen and fine-tuned encoder variants. \textit{Speech+text models} take both modalities as input and are trained with three fusion strategies (average, sum, projection). We additionally train speech+text models initialised from a text checkpoint, to investigate whether a strong text initialisation benefits multimodal models. Finally, we train \textit{TTS-augmented models} on WMT data with synthesised speech, as well as combined IWSLT+WMT-TTS variants, to study the effect of training data size and domain on speech model quality.
+
+\subsection{SpeechLLM as Judge}
+As a second approach we evaluate \hfmodel{Qwen/Qwen2.5-Omni-7B}~\citep{xu2025qwen25omnitechnicalreport}, a multimodal large language model capable of processing text, audio, and both modalities simultaneously, as a zero-shot and fine-tuned quality estimator. Unlike SpeechCOMET, which is trained specifically for QE, the LLM is prompted to produce a scalar quality score directly, without task-specific architectural adaptations.
+
+We evaluate three input modalities, text only, speech only, and speech+text, mirroring the SpeechCOMET setup. In the \textit{zero-shot} setting, the model is prompted with each modality using a standard QE prompt as well as two task-specific prompt variants for MuST-SHE and ContraProST (see Figure~\ref{fig:speechllm_prompts}). In the \textit{fine-tuned} setting, we train one model per modality using LoRA adapters on the IWSLT dataset described earlier. Fine-tuning and inference are performed on a single NVIDIA A100-SXM4-40GB GPU. Hyperparameters and prompts are listed in \cref{app:speechllm}.
+
+
+

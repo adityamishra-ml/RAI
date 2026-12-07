@@ -1,0 +1,90 @@
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Implementation Details}
+\label{sec:impl}
+
+\paragraph{Panoramic projection.} We sample $K{=}32$ frames per scene at evenly spaced timestamps along the video. The scene center is set to the annotated agent position for SQA3D and to the queried camera pose for SPBench single-image queries, and to the centroid of all camera positions otherwise. Training is run at $320{\times}240$ input resolution across all data sources. At evaluation we use $320{\times}240$ for SQA3D, where raising it gave no aggregate gain, and $640{\times}480$ for VSI-Bench and SPBench, where explicit numeric-measurement queries benefit from higher input resolution. For ScanNet scenes we crop 3\% from each image edge (with intrinsics adjusted) to avoid spurious lifted points outside the scene.  We use ground-truth depth and ground-truth camera poses whenever the dataset provides them, and fall back to estimates from a feed-forward reconstruction model on the small subset of scenes where the released ground-truth pose track is corrupted. During training only, we randomize the panorama's location and orientation per sample by drawing the scene center from the available camera positions and rotating the forward axis by a uniform random yaw.
+
+\paragraph{Training.} We build on Qwen3-VL-8B~\cite{qwen3vl}, a vision-language model with a ViT-based vision encoder and a 3D RoPE position encoding scheme with temporal, height, and width dimensions. Training proceeds in two stages on 8 A6000 GPUs, with LoRA adapters targeting the attention and MLP projections of the language model. Stage~1 trains on the spatial pretraining curriculum with LoRA rank $r{=}256$ ($\alpha{=}512$, dropout 0.05), effective batch 16, learning rate $2{\times}10^{-5}$ with cosine schedule and 3\% warmup. The 3D position embedding trains jointly at $50{\times}$ the base learning rate. In stage~1 it is rescaled in every forward pass to half the mean norm of the visual features, so it learns direction but not magnitude. Stage~2 starts with its gate set to that same scale and then learns the scale freely. During stage~1 we cap the placed-object patch count at 200 per sample, distributed uniformly across the placed boxes with a floor of 8 patches per box to retain shape, which keeps stage~1 fast while leaving the geometry signal intact. Samples also carry 6--12 unreferenced distractor boxes, so a placement must be identified by its inline patch rather than as the only object on the canvas (\Cref{app:curriculum}). The stage-2 LoRA uses $r{=}64$, $\alpha{=}128$, dropout 0.05, and trains for 10k steps with effective batch 32 at the same learning rate, schedule, and warmup. Stage-2 training data is a weighted mixture of VLM-3R-VSIBench~\cite{vlm3r}, SQA3D~\cite{sqa3d}, and ViCA~\cite{vica}, mixed at approximately 70/15/15 by sampling weight.
+
+\subsection{Evaluations}
+\label{sec:sota}
+
+We evaluate on three benchmarks: SQA3D~\cite{sqa3d} (situated question answering), VSI-Bench~\cite{vsibench} (eight spatial subtasks split between numerical and multiple-choice), and SPBench~\cite{spbench} (single-image and multi-view spatial reasoning, evaluated zero-shot).
+
+\paragraph{RGB-predicted geometry.}
+Without retraining, replacing ground-truth geometry with depth, poses, and intrinsics predicted from the evaluation RGB frames by Depth Anything~3~\cite{depthanything3} gives 64.9 on SQA3D, 70.0 on VSI-Bench, and 71.3 on SPBench, compared with 65.3, 71.3, and 72.1 using ground-truth geometry. The complete inference-only protocol and limitations are in \Cref{app:predicted_geometry}.
+
+\paragraph{Spatial question answering.}
+
+\Cref{tab:sqa3d} reports results on SQA3D, comparing our method against point-cloud-based 3D VLMs and video-input approaches. We achieve the best overall accuracy. We obtain the best results on the question types that most directly test situated reasoning (\emph{Which}, \emph{Can}, \emph{Others}), with the largest margin on \emph{Which}. The large \emph{Which} margin tracks the canvas-origin ablation (\Cref{tab:sqa3d_pose}): agent-pose centering drives most of it, and \emph{Which} is the most viewpoint-dependent question type. The remaining gap concentrates on \emph{Is} (yes/no questions, where textual priors carry most of the signal) and \emph{How} (predominantly counting, a capability the base 2D VLM is already heavily pretrained on).
+
+\input{tables/sqa3d}
+
+\Cref{tab:spbench} presents zero-shot results on SPBench, where every method is evaluated without SPBench training data. We top the leaderboard, with the largest gain concentrated on multi-view MCQ, consistent with the intuition that a single panoramic canvas gives multi-view questions a unified frame of reference rather than forcing the VLM to stitch several independent views. We also top the single-image split on average accuracy.
+
+\input{tables/spbench}
+
+\Cref{tab:vsibench} shows results on VSI-Bench, where we again come out on top, with the largest margin on route planning, the subtask that most directly exercises multi-step reasoning over a unified panoramic canvas. We also lead on absolute distance, relative distance, and room size, and finish second on relative direction.
+
+\input{tables/vsibench}
+
+\subsection{Ablation Studies}
+\label{sec:ablations}
+
+% ── Ablation table ─────────────────────────────────────────────────────────
+\begin{table*}[t]
+    \centering
+    \small
+    \caption{\textbf{Ablation study} on VSI-Bench. Each row lists the components present in that variant. The full model uses panoramic reprojection, 3D position encoding, and stage-1 spatial pretraining, while the bottom row is the base VLM with multi-view input and none of these components. All variants are LoRA-finetuned with matched training settings. Best results per column in \textbf{bold}, second best \underline{underlined}.}
+    \setlength{\tabcolsep}{4pt}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{l c cccc cccc}
+        \toprule
+        \multirow{2}{*}{Configuration} & \multirow{2}{*}{Avg.} & \multicolumn{4}{c}{Numerical Question} & \multicolumn{4}{c}{Multiple-Choice Question} \\
+        \cmidrule(lr){3-6} \cmidrule(lr){7-10}
+        & & Obj.Cnt. & Abs.Dist. & Obj.Size & Room Size & Rel.Dist. & Rel.Dir. & Route & App.Order \\
+        \midrule
+        \rowcolor{gray!10}
+        Full model (ours)                  & \textbf{71.3} & 68.9 & \textbf{62.3} & 75.1 & \textbf{76.8} & \underline{73.1} & 88.0 & \underline{60.8} & \textbf{65.7} \\
+        Full w/o 3D PE                     & \underline{70.4} & \underline{69.3} & \underline{58.1} & 76.1 & 71.3 & 70.3 & \underline{88.6} & \textbf{66.0} & \underline{63.8} \\
+        Panorama + 3D PE                   & 68.5 & 68.3 & 56.6 & \textbf{76.9} & \underline{74.1} & \textbf{73.2} & \textbf{91.6} & 45.4 & 61.3 \\
+        Panorama only                      & 65.3 & 68.8 & 54.8 & \underline{76.8} & 56.9 & 71.6 & 87.4 & 45.3 & 60.4 \\
+        Base VLM (multi-view)              & 65.5 & \textbf{72.5} & 53.2 & 75.8 & 68.6 & 68.9 & 77.4 & 43.9 & 63.4 \\
+        \bottomrule
+    \end{tabular}%
+    }
+    \label{tab:ablation}
+\end{table*}
+
+\paragraph{Component ablation.} In \Cref{tab:ablation} we ablate the key components of our method on VSI-Bench. To match the total LoRA capacity of the two-stage full model (stage~1 $r{=}256$ merged into the base, stage~2 $r{=}64$), the single-stage ablation variants are trained with $r{=}256$ ($\alpha{=}512$). Without the spatial pretraining stage we observe a large drop on the route task, confirming the value of the curriculum for this capability. We also perform better on the tasks that require estimating metric quantities, with the exception of object size, which relies much more heavily on text priors. Removing the positional encoding produces a large additional drop on the room size task, while the other metric questions stay relatively stable as the model can still infer sizes and distances from the scene's appearance. Removing only the 3D position embedding from the full model isolates the same effect with the curriculum intact: the drop is concentrated on the metric subtasks, while angular and categorical subtasks are unaffected, consistent with the 3D position embedding acting as a metric-scale auxiliary channel on top of the panoramic canvas. We also see how much the unified panoramic representation contributes compared to passing the images straight: tasks that require relating objects across different parts of the scene perform notably better with our method, with the largest improvement on relative direction. The exception is object counting, where the base VLM retains a small lead. We attribute this to the rearrangement itself, which moves the input away from the image layout the backbone was pretrained on. Counting depends less on spatial understanding than on how many tokens show the queried object and how concentrated they are~\cite{zhang2018counting}, so the better spatial representation does not recover this cost (\Cref{app:representation_controls}).
+
+\paragraph{Canvas origin.} We evaluate the same checkpoint on SQA3D under four canvas origin strategies (\Cref{tab:sqa3d_pose}). Using the agent's pose increases the results noticeably on most tasks, except on the \emph{Is} and \emph{How} categories, which are generally viewpoint agnostic. The random-camera origin is sampled from the raw camera positions used to construct the canvas and therefore remains inside the observed space. Only the outside-scene condition places the origin outside the room. Other camera placement strategies generally do not greatly influence the results, except for the outside-scene origin where the results drop consistently across the tasks.
+
+\begin{table}[t]
+    \centering
+    \small
+    \caption{\textbf{Canvas origin ablation on SQA3D.}
+    Same checkpoint evaluated under four canvas origin strategies. \emph{Agent pose} tracks the agent's position and heading. The other three fix forward to world $+X$ with origins at the scene centroid, a raw camera position inside the observed space, or outside the scene.
+    Per-question-type columns report strict EM@1.
+    Best per column in \textbf{bold}, second best \underline{underlined}.
+    }
+    \setlength{\tabcolsep}{5pt}
+    \resizebox{0.8\textwidth}{!}{%
+    \begin{tabular}{l cccccc cc}
+        \toprule
+        \multirow{2}{*}{Canvas origin} & \multicolumn{6}{c}{Per Question Type} & \multirow{2}{*}{EM@1} & \multirow{2}{*}{EM@R1} \\
+        \cmidrule(lr){2-7}
+        & What & Is & How & Can & Which & Others & & \\
+        \midrule
+        \rowcolor{gray!10}
+        Agent pose      & \textbf{56.6} & \textbf{74.7} & \underline{60.2} & \textbf{75.4} & \textbf{72.6} & \textbf{65.7} & \textbf{65.3} & \textbf{68.4} \\
+        Scene center    & 54.6 & 74.2 & 59.8 & \underline{68.9} & \underline{56.7} & \underline{58.9} & 61.2 & 64.3 \\
+        Random camera   & \underline{54.8} & \underline{74.4} & \textbf{61.3} & \underline{68.9} & 55.6 & \underline{58.9} & \underline{61.4} & \underline{64.6} \\
+        Outside scene   & 54.0 & 73.6 & 60.0 & 68.3 & 51.3 & 55.7 & 59.8 & 62.7 \\
+        \bottomrule
+    \end{tabular}%
+    }
+    \label{tab:sqa3d_pose}
+\end{table}

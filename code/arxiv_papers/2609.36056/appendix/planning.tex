@@ -1,0 +1,254 @@
+\section{Energy-aware path planning via RRT initialization and continuous trajectory optimization}
+\label{sec:planning_method}
+
+This section provides the full optimization problem used by the planner
+\(\mathcal{P}\) in Eq.~\eqref{eq:geometry_wind_planning_map}. Given a planning
+wind field \(\bm{w}_p\), a start location \(\bm{x}_s\), a goal location
+\(\bm{x}_g\), and the city geometry \(\mathcal{G}\), the planner returns a
+collision-free, dynamically feasible trajectory that minimizes the energy
+functional \(E(\tau;\bm{w}_p)\). In GeoWind2Plan,
+\(\bm{w}_p=\widehat{\bm{w}}_{\mathrm{local}}\); in the CFD-reference planner,
+\(\bm{w}_p=\bm{w}_{\mathrm{CFD}}\); in the profile baseline, \(\bm{w}_p\) is
+the height-only profile wind; and in the wind-agnostic baseline,
+\(\bm{w}_p\equiv\bm{0}\).
+
+The optimization landscape is nonlinear and nonconvex because the power model
+depends on local air-relative velocity, the obstacle constraints depend on the
+signed distance field, and different feasible corridors may have different wind
+exposure. We therefore use a two-stage procedure: RRT first generates diverse
+collision-free warm starts, and each warm start is then refined by continuous
+trajectory optimization.
+
+\subsection{Environment representation and inputs}
+
+The city geometry is represented by the occupancy field \(\mathcal{G}\) and a
+signed distance field \(\mathrm{SDF}_{\mathcal{G}}\). We use the convention
+that \(\mathrm{SDF}_{\mathcal{G}}(\bm{x})>0\) in free space,
+\(\mathrm{SDF}_{\mathcal{G}}(\bm{x})=0\) on building surfaces, and
+\(\mathrm{SDF}_{\mathcal{G}}(\bm{x})<0\) inside buildings. This sign convention
+allows clearance constraints to be written as
+\(\mathrm{SDF}_{\mathcal{G}}(\bm{x})\ge d_{\mathrm{clr}}\), where
+\(d_{\mathrm{clr}}>0\) is the required clearance margin.
+
+The feasible flight workspace is
+\begin{equation}
+    \Omega_{\mathrm{fly}}
+    =
+    \left\{
+    \bm{x}\in\Omega:
+    \mathcal{G}(\bm{x})=0,\;
+    z_{\min}\le z \le z_{\max}
+    \right\},
+    \label{eq:app_flight_workspace_planning}
+\end{equation}
+with \(z_{\min}\) and \(z_{\max}\) set by the flight envelope. The planner
+receives \((\bm{x}_s,\bm{x}_g,\mathcal{G},\mathrm{SDF}_{\mathcal{G}},\bm{w}_p)\)
+and returns a trajectory \(\tau\) connecting \(\bm{x}_s\) to \(\bm{x}_g\).
+
+\subsection{Feasible path initialization with RRT}
+\label{sec:planning_method_stage1_rrt}
+
+The first stage generates collision-free geometric paths using RRT in the 3D
+free space. Starting from \(\bm{x}_s\), the RRT repeatedly samples a point in
+\(\Omega_{\mathrm{fly}}\), connects it to the nearest existing tree node by a
+short extension, and accepts the edge only if all checked points along the edge
+satisfy the clearance constraint. In implementation, the extension length is
+adapted using the local SDF value: larger steps are used in open regions, and
+smaller steps are used near buildings.
+
+The RRT terminates when it reaches a goal neighborhood around \(\bm{x}_g\),
+returning a piecewise-linear waypoint sequence. Because RRT is stochastic, we
+run it multiple times to obtain warm starts with different spatial layouts and
+homotopy classes. These initial paths are collision-free at the checking
+resolution but are not energy-optimal and do not explicitly enforce dynamic
+limits. They are used only as feasible initializations for the continuous
+optimization stage.
+
+\subsection{Continuous trajectory optimization}
+\label{sec:planning_method_stage2}
+
+Each RRT path is resampled into \(N\) trajectory nodes. The optimization
+variables are
+\begin{equation}
+    \mathcal{Z}
+    =
+    \left\{
+    \bm{x}_i,\bm{v}_i,\bm{a}_i
+    \right\}_{i=0}^{N-1}
+    \cup
+    \{\Delta t\},
+    \label{eq:app_planning_variables}
+\end{equation}
+where \(\bm{x}_i\), \(\bm{v}_i\), and \(\bm{a}_i\) are position,
+ground-relative velocity, and acceleration, and \(\Delta t\) is a uniform time
+step. The planning wind field enters through
+\begin{equation}
+    \bm{v}_{a,i}
+    =
+    \bm{v}_i-\bm{w}_p(\bm{x}_i),
+    \label{eq:app_planning_air_velocity}
+\end{equation}
+which determines drag, thrust, and nodal power as defined in
+Section~\ref{sec:energy_model}.
+
+\paragraph{Objective.}
+For a given planning wind field \(\bm{w}_p\), the continuous refinement solves
+\begin{equation}
+    \min_{\mathcal{Z}}
+    E(\tau(\mathcal{Z});\bm{w}_p)
+    =
+    \min_{\mathcal{Z}}
+    \sum_{i=0}^{N-2}
+    \frac{1}{2}
+    \left(P_i+P_{i+1}\right)\Delta t,
+    \label{eq:app_planning_objective}
+\end{equation}
+where \(P_i=P(\bm{x}_i,\bm{v}_i,\bm{a}_i,\bm{w}_p(\bm{x}_i))\) is computed
+using the energy model in Section~\ref{sec:energy_model}.
+
+\paragraph{Boundary conditions.}
+The trajectory endpoints are fixed:
+\begin{equation}
+    \bm{x}_0=\bm{x}_s,
+    \qquad
+    \bm{x}_{N-1}=\bm{x}_g .
+    \label{eq:app_planning_boundary}
+\end{equation}
+Endpoint velocities and accelerations are left free but are subject to the same
+vehicle feasibility constraints as all other nodes, unless otherwise specified.
+
+\paragraph{Kinematic consistency.}
+We enforce trapezoidal collocation:
+\begin{align}
+    \bm{x}_{i+1}
+    &=
+    \bm{x}_i
+    +
+    \frac{1}{2}
+    \left(
+    \bm{v}_i+\bm{v}_{i+1}
+    \right)\Delta t,
+    \label{eq:app_planning_kinematics_x}
+    \\
+    \bm{v}_{i+1}
+    &=
+    \bm{v}_i
+    +
+    \frac{1}{2}
+    \left(
+    \bm{a}_i+\bm{a}_{i+1}
+    \right)\Delta t,
+    \label{eq:app_planning_kinematics_v}
+\end{align}
+for \(i=0,\ldots,N-2\).
+
+\paragraph{Obstacle clearance.}
+Node-wise clearance is enforced by
+\begin{equation}
+    \mathrm{SDF}_{\mathcal{G}}(\bm{x}_i)
+    \ge
+    d_{\mathrm{clr}},
+    \qquad
+    i=0,\ldots,N-1.
+    \label{eq:app_planning_sdf_nodes}
+\end{equation}
+To avoid cutting through obstacles between adjacent nodes, we also check
+intermediate samples on each segment. For
+\(\revo{\lambda_k}\in(0,1)\), define
+\begin{equation}
+    \bm{x}_{i,k}
+    =
+    (1-\revo{\lambda_k})\bm{x}_i
+    +
+    \revo{\lambda_k}\bm{x}_{i+1}.
+    \label{eq:app_planning_segment_samples}
+\end{equation}
+We impose
+\begin{equation}
+    \mathrm{SDF}_{\mathcal{G}}(\bm{x}_{i,k})
+    \ge
+    d_{\mathrm{clr}},
+    \qquad
+    i=0,\ldots,N-2,\quad
+    k=1,\ldots,K_{\mathrm{seg}}.
+    \label{eq:app_planning_sdf_segments}
+\end{equation}
+\rev{We use $d_{\mathrm{clr}}=10\,\mathrm{m}$ in all experiments. All trajectory nodes and segment samples therefore stay at least $10\,\mathrm{m}$ from building surfaces as a geometric safety margin.}
+
+\paragraph{Workspace and altitude bounds.}
+All nodes must remain in the valid map bounds and flight envelope:
+\begin{equation}
+    \bm{x}_i\in\Omega_{\mathrm{fly}},
+    \qquad
+    i=0,\ldots,N-1.
+    \label{eq:app_planning_workspace}
+\end{equation}
+In implementation, this is imposed using box bounds on horizontal coordinates
+and altitude, together with the SDF clearance constraints above.
+
+\paragraph{Vehicle feasibility.}
+The optimized trajectory must satisfy pointwise bounds on airspeed,
+acceleration, and thrust:
+\begin{equation}
+    \|\bm{v}_i-\bm{w}_p(\bm{x}_i)\|_2
+    \le
+    v_{\max},
+    \qquad
+    \|\bm{a}_i\|_2
+    \le
+    a_{\max},
+    \qquad
+    \|\bm{T}_i\|_2
+    \le
+    T_{\max},
+    \label{eq:app_planning_dynamic_limits}
+\end{equation}
+for \(i=0,\ldots,N-1\). The thrust \(\bm{T}_i\) is computed from
+Eq.~\eqref{eq:app_thrust_vector}. We also bound the time step,
+\begin{equation}
+    \Delta t_{\min}
+    \le
+    \Delta t
+    \le
+    \Delta t_{\max},
+    \label{eq:app_planning_time_bounds}
+\end{equation}
+to avoid degenerate timing solutions and to keep trajectories within the
+intended operating regime.
+
+\subsection{Numerical solution and candidate selection}
+
+The resulting problem is a nonlinear program \rev{(NLP)} with nonlinear wind-coupled power
+terms and nonlinear SDF constraints. We solve the NLP with an interior-point
+optimizer for each RRT warm start. Let
+\(\{\tau^{(\revo{\ell})}\}_{\revo{\ell}=1}^{R}\) be the optimized trajectories produced from
+\(R\) RRT initializations. The planner selects the candidate with the lowest
+planning energy:
+\begin{equation}
+    \tau^\star
+    =
+    \arg\min_{\tau^{(\revo{\ell})},\,\revo{\ell}=1,\ldots,R}
+    E(\tau^{(\revo{\ell})};\bm{w}_p).
+    \label{eq:app_candidate_selection}
+\end{equation}
+
+In the experiments, all methods use the same RRT initialization procedure, the
+same number of warm starts, the same vehicle limits, the same energy model, and
+the same optimizer. Only the planning wind field \(\bm{w}_p\) changes across
+methods. After planning, every selected trajectory is evaluated under
+\(\bm{w}_{\mathrm{CFD}}\):
+\begin{equation}
+    E_{\mathrm{CFD}}(\tau^\star)
+    =
+    E(\tau^\star;\bm{w}_{\mathrm{CFD}}).
+    \label{eq:app_cfd_evaluation}
+\end{equation}
+This protocol directly tests whether the wind information used during planning
+leads to lower energy in the high-fidelity CFD wind field.
+
+\subsection{Planning variants}
+\label{sec:planning_variants}
+
+All planning variants share the same RRT initialization, continuous trajectory optimizer, vehicle limits, obstacle constraints, and energy model. They differ only in the wind field \(\bm{w}_p\) supplied to the optimizer. GeoWind2Plan uses the task-local predicted 3D wind field, \(\bm{w}_p=\widehat{\bm{w}}_{\mathrm{local}}\). The CFD-reference planner uses the high-fidelity wind field, \(\bm{w}_p=\bm{w}_{\mathrm{CFD}}\), and serves only as a reference because CFD is not available at mission time. The profile-wind baseline uses a height-only field, \(\bm{w}_p=\bm{w}_{\mathrm{profile}}(z)\), which captures the average vertical wind profile but ignores building-induced horizontal variation. The wind-agnostic baseline sets \(\bm{w}_p\equiv\bm{0}\) during optimization.
+
+For fair comparison, every optimized trajectory is evaluated under \(\bm{w}_{\mathrm{CFD}}\). The reported energy therefore measures how useful each planning wind input is for producing a trajectory that performs well in the true building-resolved wind field.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-run_qwen.py -- Qwen3.5-27B on the compute-feasibility samples.
+qwen.py -- Qwen3.5-27B on the compute-feasibility samples.
 Same samples, prompt, parsing and output files as model.py (see oss_common.py).
 
 Backends
@@ -18,8 +18,8 @@ Thinking
   max output 32768 tokens.
 
 Usage
-  python run_qwen.py --from-annotations runs/gpt56/annotations.jsonl --limit 1                  # smoke test
-  python run_qwen.py --from-annotations runs/gpt56/annotations.jsonl --workers 32
+  python qwen.py --from-annotations runs/gpt56/annotations.jsonl --limit 1                  # smoke test
+  python qwen.py --from-annotations runs/gpt56/annotations.jsonl --workers 32
 Re-running resumes: samples already answered without error are skipped.
 """
 import os

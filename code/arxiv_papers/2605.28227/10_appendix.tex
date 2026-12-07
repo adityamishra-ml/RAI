@@ -1,0 +1,155 @@
+\section{Training Details}
+\subsection{SpeechCOMET}
+\label{app:speechcomet}
+
+
+\cref{tab:speechcomet-hyperparams} lists the hyperparameters used for all SpeechCOMET models.
+All models share the same optimizer and estimator architecture; the Whisper LoRA and SONAR fine-tuning settings apply only to the respective encoder variants.
+All models are trained on a single NVIDIA A100-SXM4-40GB GPU; speech models take approximately 30h to train, while text-only models require around 20h.
+
+\input{tables/hparams_speechcomet}
+\subsection{SpeechLLM Details}\label{app:speechllm}
+
+We evaluate \hfmodel{Qwen/Qwen2.5-Omni-7B} \citep{xu2025qwen25omnitechnicalreport} in
+both zero-shot and fine-tuned settings across three input modalities for the QE task: text, audio, and
+audio+text. For zero-shot evaluation we assess all three modalities of the unmodified base
+model. In addition to the standard QE prompt, we evaluate two task-specific prompt
+variants: a gender-aware prompt for MuST-SHE and a prosody-aware prompt for ContraProST.
+All prompts are shown in \cref{fig:speechllm_prompts}.
+
+For fine-tuning, we train one model per input modality using LlamaFactory~\citep{zheng2024llamafactory}
+with LoRA adapters~\citep{lora-hu-2021}. Fine-tuning and inference are performed on a
+single NVIDIA A100-SXM4-40GB GPU. Fine-tuning takes around 13 hours. Detailed hyperparameters are listed in
+\cref{tab:qwen-hyperparams}.
+
+
+\input{tables/hparams_speechllm}
+
+\input{figures/speechllm_prompts}
+
+\subsection{Training Data}\label{app:data}
+
+\paragraph{IWSLT training set.}
+The \hfmodel{maikezu/IWSLT2026-metrics-shared-train-dev} dataset combines three sources of human direct assessment annotations, all paired with source speech: IWSLT 2023~\citep{agrawal-etal-2023-findings}, where evaluators had access to one preceding and one following segment for context; and WMT 2024~\citep{kocmi-etal-2024-findings} and WMT 2025~\citep{kocmi-etal-2025-findings}, both evaluated on human-segmented audio. It covers 17 language pairs: en-ar, en-bho, en-cs, en-de, en-es, en-et, en-hi, en-is, en-it, en-ja, en-mas, en-ru, en-sr, en-uk, en-zh, cs-de, and cs-uk.
+
+\paragraph{WMT augmentation.}
+The \hfmodel{zouharvi/WMT-human-all} dataset aggregates human assessments from multiple WMT editions. We exclude the WMT 2024 and WMT 2025 subsets that overlap with the IWSLT training set. The remaining data covers text translation systems with gold sentence segmentation and 49 language pairs: bn-hi, cs-de, cs-en, cs-uk, de-cs, de-en, de-fr, en-ar, en-bho, en-cs, en-de, en-es, en-et, en-ha, en-hi, en-hr, en-is, en-it, en-iu, en-ja, en-kk, en-ko, en-liv, en-mas, en-pl, en-ru, en-sr, en-uk, en-zh, fi-en, fr-de, gu-en, ha-en, he-en, hi-bn, is-en, ja-en, ja-zh, kk-en, liv-en, lt-en, pl-en, ps-en, ru-en, sah-ru, uk-en, xh-zu, zh-en, and zu-xh.
+
+\input{tables/ablation_speech_text_speechcomet}
+\input{tables/contraprost_mustshe_speechllm}
+\paragraph{TTS synthesis.}
+Since WMT provides only source text, we synthesise speech using \hfmodel{hexgrad/Kokoro-82M} for eight languages (English, Japanese, Chinese, Spanish, French, Hindi, Italian, Portuguese) and \hfmodel{facebook/MMS-TTS} as a fallback for the remaining languages. Voice selection is deterministic per source segment. Identical source texts receive the same audio. The resulting dataset contains 1{,}114 hours.
+
+
+\section{Detailed Results}\label{app:results}
+\subsection{SpeechCOMET Fusion Strategies}\label{app:harris_fusion}
+\input{tables/harris_approaches}
+\input{tables/ablations_speechcomet}
+\cref{tab:harris_ablation} compares three strategies for fusing the SONAR audio embedding $\mathbf{s}_a$ with the translation representation $\mathbf{h}_t$ before the regression head. All variants use XLM-RoBERTa-base with SONAR audio input, fine-tuned on IWSLT.
+
+\paragraph{Four-way interaction.}
+Following the original COMET estimator design, the two representations are combined as $[\mathbf{h}_t;\, \mathbf{s}_a;\, \mathbf{h}_t \odot \mathbf{s}_a;\, |\mathbf{h}_t - \mathbf{s}_a|]$, with SONAR audio replacing the text source embedding. This is the architecture used for SpeechCOMET in the main experiments and achieves the best segment-level correlation among the variants.
+
+\paragraph{Additive.}
+Following the COMETKiwi unified-metric design, the audio embedding is added to the MT CLS representation before the regression head, collapsing both modalities into a  single vector without explicit interaction terms.
+
+
+\paragraph{Joint encoding.}
+The SONAR audio embedding is appended as a virtual token to the MT token embeddings before the XLM-R transformer layers, enabling full cross-attention between the audio  representation and every MT subword. The resulting CLS representation is fed directly to the regression head.
+Despite the richer interaction, this variant yields substantially lower segment-level correlation, suggesting that injecting a fixed-size audio embedding as a single token is difficult for the transformer to exploit effectively.
+
+\subsection{Training Strategies for SpeechCOMET}\label{app:training_strat}
+\cref{tab:tts_ablation} reports the full ablation over encoder fine-tuning and TTS pretraining strategies for SONAR and Whisper speech encoders.
+
+
+
+
+\paragraph{SONAR.}
+Unfreezing the SONAR encoder consistently improves segment-level correlation over the frozen variant (20.1 vs.\ 18.5 $\tau_b$ avg for direct IWSLT fine-tuning). Neither WMT text pretraining nor TTS-synthesised WMT pretraining improves over direct IWSLT fine-tuning, with most pretraining variants performing below the unfrozen IWSLT baseline. This suggests that SONAR's fixed-size sentence-level representations already provide a good initialisation for quality estimation, and additional pretraining on out-of-domain data adds little.
+
+\paragraph{Whisper.}
+Without pretraining, Whisper performs substantially below SONAR regardless of pooling strategy or adapter configuration (best: 14.6 $\tau_b$ avg). TTS pretraining on WMT data followed by frozen IWSLT fine-tuning is the strongest configuration (17.8 $\tau_b$, 56.7 SPA avg), confirming that Whisper benefits from exposure to additional speech data before task-specific training. MuST-SHE and ContraProST scores remain near chance across all variants for both encoders.
+
+
+\subsection{Fusion Strategies for SpeechCOMET (Speech+Text)}\label{app:fusion_speech_text}
+
+\cref{tab:orkney_ablation} ablates embedding fusion strategy and SONAR encoder state for SpeechCOMET models combining speech and text source representations.
+
+\paragraph{Fusion strategy.}
+
+Sum fusion outperforms both average and concatenation on segment-level correlation. Concatenation performs worst (16.6 $\tau_b$ avg). Average fusion (20.8 $\tau_b$) falls below sum (22.8 $\tau_b$).
+
+
+\paragraph{Initialisation from text checkpoint.}
+Initialising the multimodal model from the WMT-pretrained text SpeechCOMET checkpoint before IWSLT fine-tuning yields a substantial gain over training from scratch (25.8 vs.\ 22.8 $\tau_b$ avg). Freezing vs.\ unfreezing SONAR during this stage makes little difference. MuST-SHE scores remain near chance across all variants and ContraProST shows no sensitivity.
+
+\input{tables/iwslt_sig}
+\input{tables/contraprost_mustshe_sig}
+\input{tables/shuffled_src_sig}
+
+\subsection{SpeechLLM Prompt Sensitivity}
+
+\cref{tab:speechllm_prompt} reports MuST-SHE and ContraProST PA for SpeechLLM with and without a speech-aware prompt across all input modalities. All values fall below 50\%, reflecting the tie-heavy prediction pattern described in \cref{sec:results}.
+
+
+\subsection{Significance Analysis}\label{subsec:significance}
+
+To assess significance, we use paired bootstrap resampling ($p\geq0.05$ tie with the best model) for the segment-level correlation scores, and a permutation test against each model's own pooled predictions ($p<0.05$ for above/below chance) for the contrastive pairwise-accuracy scores.
+
+For the segment-level correlation comparisons, SpeechLLM (+FT, speech+text) achieves the highest $\tau_b$, and several other models, including the off-the-shelf COMETKiwi baseline, are not significantly different from it (\cref{tab:iwslt_sig}). For the contrastive pairwise-accuracy scores,  \cref{tab:mustshe_contraprost_full} shows that the COMET- and SpeechCOMET-family metrics are statistically indistinguishable from chance on ContraProST. On MuST-SHE, only COMETKiwi consistently scores statistically above chance, and only at 55–62\% PA, too low for reliable gender-agreement evaluation. SpeechQE and SpeechLLM score significantly below chance on both benchmarks, driven by the tie-heavy prediction pattern described in Section 4.
+
+
+We also run a paired bootstrap significance test on the real-vs-shuffled-source comparison (\cref{tab:random_src_sig}). Most metrics show a significant drop when the source is shuffled, confirming reliance on the source signal, with the notable exception of SpeechCOMET-SONAR and SpeechCOMET-Whisper, whose real and shuffled scores are statistically indistinguishable, confirming our claim that these speech-only variants largely ignore the source. All speech and speech+text SpeechLLM variants show significant drops, supporting our conclusion that SpeechLLMs condition on the source. 
+
+
+\section{Analysis Details}\label{app:analysis_details}
+\subsection{Probing Setup}\label{app:probing_setup}
+
+\input{tables/probing_setup}
+
+Training details of the probing classifiers are presented in \cref{tab:probe-config}.
+
+\begin{figure*}[t!]
+  \centering
+\includegraphics[width=\textwidth]{figures/linguistic_feat_probe_extended.pdf}
+%\vspace{-8mm}
+  \caption{Probing accuracy for linguistic features on the IWSLT 2026 Metrics dataset, grouped by input modality (text-only, speech+text, speech-only).
+}
+\label{fig:linguistics_feat_probing_extended}
+\end{figure*}
+\begin{figure*}[ht!]
+  \centering
+\includegraphics[width=\textwidth]{figures/acoustic_feat_probe_extended.pdf}
+  \caption{Probing accuracy for acoustic features on MuST-SHE (speaker gender) and ContraProST (intonation, emotion).
+  Text models are unable to recover \textit{speaker gender} accurately, so the speech-only systems must rely on acoustic cues. 
+  For \textit{intonation} and \textit{emotion}, the dataset's source transcripts expose the feature (trailing punctuation and typographic prosody markers respectively), which explains the high text-only accuracy on these two.
+}
+\label{fig:acoustic_feat_probing_extended}
+\end{figure*}
+
+\subsubsection{Linguistic Feature Probing Data}
+The linguistic probing dataset is derived from the IWSLT 2026 Metrics Shared Task dataset, which pairs English and Czech source speech and text with MT hypotheses and human quality scores across several language pairs. As the morphological tagger is English-only, we restrict probing to English sources, yielding 31,965 training and 5,556 development examples.
+
+We annotate the source side with spaCy's \texttt{en\_core\_web\_trf} model and extract five sentence-level features. ``Verb Form'' and ``Tense'' are read from the \texttt{ROOT} token of the dependency parse. ``Subject Number'' and ``Object Number'' give the grammatical number (singular/plural) of the first \texttt{nsubj} and \texttt{obj} dependents. ``Has Named Entity'' indicates whether spaCy recognises any entity span, covering both proper entities (e.g., PERSON, ORG, GPE) and numeric or temporal expressions (e.g.\ DATE, CARDINAL, MONEY). Sentences for which a label is undefined (e.g., no object for Object Number) are excluded from that feature only.
+
+\subsubsection{Acoustic Feature Probing Data}
+\paragraph{Speaker Gender.}
+Derived from MuST-SHE v1.2, which provides the English source, a reference translation, a gender label (He/She), and a category label for three directions (En→Es/Fr/It). We keep only category-1 segments, where gender is lexically recoverable from the utterance, and deduplicate by (talk ID, source text, speaker). Stratified splitting yields two 526-segment halves (He: 265, She: 261).
+
+\paragraph{Intonation.}
+Constructed from the ContraProST Intonation subset: 173 English sentences each recorded as a declarative (``.'') and a yes/no question (``?''), for 346 files. We deduplicate by audio path across the three target-language files (En→De/Es/Ja). Splitting at the sentence level (both recordings in the same partition), an 80/20 split gives 276 training (138/138) and 70 development (35/35) examples. Note that the statement/question distinction surfaces in the source text as \textit{trailing punctuation}, which is why text-based models reach near-perfect accuracy.
+
+\paragraph{Emotion.}
+Also from ContraProST, using the Emotional Prosody subset, where each sentence is recorded under multiple emotions. Of the six original classes we keep the four most frequent (Neutral, Angry, Happy, Surprised), as the other two classes contain too few samples. Splitting at the sentence level, an 80/20 split gives 964 training (Neutral: 301, Angry: 292, Happy: 251, Surprised: 120) and 247 development (76/75/64/32) examples. As with intonation, the transcripts carry class-discriminative typography: neutral utterances are plain text, while angry, happy, and surprised ones use asterisks (\texttt{*word*}), underscores (\texttt{\_word\_}), capitalisation, and repeated punctuation (e.g.\ ?!?!), again allowing high text-based accuracy.
+
+
+\subsection{Additional Probing Results}\label{app:additional_probing_results}
+
+The probing results for the full set of models are presented in \cref{fig:linguistics_feat_probing_extended} and \cref{fig:acoustic_feat_probing_extended}, corresponding to linguistic and acoustic features respectively.
+
+\subsection{Source Modality Ablation for SpeechCOMET (Speech+Text)}\label{app:source_ablation}
+
+\input{tables/shuffled_src_ablation}
+\cref{tab:source_ablation} disentangles the contribution of each input modality for the two speech+text SpeechCOMET models by separately replacing audio or text with a randomly mismatched source. For both models, replacing only the text source reproduces nearly the full drop observed when both modalities are shuffled ($-17.2$ pp for SpeechCOMET, $-30.6$ pp for SpeechCOMET$^{\text{XL}}$), while replacing only the audio has a negligible effect ($-1.4$ and $-0.3$ pp respectively). The pattern is consistent across both encoder sizes, confirming that the multimodal models condition almost exclusively on the text source.
+
+

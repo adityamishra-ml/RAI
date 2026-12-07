@@ -1,0 +1,328 @@
+\appendix
+
+\section{Object Referencing: Alternative Class-Labelled Design}
+\label{app:synthetic_vs_real}
+
+The main paper places \emph{synthetic axis-aligned boxes} on the canvas whose per-patch features are drawn from a shared random pool of activations harvested from training-source scenes, and references each placement in the prompt via an inline copy of the same patch feature. The motivation is to disconnect object size and appearance from class identity, so geometry on the canvas becomes the principal signal for solving the curriculum (see the curriculum-objects discussion in the main method).
+A natural alternative is to populate the canvas with real objects harvested in-context from scene instance annotations~\cite{embodiedscan}, pasted onto the canvas with their original per-patch features, and referenced in the prompt by class name. Features are extracted within the original scene rather than re-encoded from cropped objects in isolation, since the latter would discard the surrounding-scene context each patch was encoded with. This variant adds text-to-object grounding as a side benefit, at the cost of re-introducing the class priors (typical door height, typical bathroom size) that the synthetic-box scheme is designed to suppress.
+\Cref{tab:vsi_synthetic_vs_real} compares the two curriculum content choices on the full VSI-Bench test split, holding the backbone, canvas construction, MRoPE schedule, task families, family-flat weighting, stage-2 fine-tuning, and evaluation protocol fixed. The only thing that changes between rows is what populates the canvas in stage~1.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Curriculum content study on VSI-Bench (full test split).}
+    Both rows share the same backbone, canvas construction, task families, stage-2 fine-tuning, and evaluation protocol. Only the stage-1 curriculum content differs. \emph{Synthetic boxes}: axis-aligned boxes with shared-random per-patch features, referenced in the prompt by inline patch. \emph{Scene-harvested objects}: real objects pasted from in-context scene crops with their original per-patch features, referenced by class name.}
+    \setlength{\tabcolsep}{4pt}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{l c cccc cccc}
+        \toprule
+        \multirow{2}{*}{Curriculum content} & \multirow{2}{*}{Avg.} & \multicolumn{4}{c}{Numerical Question} & \multicolumn{4}{c}{Multiple-Choice Question} \\
+        \cmidrule(lr){3-6} \cmidrule(lr){7-10}
+        & & Obj.Cnt. & Abs.Dist. & Obj.Size & Room Size & Rel.Dist. & Rel.Dir. & Route & App.Order \\
+        \midrule
+        Synthetic boxes (main paper)   & \textbf{71.3} & 68.9 & \textbf{62.3} & 75.1 & 76.8 & \textbf{73.1} & \textbf{88.0} & \textbf{60.8} & \textbf{65.7} \\
+        Scene-harvested objects        & 70.2 & \textbf{69.8} & 61.1 & \textbf{76.5} & \textbf{79.6} & 67.8 & 86.1 & 59.8 & 60.8 \\
+        \bottomrule
+    \end{tabular}%
+    }
+    \label{tab:vsi_synthetic_vs_real}
+\end{table}
+
+\section{Additional Experiments and Analyses}
+\label{app:rebuttal_experiments}
+
+This section collects additional evaluations. The protocols are not interchangeable. The predicted-geometry, rasterization, and seam studies change only inference. The feature-versus-pixel and ERNIE comparisons are matched 2{,}000-step training runs. The seed replications use the complete 10{,}000-step schedule. The Qwen3.5 result uses the full two-stage recipe. We state these boundaries with each result.
+
+\subsection{Geometry Predicted from RGB}
+\label{app:predicted_geometry}
+
+We replace all ground-truth depth, poses, and intrinsics with estimates produced directly from RGB by Depth Anything~3 (DA3NESTED-GIANT-LARGE-1.1)~\cite{depthanything3}. Reconstruction uses exactly the frames supplied to the VLM at evaluation: $K{=}32$ for SQA3D and VSI-Bench, and the number of views supplied with each SPBench question. It uses no extra views and no ground-truth geometry. This is an inference-only substitution using the paper checkpoint, with no retraining around the geometry estimator.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Feed-forward predicted geometry.} Accuracy under the paper's full evaluation protocol. The previous-best row names the strongest prior result separately on each benchmark: Ross3D on SQA3D and SpaceMind on VSI-Bench and SPBench.}
+    \setlength{\tabcolsep}{7pt}
+    \begin{tabular}{l r r r}
+        \toprule
+        Geometry & SQA3D & VSI-Bench & SPBench \\
+        \midrule
+        Previous best & 63.0 & 69.6 & 67.3 \\
+        Ours, ground-truth geometry & \textbf{65.3} & \textbf{71.3} & \textbf{72.1} \\
+        Ours, RGB-predicted geometry & 64.9 & 70.0 & 71.3 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:predicted_geometry}
+\end{table}
+
+Predicted geometry reduces accuracy by 0.4, 1.3, and 0.8 points, respectively, while exceeding the prior-method results listed in the table on all three benchmarks. This establishes robustness to this specific feed-forward estimator, not invariance to reconstruction failure or the performance of a jointly trained geometry encoder. Because the estimator is called as a replaceable preprocessing module rather than trained jointly with the VLM, the result also does not require adapting the paper checkpoint to DA3.
+
+\subsection{Continuous Features, Rasterization, and Rendered Pixels}
+\label{app:representation_controls}
+
+\paragraph{Inference-only rasterization.}
+We bin lifted patches into a fixed equirectangular grid, mean-pool the features, depth, and frame index of all patches in a cell, and assign the pooled token the cell-center angle. The $181{\times}362$, $90{\times}180$, and $45{\times}90$ grids have approximately square angular cells of $1^\circ$, $2^\circ$, and $4^\circ$. All rows use the paper evaluation protocol and the same checkpoint trained on the continuous canvas. The rasterized scores are therefore inference-only ablations. A model retrained for a grid could perform differently and was not evaluated.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Inference-only rasterization on VSI-Bench.} Token counts are the occupied-cell counts presented to the model.}
+    \setlength{\tabcolsep}{9pt}
+    \begin{tabular}{l r r}
+        \toprule
+        Canvas & Tokens & VSI-Bench \\
+        \midrule
+        Continuous (ours) & 9{,}600 & \textbf{71.1} \\
+        Rasterized $181{\times}362$ & 7{,}144 & 68.2 \\
+        Rasterized $90{\times}180$ & 4{,}009 & 67.7 \\
+        Rasterized $45{\times}90$ & 1{,}563 & 65.8 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:rasterization}
+\end{table}
+
+Most of the loss appears at the finest grid. Appearance Order falls from 62.6 to 39.8 at $181{\times}362$, accounting for 2.8 points of the 2.9-point average gap. Replacing mean pooling with one original patch per occupied cell keeps the grid and token count fixed and scores 68.6 rather than 68.2. Thus averaging itself does not explain the gap. Both reductions retain only one token and one frame index per cell: repeated observations of a surface either have their frame indices averaged or all but one discarded, so first appearance is no longer recoverable. A raster grid may nevertheless extend the canvas to VLMs whose 1D positional encoding cannot assign arbitrary angular coordinates.
+
+\paragraph{Matched feature-versus-pixel training.}
+We also train two arms for 2{,}000 steps using the same base checkpoint, LoRA rank 256, effective batch 8, schedule, data mixture, and held-out VSI-Bench questions. They differ only in scene input: projected per-frame features versus a pre-rendered equirectangular z-buffer panorama.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Feature canvas versus rendered pixels.} Matched 2{,}000-step training runs on VSI-Bench. These are short-run comparisons, not the paper's full training schedule.}
+    \setlength{\tabcolsep}{10pt}
+    \begin{tabular}{l r}
+        \toprule
+        Scene input & VSI-Bench \\
+        \midrule
+        Feature canvas (ours) & \textbf{60.8} \\
+        Pixel panorama & 52.1 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:features_pixels}
+\end{table}
+
+The 8.7-point difference is larger than the roughly one-point step-to-step variation observed in either run. It jointly reflects two differences and should not be read as isolating either one: z-buffer rendering collapses occluded and co-located surfaces to one surface per direction, and the rendered arm asks a vision tower pretrained on perspective images to re-encode an equirectangular image. Our canvas applies no visibility test, keeps these observations as separate tokens, and extracts their appearance features from the original perspective frames. It also permits changing the canvas origin without rendering again.
+
+\paragraph{Counting and depth coarsening.}
+The base VLM retains a small lead on object counting in \Cref{tab:ablation}. A depth-coarsening control does not support the explanation that reprojection inaccuracies fragment or merge instances. Coarsening by up to $8\times$ produces a median patch displacement of 0.16 m and moves 29\% of patches to a different surface, while counting scores remain similar across the four levels (68.4, 68.8, 69.3, and 68.9). We instead attribute the gap to the rearrangement itself, which moves the input away from the backbone's pretrained image layout, while counting depends mainly on how many tokens show the queried object and how concentrated they are~\cite{zhang2018counting}.
+
+
+\subsection{Training-Seed Replications}
+\label{app:seeds}
+
+We trained three additional runs under different random seeds with every other setting fixed, retained all runs, and used the complete 10{,}000-step schedule rather than a rebuttal-window short run. As throughout the paper, checkpoints are selected by held-out generation accuracy.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Seed variance under full 10{,}000-step training.} Standard deviations are across the three reported seeds.}
+    \setlength{\tabcolsep}{8pt}
+    \begin{tabular}{l r r r}
+        \toprule
+        & VSI-Bench & SQA3D (EM@1) & SPBench \\
+        \midrule
+        Seed A & 71.0 & 66.2 & 73.4 \\
+        Seed B & 69.9 & 64.5 & 72.8 \\
+        Seed C & 70.3 & 64.7 & 73.4 \\
+        Mean $\pm$ std. & $70.4 \pm 0.6$ & $65.1 \pm 0.9$ & $73.2 \pm 0.3$ \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:seed_variance}
+\end{table}
+
+All three runs exceed the prior best of 69.6 on VSI-Bench, 63.0 on SQA3D, and 67.3 on SPBench. These three seeds quantify training-seed variation under one fixed recipe. They do not capture variation from data, hyperparameter, or model-family choices.
+
+\subsection{Additional Backbones}
+\label{app:backbones}
+
+\paragraph{ERNIE-4.5-VL-28B-A3B.}
+We ported the representation outside the Qwen family. ERNIE runs end to end on real weights through canvas prefill, training, and generation, with the adapter confined to the language model, the vision tower unchanged, and no architectural change. The two arms below differ only in whether they use the canvas and are trained for 2{,}000 iterations with identical data, schedule, adapter shape, and effective batch.
+
+\begin{table*}[h]
+    \centering
+    \scriptsize
+    \caption{\textbf{Matched 2{,}000-step ERNIE-4.5-VL-28B-A3B comparison on VSI-Bench.} This is a stage-2-only short run without the spatial curriculum, so the controlled row difference, rather than the absolute accuracy or a comparison to the fully trained paper model, is the relevant quantity.}
+    \setlength{\tabcolsep}{3.2pt}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{l r r r r r r r r r}
+        \toprule
+        & Obj. Cnt. & Abs. Dist. & Obj. Size & Room Size & Rel. Dist. & Rel. Dir. & Route & App. Order & Overall \\
+        \midrule
+        Backbone alone & 50.6 & 26.9 & 70.5 & 42.2 & \textbf{52.3} & 44.0 & 21.3 & 13.9 & 40.2 \\
+        + canvas & \textbf{65.2} & \textbf{27.9} & \textbf{71.2} & \textbf{55.8} & 51.3 & \textbf{46.8} & \textbf{28.0} & \textbf{24.6} & \textbf{46.3} \\
+        $\Delta$ & +14.6 & +1.0 & +0.7 & +13.6 & -1.0 & +2.8 & +6.7 & +10.7 & +6.1 \\
+        \bottomrule
+    \end{tabular}%
+    }
+    \label{tab:ernie_backbone}
+\end{table*}
+
+ERNIE is a general-purpose model rather than a spatial specialist, and these runs omit stage~1. The +6.1 overall difference therefore supports portability of the representation under this matched short protocol, but does not establish ERNIE's full-recipe performance.
+
+\paragraph{Qwen3.5-9B.}
+Using the full two-stage recipe and the paper's full evaluation protocol, Qwen3.5-9B reaches 69.42 on VSI-Bench, 67.18 EM@1 on SQA3D, and 69.81 on SPBench. This is a full-scale run with a newer Qwen generation and different vision stack, not the requested non-Qwen control. It is reported separately from the ERNIE comparison and does not replace the paper checkpoint or its 71.3, 65.3, and 72.1 main results.
+
+\subsection{Distortion and the Longitude Seam}
+\label{app:seam}
+
+Patch features come from the original perspective frames, so the equirectangular mapping changes only where a patch is placed, not its features. Longitude is periodic, but its assigned position ID is not: patches at $+179^\circ$ and $-179^\circ$ are nearby in the scene but receive opposite ends of the longitude index range. The additive 3D position embedding remains continuous because it encodes each patch's Cartesian offset from the canvas origin, and a uniformly random training yaw moves the seam across longitudes rather than systematically splitting one scene region. A localized angular-index discontinuity nevertheless remains.
+
+We isolate it with an inference-only pairwise-distance probe. The two objects and answer remain fixed while the canvas orientation changes so that the seam lies either between the objects or away from them. Depth co-varies with angular separation $\Delta$ by construction, so each row is compared only internally.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Longitude-seam probe.} Mean absolute distance error in metres.}
+    \setlength{\tabcolsep}{8pt}
+    \begin{tabular}{r r r}
+        \toprule
+        $\Delta$ & Seam not between & Seam between \\
+        \midrule
+        $15^\circ$ & 0.14 & 1.23 \\
+        $30^\circ$ & 0.15 & 0.50 \\
+        $60^\circ$ & 0.24 & 0.30 \\
+        $170^\circ$ & 0.69 & 0.71 \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:seam}
+\end{table}
+
+The increase concentrates where the seam separates objects with small angular separation and becomes negligible as separation grows. Placing both objects immediately beside the seam without separating them gives 0.23~m error at $15^\circ$, isolating the effect to the wrap rather than proximity to the boundary. Under random canvas orientation this configuration affects 0.63\% of VSI-Bench absolute-distance questions (one of 214 in our evaluation). At inference, the free canvas yaw can rotate the seam away from a region of interest. Settings where seam-straddling queries are common may instead require targeted curriculum examples or a wrap-aware positional encoding.
+
+\section{Training Compute Budget}
+\label{app:compute}
+
+The reproducible two-stage \modelname{} recipe uses 8 NVIDIA RTX A6000 GPUs (Ampere architecture, 48~GB GDDR6 each) with DeepSpeed ZeRO-2 and Flash Attention~2. Stage~1 (spatial pretraining) takes $\approx$25.2~h of wall-clock time, and Stage~2 (QA fine-tuning) takes $\approx$39.6~h, for a total of $\approx$64.8~h on 8 GPUs (518 raw A6000-GPU-hours). \Cref{tab:compute} compares this with the training costs reported by competing methods through an analytic A100-equivalent normalization. These are not measured cross-hardware runtime comparisons.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Training compute comparison.}
+    Wall-clock training time and total compute for \modelname{} and competing methods, analytically normalized to A100-equivalent GPU-hours using the per-GPU-type peak-throughput factors in \Cref{tab:gpu_norm}.
+    \modelname{} numbers combine both training stages.}
+    \setlength{\tabcolsep}{5pt}
+    \begin{tabular}{l c r r r r}
+        \toprule
+        Method & GPU type & \# GPUs & Wall-clock & Raw GPU-h & A100-equiv.\ GPU-h \\
+        \midrule
+        \textbf{\modelname{} (Ours)}    & A6000              & 8   & $\approx$64.8~h & 518       & 259 \\
+        VLM-3R~\cite{vlm3r}             & H200               & 16  & 5~h           & 80          & 240 \\
+        ViCA~\cite{vica}                & H100               & 8   & 55~h          & 440         & 1{,}320 \\
+        SpaceMind~\cite{spacemind}      & H100               & 64  & 25~h          & 1{,}600     & 4{,}800 \\
+        SenseNova-SI~\cite{sensenovasi} & H100$^{\dagger}$   & 128 & 72~h          & 9{,}216     & 27{,}648 \\
+        \bottomrule
+    \end{tabular} \\[2pt]
+    {\footnotesize $^{\dagger}$ GPU type not stated in the paper, assumed H100.}
+    \label{tab:compute}
+\end{table}
+
+\paragraph{GPU normalization.}
+We convert raw GPU-hours to A100-equivalent GPU-hours by multiplying by the dense BF16 Tensor Core throughput ratio between the source GPU and the A100~SXM4. We use \emph{dense} BF16 (no structured 2:4 sparsity) because that matches what training actually runs: BF16 numerics, no sparsity kernels. The factors are listed in \Cref{tab:gpu_norm} and are simply $\text{TFLOPS}_{\text{src}} / \text{TFLOPS}_{\text{A100}}$ rounded to one significant digit. This analytic conversion captures peak compute only and should be read as a normalized upper bound, not a measured speed ratio. In practice the achievable speedup on H100/H200 is bounded below the $3\times$ ratio by memory bandwidth (HBM ratio $1.67\times$ for H100, $2.4\times$ for H200) and by multi-node scaling efficiency at the 64- and 128-GPU jobs in \Cref{tab:compute}. Under the more conservative bandwidth-bound conversion, SpaceMind and SenseNova-SI still use approximately $10\times$ and $59\times$ our normalized compute, respectively.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{GPU normalization factors used in \Cref{tab:compute}.} Dense BF16 Tensor Core TFLOPS (no 2:4 sparsity) are NVIDIA datasheet values, and HBM bandwidth is shown for reference but is not used in the conversion. The A100-equivalent factor is computed as $\text{TFLOPS}_{\text{src}} / \text{TFLOPS}_{\text{A100}} = \text{TFLOPS}_{\text{src}} / 312$, rounded to one significant digit.}
+    \setlength{\tabcolsep}{6pt}
+    \begin{tabular}{l r r c}
+        \toprule
+        GPU & Dense BF16 & HBM bandwidth & A100-equiv.\ factor \\
+        \midrule
+        A6000              & 154.8~TFLOPS & 768~GB/s     & $154.8 / 312 \approx 0.5\times$ \\
+        A100~SXM4          & 312~TFLOPS   & 2{,}000~GB/s & $1.0\times$ \\
+        H100~SXM5          & 989~TFLOPS   & 3{,}350~GB/s & $989 / 312 \approx 3.0\times$ \\
+        H200~SXM5          & 989~TFLOPS   & 4{,}800~GB/s & $989 / 312 \approx 3.0\times$ \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:gpu_norm}
+\end{table}
+
+The H200 shares the GH100 compute die with the H100 and differs only in memory capacity (141~GB HBM3e vs.\ 80~GB HBM3) and bandwidth, so it carries the same dense BF16 throughput and the same conversion factor. The 989/312 ratio rounds down from $3.17$ to $3.0$, which mildly understates competitor compute and therefore biases the comparison \emph{against} our method.
+
+\paragraph{Per-method calculations.}
+\Cref{tab:compute_calc} applies the factors from \Cref{tab:gpu_norm} to the wall-clock training time reported by each method.
+
+\begin{table}[h]
+    \centering
+    \small
+    \caption{\textbf{Per-method A100-equivalent compute.} A100-equivalent GPU-hours equal $(\text{\# GPUs}) \times (\text{wall-clock hours}) \times (\text{A100-equiv.\ factor})$. \# GPUs and wall-clock are taken from each method's paper, factors come from \Cref{tab:gpu_norm}.}
+    \setlength{\tabcolsep}{6pt}
+    \begin{tabular}{l r r r r r}
+        \toprule
+        Method & \# GPUs & Wall-clock (h) & Factor & A100-equiv.\ GPU-h & vs.\ Ours \\
+        \midrule
+        \textbf{\modelname{} (Ours)}    & 8   & 64.8 & $0.5\times$ & 259 & $1\times$ \\
+        VLM-3R~\cite{vlm3r}             & 16  & 5    & $3\times$   & 240          & $0.9\times$ \\
+        ViCA~\cite{vica}                & 8   & 55   & $3\times$   & 1{,}320      & $5.1\times$ \\
+        SpaceMind~\cite{spacemind}      & 64  & 25   & $3\times$   & 4{,}800      & $19\times$ \\
+        SenseNova-SI~\cite{sensenovasi} & 128 & 72   & $3\times$   & 27{,}648     & $107\times$ \\
+        \bottomrule
+    \end{tabular}
+    \label{tab:compute_calc}
+\end{table}
+
+The compute claim is scoped to methods near our accuracy, not to every baseline. SpaceMind (69.6 VSI-Bench) and SenseNova-SI (68.8) are the two closest methods to our 71.3 and use $19\times$ and $107\times$ the peak-normalized compute above. VLM-3R uses slightly less normalized compute than ours (240 versus 259 A100-equivalent GPU-hours), and ViCA uses $5.1\times$ ours, but their VSI-Bench scores are 60.9 and 60.6. At comparable compute, VLM-3R is 10.4 points lower. Thus the evidence supports lower training cost at comparable accuracy, not a universal compute advantage.
+
+\section{Spatial Pretraining Curriculum: Task Details}
+\label{app:curriculum}
+
+This section details the tasks that make up the stage-1 spatial pretraining curriculum. The curriculum organizes its task instances into six families and applies family-flat weighting: each family contributes an equal share of every minibatch, and every task within a family carries the same weight. The six families are Metric Measurement, Egocentric Direction, Multi-Turn Navigation, Observability, Counting, and Multi-Target Bounding-Box Readout.
+
+All tasks are trained on a canvas containing only the placed objects, at procedurally sampled centres, dimensions, and yaws. No scene is ever loaded onto the canvas during stage 1, so the model only sees the placed objects.
+
+Each placed box is realised as the set of canvas patches that fall within its volume, all carrying a single feature vector sampled from a precomputed pool of real ViT patch features. The pool is built once by running Qwen3-VL's frozen vision encoder on training-source scenes from ScanNet~\cite{dai2017scannet}, ARKitScenes~\cite{dehghan2021arkitscenes}, and ScanNet++~\cite{yeshwanthliu2023scannetpp}, and box features are drawn independently from it at training time. Because the pool is scene-agnostic, a box cannot leak the current scene's identity, and multi-target tasks cannot shortcut by clustering on tokens from a shared source frame. Because the patches are real ViT outputs, their per-token feature distribution matches what the VLM sees on real scenes, so the stage-1 reading capability transfers to stage 2 where the canvas is populated with real-scene patches.
+
+\paragraph{Distractor boxes.} Samples add 6--12 boxes that the prompt never references. Each draws its own feature, disjoint from the task referents and from the other distractors, so neither the odd one out nor a coherent class is a usable shortcut. Floor-area tasks are sampled without distractors, since extra boxes would change the quantity being asked about.
+
+We describe each family below, giving each task a short descriptive name followed by its precise input and output format.
+
+\subsection{Metric Measurement}
+
+\paragraph{Pairwise distance.} Two boxes are placed on the canvas with non-overlapping supports and a surface-to-surface separation of at least 5~cm. The prompt references each via an inline patch, and the model is asked to report the shortest distance between the two surfaces in metres, rounded to one decimal. The label is the scalar regression target.
+
+\paragraph{Closest-of-four.} Five boxes are placed on the canvas (one \emph{target}, four \emph{candidates}), with the winner-vs.-runner-up surface-distance gap constrained to at least 5~cm. The prompt references the target and the four candidates via inline patches, and the model picks which of the four candidates is closest to the target as a 4-way MCQ with answers \{A, B, C, D\}.
+
+\paragraph{Non-rectangular floor area.} A synthetic L- or T-shaped floor polygon is placed in the scene, rotated by a random yaw, and rendered as a thin slab of lifted points. The model reads off the floor area in square metres (one-decimal regression).
+
+\subsection{Egocentric Direction}
+
+The world-frame direction tasks (the two-way, three-way, four-way diagonal, four-way cardinal, and clock-face variants below) place 3 boxes: a ``ref'' box at the agent position, a ``fwd'' box defining the facing direction, and a target box to classify. The prompt reads ``If you are standing at [ref] and facing [fwd], $\ldots$'', with the bracketed names rendered as inline patches bound to the corresponding canvas patches. The camera-frame direction tasks place 2 boxes (target and pivot), with the canvas itself reoriented onto a real scene camera pose so no explicit facing reference is needed. The answer space varies by task.
+
+\paragraph{Two-way direction.} 2-way MCQ: \{left, right\}. The question is ``is the target to the left or the right?''.
+
+\paragraph{Three-way direction.} 3-way MCQ: \{left, right, back\}. The ``back'' bin activates when the target lies more than $135^\circ$ from the heading.
+
+\paragraph{Four-way diagonal direction.} 4-way diagonal MCQ: \{front-left, front-right, back-left, back-right\}. Sampling enforces an angular margin from the cardinal axes so the diagonal label is well-defined.
+
+\paragraph{Four-way cardinal direction.} 4-way cardinal MCQ \{front, back, left, right\} with $\pm 45^\circ$ bin boundaries.
+
+\paragraph{Camera-frame direction (easy / medium / hard).} Same three answer spaces as the world-frame two-way, three-way, and four-way diagonal variants, but the canvas is recentered and reoriented onto a real scene camera pose drawn from the frame sequence. The question is phrased from the camera's perspective, ``From the camera's perspective, is X to Y's \ldots ?''.
+
+\paragraph{Clock-face bearing.} The answer is a clock-face bearing in $\{1, 2, \dots, 12\}$, computed as the clockwise angle from the heading (12 = forward, 3 = right, 6 = back, 9 = left). Finer angular resolution than the cardinal or diagonal variants.
+
+\subsection{Multi-Turn Navigation}
+
+The Navigation family carries the N-turn route-planning task at four turn counts ($N \in \{1, 2, 3, 4\}$), each carrying equal weight in the family.
+
+\paragraph{N-turn route planning ($N \in \{1, 2, 3, 4\}$).} A start box, a goal box, and $N$ intermediate waypoint boxes are placed at sampled positions on the canvas. The prompt references each via inline patches. The answer is the sequence of egocentric turn actions that takes the agent from start to goal, with one action per turn. The format is a fill-in MCQ where the question lists the actions as ``[please fill in]'' slots and the model selects one of 4 letter options. Each path-turn is drawn from \{Turn Left, Turn Right\}. Additionally, on the first turn we add a ``Turn Back'' option, so the initial move is drawn from \{Turn Left, Turn Right, Turn Back\}.
+
+\subsection{Observability}
+
+\paragraph{Appearance order.} Four boxes are placed at sampled positions on the canvas. Each box's per-patch MRoPE $T$ values are overridden to a controlled distribution: the four boxes are assigned consecutive first-appearance $T$-starts $\{k, k+1, k+2, k+3\}$ for a random $k$, and each box's remaining patch $T$ values are sampled uniformly in $[t_{\text{start}}, T_{\max}]$ with one patch pinned to $t_{\text{start}}$. The prompt references the four via inline patches and asks for the full first-time appearance order as a 4-way MCQ (correct permutation plus three random-permutation distractors). The construction isolates fine-grained $T$-axis resolution at the one-frame scale, with no scene content available to shortcut the answer.
+
+\paragraph{Line-of-sight visibility.} A yes/no task: given a viewer box $p_1$, a target box $p_2$, and a synthetic axis-aligned occluder box between them, does the line of sight from $p_1$ reach $p_2$? Visibility is computed from first principles as the fraction of $p_2$'s AABB reachable from $p_1$ by a segment not intersecting the occluder, and the label is ``yes'' if that fraction is at least 10\%. The occluder is always present so box count cannot leak the label. Blocker side, along-segment position, and segment length are drawn from a shared distribution across both labels, with only the perpendicular offset of the occluder centre label-conditional. The task is \emph{not} temporal. The features are pose-independent, and the task is listed under Observability because it tests the same ``can the model resolve whether a region is reachable'' capability as appearance order.
+
+\subsection{Counting and Arithmetic Readout}
+
+\paragraph{Object counting.} $N$ boxes are placed on the canvas with $N$ drawn uniformly over a wide integer range. All $N$ boxes share their feature draw with a single reference box that the prompt references via an inline patch: ``How many [ref] are in the room?''. The model emits the integer count. The shared feature gives the $N$ boxes a common identity that the model can read through content attention, while non-referenced distractor boxes carry their own different feature draws so they cannot be mistaken for the referent.
+
+\paragraph{Count parity.} Same setup as object counting but the question is ``Is the number of [ref] in the room odd or even?''. The answer is ``even'' or ``odd''. The placed count is sampled to make the two labels equiprobable, so the model cannot solve the task by guessing the marginal.
+
+\paragraph{Count divisibility-by-three.} Same setup but the question is ``Is the number of [ref] in the room a multiple of three?''. The answer is ``yes'' or ``no''. The placed count is sampled to make the two labels equiprobable. Phrased as a binary divisibility check rather than a three-way residue classification, which keeps the answer format consistent with the other yes/no tasks.
+
+\paragraph{Count-by-side.} A hybrid task. Given an origin pose with a forward heading and a reference box, the model counts how many same-feature boxes lie on a specified cardinal side from the agent's perspective. The side is drawn uniformly from \{right, left, front, back\} and the target count is drawn from $\{3, 4, 5, 6\}$ with weights $[30, 35, 25, 10]$. The answer is the integer. The task combines direction classification with counting.
+
+\subsection{Multi-Target Bounding-Box Readout}
+
+\paragraph{Multi-target bounding-box readout.} Two to four boxes are placed on the canvas at sampled centres, dimensions, and yaws. The prompt references each via an inline patch tagged with a letter: ``Provide the 3D bounding box of each highlighted region, in the same order: A: [m1], B: [m2], $\ldots$''. The model emits the axis-aligned 3D bounding box (centre and metric extents) for each box in canonical near-to-far order.

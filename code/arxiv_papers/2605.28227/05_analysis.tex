@@ -1,0 +1,81 @@
+\section{Analyses}\label{subsec:anaylsis}
+Having shown that no current metric is sensitive to speech-specific phenomena, we test three complementary explanations: the features are 1) missing from encoder representations, 2) not induced during training, or 3) disregarded during QE scoring.
+
+\subsection{Are features present in the encoders?}
+We probe for source linguistic and acoustic features in \cref{fig:linguistics_feat_probing} and \ref{fig:mustshe_probing}.
+For each system, we extract the source representations and train an MLP probe \cite{probing} to predict the target feature. For COMET and SpeechCOMET, we use either the encoder's fixed-size sentence embedding (SONAR, RoBERTa for text) or the utterance representation from the pooling layer learned during QE training (Whisper). For SpeechLLMs, we use the hidden state immediately following the prompt.
+Details about the probing experiments are in \cref{app:probing_setup}.
+
+\subsubsection{Probing Linguistic Features}
+We probe five linguistic features: subject number, object number (singular, plural, none in both cases), tense (present, past, none), verb form (finite, infinite, participle, none), and the presence of named entities (binary).
+\cref{fig:linguistics_feat_probing} shows three patterns across these probed linguistic features. 
+
+\paragraph{Modality gap separates text-aware from speech-only systems.}
+There is a clear gap between input modalities: systems that have access to text at the source, whether text-only (COMETKiwi variants) or speech-and-text combined (SpeechCOMET), achieve substantially higher probing accuracy than their speech-only counterparts.
+This pattern holds consistently across all five features and suggests that a considerable amount of linguistically structured information present in the text signal is not recoverable from the audio signal alone, 
+at least as encoded by the models studied here.
+
+\paragraph{QE fine-tuning does not close the speech-text modality gap.}
+%Second, continued training of the audio encoder on the quality estimation objective does not close this gap. 
+Pairwise comparison of fine-tuned and frozen variants of the same architecture reveals nearly identical probing accuracies. 
+The absence of improvement from fine-tuning indicates that the quality estimation training signal alone is insufficient to drive the encoder towards more linguistically informative representations of source speech, likely because standard QE training provides no examples that would enforce such features.
+
+\paragraph{SONAR representations dominate Whisper in preserving linguistic features.}
+SONAR provides a fixed-size utterance-level embedding pre-trained to capture semantic content, 
+whereas Whisper's utterance representation is obtained via a pooling mechanism learned from scratch during quality estimation training. 
+The fact that the off-the-shelf SONAR embedding outperforms the jointly trained Whisper pooling reinforces the conclusion that the quality estimation objective, in its current form, does not provide sufficient  signal for creating high-quality audio source representations.
+
+\subsubsection{Probing Acoustic Features}
+Having probed for linguistic features, 
+we now test whether acoustic and speaker-level features can be recovered from the source representations (\cref{fig:mustshe_probing}). 
+We probe three features: speaker gender, intonation, and emotion. 
+We focus on speech-only models, 
+and defer the full set of text-only and speech-text models (\cref{tab:main_results_v2}) to \cref{app:additional_probing_results}.
+These features are not recoverable from text alone, so the probe must rely on acoustic information.
+
+\begin{figure}[t!]
+  \centering
+\includegraphics[width=\linewidth,trim=0cm 0cm 0cm 0.1cm, clip]{figures/acoustic_feat_probe.pdf}
+  \caption{Probing accuracy for speaker gender on MuST-SHE and for intonation (question vs.\ statement) and emotion (angry, happy, neutral, surprised) on ContraProST.
+  Scores averaged over three runs (std. $\le$~0.02). 
+  SpeechCOMET\textsubscript{Whisper} and SpeechLLMs enable accurate recovery of acoustic features while SpeechCOMET\textsubscript{SONAR} does not.
+  }
+  \label{fig:mustshe_probing}
+  \vspace{-2mm}
+\end{figure}
+
+Overall, the trend is consistent across the three probed features: 
+Whisper representations and the SpeechLLM hidden states support accurate recovery, while SONAR representations do not.
+The results have the following implications.
+
+\paragraph{SONAR's semantic alignment may erase acoustic information.}
+SpeechCOMET with the SONAR backbone, despite outperforming the Whisper variant on the earlier linguistic probes (\cref{fig:linguistics_feat_probing}), 
+now performs at or just above the majority baseline on acoustic features. 
+A plausible reason is that SONAR's training objective, 
+which aligns sentences with the same meaning across languages, 
+pulls together utterances that share meaning but differ acoustically. 
+Features like speaker gender and intonation,
+which are largely uncorrelated with a sentence's overall meaning,
+would then be suppressed as a side effect.
+This is consistent with \citet{fucci-etal-2025-different}, who find that in speech+MT architectures, gender information is well encoded in the speech encoder output but largely lost after the adapters that project speech into the MT model's text embedding space, suggesting that alignment to a text-semantic space, rather than any property of SONAR specifically, is what suppresses acoustic attributes.
+
+\paragraph{Whisper and SpeechLLMs encode speaker gender but do not use it.}
+For both Whisper and the SpeechLLMs, the probe recovers speaker gender with high accuracy, confirming that this information is present in the source representation. Yet neither is sensitive to acoustic inputs in its QE outputs (\cref{tab:main_results_v2}). 
+Therefore, the feature is available but unused. 
+Unlike SONAR, where the acoustic information appears to be erased from the audio representation, 
+here the bottleneck lies not in the encoder but in the training signal, which does not reward attending to acoustic information.
+
+
+\subsection{Source Reliance of the QE Models}
+Automated metrics are notorious for focusing primarily on the translation only and disregarding the sources \citep{sun-etal-2020-estimating,zouhar-etal-2023-poor}.
+To quantify how much the models rely on their source input when assigning QE scores, we replace every source with a randomly mismatched one and measure the drop in segment $\tau_b$ in \cref{tab:random_src}. 
+
+\textsc{COMETKiwi} and the speech baseline \textsc{SpeechQE} show strong source sensitivity, dropping by $-24.9$ and $-22.5$ pp respectively, yet the latter is still not able to use speech-specific features (discussion in \cref{sec:discussion}).
+
+\input{tables/random_src}
+In contrast, SpeechCOMET\textsubscript{SONAR} and SpeechCOMET\textsubscript{Whisper} drop by only $-3.1$ and $-2.4$ pp respectively, indicating that these models largely ignore the speech input. On the other hand, for the speech+text SpeechCOMET models, the drop with random source ($-17.8$ and $-30.2$ pp) is substantial, but shuffling only the text reproduces it almost entirely while shuffling only the speech has a negligible effect (\cref{tab:source_ablation} in \cref{app:source_ablation}), confirming these models condition on text.
+
+Manual inspection of 50 examples where speech shuffling causes a drop reveals segmentation errors where the speech segment boundaries do not align with the translation (e.g., audio \textit{``Right.''} paired with MT \textit{``Ansätze symmetrisch, richtig?} {\small EN: The approaches are symmetric, right?}''), suggesting that the small residual speech sensitivity reflects misalignments rather than genuine speech conditioning.
+
+Finally, SpeechLLM shows large drops across all modalities ($-25$ to $-39$ pp), including speech-only, confirming that these models do condition on the source speech, yet the probing results show that speech-specific features go unused.
+

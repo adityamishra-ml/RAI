@@ -1,0 +1,82 @@
+\section{Implementation Details}
+\label{app:implementation-details}
+
+\paragraph{Software stack.}
+{Both tasks use Qwen3-4B-Base, with \texttt{verl} for cold-SFT and GRPO-style reinforcement learning and vLLM for generation.}
+
+\paragraph{Compute.}
+{Experiments use eight H200 GPUs (140\,GiB each), 256 CPU cores, and 1.5\,TiB RAM. Estimated compute totals 3,400 GPU-hours. Integration training takes approximately 63, 110, and 116 hours across three iterations on eight GPUs; general-math training takes 26 hours for the setter (four GPUs) and 18 hours for the solver (eight GPUs).}
+
+\begin{algorithm}[!htbp]
+\begingroup
+\small
+\caption{{VHG training across iterations ($T=3$ for integration; $T=1$ for general math).}}
+\label{alg:vhg}
+\begin{algorithmic}[1]
+\Require Seed bank $\mathcal{S}_1$; cold-SFT setter $\mathrm{Q}_0$; base solver $\mathrm{S}_0$; verifier $\mathrm{V}$; auxiliary data $\mathcal{D}_{\mathrm{aux}}$; solver sampling budget $K$; iterations $T$
+\State $\mathcal{A}_0 \gets \emptyset$
+\For{$t=1,\ldots,T$}
+    \State Split $\mathcal{S}_t$ into training and validation sets
+    \State Initialize setter $\mathrm{Q}_{\theta} \gets \mathrm{Q}_{t-1}$; keep solver $\mathrm{S}_{t-1}$ frozen
+    \For{each setter update}
+        \State Sample a batch of training seeds $s_i$ and pairs $(x_i,y_i^\star)\sim\mathrm{Q}_{\theta}(\cdot\mid s_i)$
+        \State $v_i \gets \mathrm{V}(x_i,y_i^\star)$ \Comment{validity gate}
+        \State For $v_i=1$, estimate $a_i=\mathrm{Acc}_{\mathrm{S}_{t-1}}(x_i,y_i^\star)$ from $K$ completions; otherwise $a_i\gets0$
+        \State $r_i \gets v_i(1-a_i)$ \Comment{setter reward}
+        \State Update $\theta$ by GRPO using the batch and rewards $\{r_i\}$
+    \EndFor
+    \State Select $\mathrm{Q}_t$ by validation reward
+    \State Pool generations $\mathcal{G}_t$ from saved setter checkpoints on the complete seed bank $\mathcal{S}_t$
+    \State $\mathcal{A}_t \gets \operatorname{Dedup}\!\left(\mathcal{A}_{t-1}\cup\{(x,y^\star)\in\mathcal{G}_t:\mathrm{V}(x,y^\star)=1\}\right)$
+    \State Reassess archive $\mathcal{A}_t$ with $\mathrm{S}_{t-1}$ and retain eligible problems $\mathcal{E}_t$
+    \State Form $\mathcal{D}_t\gets\operatorname{Dedup}(\mathcal{E}_t\cup\mathcal{D}_{\mathrm{aux}})$ and split into training and validation sets
+    \State Train the solver from $\mathrm{S}_{t-1}$ on the training split of $\mathcal{D}_t$ with task-correctness reward $R_{\mathrm{S}}$
+    \State Select $\mathrm{S}_t$ by validation reward
+    \If{$t<T$}
+        \State Prune unproductive seeds and expand $\mathcal{S}_{t+1}$ with problems from $\mathcal{A}_t$
+    \EndIf
+\EndFor
+\State \Return $\{(\mathrm{Q}_t,\mathrm{S}_t)\}_{t=1}^{T},\;\mathcal{A}_T$
+\end{algorithmic}
+\endgroup
+\end{algorithm}
+
+{We randomly split cold-SFT and RL datasets into 80/20 training/validation sets in both tasks. Table~\ref{tab:implementation-optimization} summarizes the shared optimization settings. Cold-SFT runs for five epochs. Solver checkpoints are selected by validation reward.}
+
+\begin{table}[H]
+
+\caption{{Shared training settings. Length limits apply to complete SFT sequences and RL responses, respectively.}}
+\label{tab:implementation-optimization}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l|rrrr}
+\toprule
+Stage & Learning rate & Prompt batch & Rollouts/prompt & Token limit \\
+\midrule
+Setter cold-SFT & $1{\times}10^{-5}$ & 32 & --- & 4,096 \\
+Setter RL & $2{\times}10^{-6}$ & 128 & 8 & 8,192 \\
+Solver RL & $2{\times}10^{-6}$ & 128 & 8 & 8,192 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verifier and filtering settings.}
+{Local pass rate is estimated from ten solver completions per problem. For integration, the hard verifier checks the reference antiderivative against the generated integrand by differentiation.}
+
+{{For general math, DeepSeek V3.2 supplies the soft-verifier reward during setter training.} We reject malformed outputs, near-copies of seeds, and degenerate answers. Solver-training candidates in the local pass-rate band $[0.1,0.9]$ are then verified by GPT-5.4. {See prompts in Appendix~\ref{app:soft-verifier-prompts}.}}
+
+\paragraph{Evaluation settings.}
+\begingroup
+We report pass@1 and pass@8, with pass@1 as the primary metric. For $c$ correct responses among $n$ completions, the unbiased per-problem estimator~\citep{chen2021code} is
+\begin{equation}
+\widehat{\operatorname{pass@}k}=1-\frac{\binom{n-c}{k}}{\binom{n}{k}},
+\label{eq:passk-extension}
+\end{equation}
+with value one when $n-c<k$. Scores average over problems, including aggregate integration scores.
+\endgroup
+
+{Integration benchmarks and OOD evaluations of integration-trained solvers use 64 completions per problem, temperature 0.7, and top-$p$ 0.95. Integration benchmarks allow 4,096 output tokens; OOD output limits are given in Appendix~\ref{app:ood}. General-math benchmark evaluations use 16 completions per problem, with 4,096 output tokens for MATH, GSM8K, Minerva, and Olympiad, and 8,192 for AMC and AIME. Model-scaling settings are given in Appendix~\ref{app:scaling-protocol}.}
+
+{The Integral Stress Test contains human-authored problems from textbooks and online sources, normalized using OCR and LLM assistance. References are verified by differentiation, and overlaps with the integration seed set are removed. The benchmark is reserved for evaluation.}
+
+\input{appendix/multiround_results}

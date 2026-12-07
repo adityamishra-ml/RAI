@@ -1,0 +1,67 @@
+\section{EgoBridge}
+{\method} is a co-training framework designed to effectively imitate embodied human demonstrations and robot demonstrations. It explicitly addresses the domain gap between human and robot experiences through an Optimal Transport (OT)-based domain adaptation mechanism integrated into the policy learning process. The core of EgoBridge lies in aligning the \emph{joint distributions of latent policy features and corresponding actions} across the human and robot domains. The following sections detail this joint domain adaptation formulation (Sec.~\ref{ssec:joint}), the design of its OT cost function (Sec.~\ref{ssec:cost}), and the overall training process and system details (Sec.~\ref{ssec:detail}).
+
+\subsection{Joint Domain Adaptation via Optimal Transport}
+\label{ssec:joint}
+
+To address the latent covariate shift (Sec.~\ref{sec:CEchallenges}) and generalizable cross-embodiment transfer, {\method} builds on Optimal Transport (OT, Sec.~\ref{sec:ot}) to directly shape the shared feature encoder $f_\phi$. Unlike standard domain adaptation techniques~\cite{gretton2008kernelmethodtwosampleproblem} that often aligns only the marginals $P(f_\phi(O))$, which can discard action-relevant information, {\method} optimizes $f_\phi$ to align the joint distributions of its output latent features and their corresponding actions, i.e., $P(f_\phi(O), A)$. %
+
+Given mini-batches of human data $\{(o^H_i, a^H_i)\}_{i=1}^{N_H}$ and robot data $\{(o^R_j, a^R_j)\}_{j=1}^{N_R}$, where $a$ represents a temporally-extended action trajectory, we define an OT-based loss to guide the learning of $f_\phi$. The differentiable Sinkhorn OT formulation~\cite{cuturi2013sinkhorndistanceslightspeedcomputation} allows us to compute a loss based on the alignment of the empirical distributions of $(f_\phi(o^H), a^H)$ and $(f_\phi(o^R), a^R)$:
+\[
+\mathcal{L}_{\text{OT-joint}}(\phi) = \sum_{i,j} (T^*_\epsilon)_{ij} \cdot \mathcal{C}\left( (f_\phi(o^H_i), a^H_i), (f_\phi(o^R_j), a^R_j) \right).
+\]
+Here, $(T^*_\epsilon)_{ij}$ is the optimal transport plan coupling the $i$-th human and robot (latent, action) pairs. The cost function $\mathcal{C}(\cdot, \cdot)$ measures the dissimilarity between these joint entities. Its design is crucial for capturing meaningful behavioral similarities across domains, which we detail in Sec.~\ref{ssec:cost}.
+
+Minimizing $\mathcal{L}_{\text{OT-joint}}(\phi)$ directly influences the parameters $\phi$ of the encoder $f_\phi$. The gradients from this loss encourage $f_\phi$ to produce latent features $f_\phi(o^H_i)$ and $f_\phi(o^R_j)$ that minimize the transport cost required to align them, especially when their associated actions $a^H_i$ and $a^R_j$ are behaviorally similar (as determined by $\mathcal{C}$). At each step a transport plan is computed which influences the feature encoder to couple the action pairs This iterative process shapes the latent space $\mathcal{Z}$ to be domain-invariant with respect to the joint observation-action manifold. 
+
+\subsection{Designing OT Cost Function for Action-Aware Joint Adaptation}
+\label{ssec:cost}
+
+Our joint OT formulation (Section~\ref{ssec:joint}) relies on a cost function $\mathcal{C}((z^H, a^H), (z^R, a^R))$ to measure the dissimilarity between joint human and robot latent feature-action pairs. A critical challenge is designing this cost to be robust to inherent domain differences. Specifically, we aim to account for
+\emph{temporal misalignments}, where human and robot often execute the same task at of different speed, e.g., humans might be 2-3 times faster than teleoperated robots, and \emph{kinematic variations}, where even within a shared SE(3) end-effector action space and hand-eye alignment through an egocentric coordinate frame (Sec.~\ref{ssec:detail}), minor kinematic differences exist.
+
+\textbf{Dynamic Time Warping.} To identify behaviorally similar action sequences while accounting for these differences, we propose to leverage Dynamic Time Warping (DTW) to guide the OT alignment. DTW~\cite{sakoe1978dynamicprogramming} has been effective in prior work to compare time series data and trajectories. Formally, given two action sequences \( \mathbf{a}^H = (a^H_1, \ldots, a^H_T) \) from human data and \( \mathbf{a}^R = (a^R_1, \ldots, a^R_T) \) from robot data of identical length \( T \), DTW finds an alignment path \( \pi \subseteq \{1, \ldots, T\} \times \{1, \ldots, T\} \) that minimizes the cumulative distance:
+\[
+\text{DTW}(\mathbf{a}^H, \mathbf{a}^R) = \min_{\pi \in \mathcal{A}(T)} \sum_{(i, j) \in \pi} \| a^H_i - a^R_j \|^2
+\]
+where \( \mathcal{A}(T) \) is the set of admissible monotonic alignments constrained to start at \( (1,1) \) and end at \( (T,T) \), while allowing small local shifts to account for temporal variations. 
+
+\textbf{Soft Supervision}. With DTW, we can identify highly correlated samples from both domains. However, directly utilizing the DTW cost is noisy and instead is a much stronger measure of relative pairing between human and robot samples. As such the DTW cost can be used to \emph{pseudo-pair} $D_H$ and $D_R$. 
+On a mini-batch of size $B$ of sampled ground-truth state-action pairs from $D_S$ and $D_T$, we form a DTW cost matrix $A \in R^{B \times B}$. Here, \(A_{i,j} = \text{DTW}(a^S_i, a^T_j)\). The row-wise minimum cost gives us the most behaviorally similar human pseudo-pair for each robot sample : \(i^*(j) = \arg\min_i A_{ij}\). 
+
+Given the standard OT Euclidean distance cost $
+D_{ij} = \|f_\phi(o^H_i) - f_\phi(o^R_j)\|^2$, we define the joint cost $\mathcal{\tilde{C}}((f_\phi(o^H_i), a^H_i), (f_\phi(o^R_j), a^R_j))$ for $L_{OT}$ as:
+\[
+\tilde{C_{ij}} = \begin{cases}
+D_{ij} \cdot \lambda & \text{if } i = i^*(j) \\
+D_{ij} & \text{otherwise}
+\end{cases}
+\]
+where $0 < \lambda \ll 1$ is a small scalar. This cost function strongly incentivizes OT to match robot samples with their behaviorally closest human pseudo-pair (identified by DTW) by significantly reducing the cost for these pairs. For all other pairs, the cost is simply the distance in the latent feature space. This soft supervision from DTW guides the latent space alignment towards behaviorally relevant correspondences across embodiments.
+
+\subsection{Putting it all together: \method}
+\label{ssec:detail}
+With all the ingredients for joint distribution adaptation using OT with joint policy co-training, we present {\method} as a unified cross-embodiment imitation learning algorithm and describe its corresponding robot learning system and policy architecture. 
+
+\textbf{Policy Co-Training with Joint Adaptation.} EgoBridge jointly optimizes the feature encoder $f_\phi$ and $\pi_{\theta}$, with the joint OT loss applied on the feature encoder and the BC co-training loss applied end-to-end through both components: $\mathcal{L_{\text{Total}}} = \mathcal{L}_{\text{BC-cotrain}}(\phi, \theta) + \alpha \mathcal{L}_{\text{OT-joint}}$, with tunable weight $\alpha$. Detail of the algorithm and hyperparameter choices are described in Appendix.
+\input{figures/archi}
+
+
+\textbf{Egocentric Human Data.}
+We largely follow EgoMimic~\cite{kareer2024egomimicscalingimitationlearning} and leverage a wearable smart glass platform Meta Project Aria~\cite{engel2023projectarianewtool} as our main data collection platform. The platform allows us to collect \emph{exteroceptive}, egocentric first person POV RGB images ($I^H_{ego}$), and \emph{proprioceptive} data ($q^H$), cartesian pose for both arms $\in SE(3) \times SE(3)$. We take inspiration from EgoMimic to construct stable reference frames to form action sequences of cartesian pose ($a^H$) in the egocentric camera frame. 
+
+\textbf{Teleoperated Robot Data.}
+We base our robot platform on the open-source Eve robot~\cite{kareer2024egomimicscalingimitationlearning}. In particular, we leverage Aria glasses as the main egocentric perception sensor for the robot and mount it in a way that emulates the hand-eye configuration of a human adult ($I^R_{ego}$). This effectively mitigates the human-robot camera device gap, allowing us to specifically study the appearance, kinematic and behaviour gaps. The robot additionally provides RGB streams from its two RealSense D405 wrist cameras, $I^R_{wrist}$. %
+The actions consist of a sequence of corresponding future end-effector poses, $a^R \in SE(3) \times SE(3)$. 
+
+
+\textbf{Shared Policy Architecture.}
+Inspired by recent cross-embodiment policy learning~\cite{wang2024hpt} and DETR-style architectures~\cite{carion2020endtoendobjectdetectiontransformers}, our policy employs a shared transformer encoder ``trunk'' ($f_\phi$) and a shared transformer policy decoder ``head'' ($\pi_\theta$) (Fig.~\ref{fig:arch}). We perform embodiment-specific gaussian normalization to the proprioception and actions. The encoder $f_\phi$ begins with \emph{stems}—shallow networks that tokenize raw observations; notably, a \emph{shared} vision stem processes main egocentric RGB images ($I_{ego}$) from both human and robot to enforce visual alignment, while separate stems handle robot wrist camera inputs ($I_{wrist}$). The subsequent multi-layer encoder trunk processes these concatenated tokens, along with $M$ prepended learnable context tokens upon which the OT loss is applied. The multi-block decoder head then generates actions by attending to this encoded context, utilizing $T$ learnable action tokens and injecting context through alternating self and cross-attention blocks.
+
+
+
+
+
+
+
+

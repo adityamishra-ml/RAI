@@ -1,0 +1,350 @@
+\section{Method}
+\label{sec:methodology}
+
+We present \emph{GeoWind2Plan}, a geometry-to-wind-to-planning framework for mission-time 3D urban wind prediction and energy-efficient UAV planning. We
+start by formulating the coupled decision problem in
+Section~\ref{sec:problem_setup}. Section~\ref{sec:wind_prediction} describes
+the localized geometry-conditioned neural operator that converts background wind
+and building geometry into a corridor-localized, queryable 3D wind field.
+Section~\ref{sec:energy_model_main} defines the wind-aware multirotor energy
+model used to evaluate candidate trajectories. Finally,
+Section~\ref{sec:path_planning} presents the RRT-initialized continuous
+optimizer that refines route, altitude, timing, and speed under vehicle and
+obstacle constraints.
+
+\subsection{Problem setup}
+\label{sec:problem_setup}
+
+We consider mission-time energy planning for a UAV operating in a 3D urban
+domain \(\Omega \subset \mathbb{R}^3\). The city geometry is encoded by an
+occupancy function \(\mathcal{G}\), where \(\mathcal{G}(\bm{x})=1\) denotes
+building space and \(\mathcal{G}(\bm{x})=0\) denotes free space. A mission is
+specified by a start location \(\bm{x}_s\) and a goal location \(\bm{x}_g\),
+both in free space. Before planning, the only meteorological input is a
+horizontal background wind vector
+\(\bm{u}_{\mathrm{bg}} = U\bm{d}_{\theta}\), where
+\(\bm{d}_{\theta}=(\cos\theta,\sin\theta,0)^\top\), \(U\) is the incoming wind
+speed, and \(\theta\) is the incoming wind direction.
+
+For a given city geometry and background wind, the true building-resolved urban
+wind field is denoted by
+\(\bm{w}_{\mathrm{CFD}}(\bm{x};\mathcal{G},\bm{u}_{\mathrm{bg}})\). This field
+is used only for offline evaluation, because obtaining it with high-fidelity CFD
+is too expensive for mission-time planning. During planning, the UAV does not
+have access to \(\bm{w}_{\mathrm{CFD}}\). Instead, it must use the available
+inputs \((\mathcal{G},\bm{u}_{\mathrm{bg}},\bm{x}_s,\bm{x}_g)\) to predict a
+corridor-localized 3D wind field and then optimize a trajectory.
+
+A trajectory is written as
+\(\tau=\{\bm{x}(t),\bm{v}(t)\}_{t\in[0,\revo{t_{\mathrm f}}]}\), where
+\(\bm{v}(t)=\dot{\bm{x}}(t)\) and \(\revo{t_{\mathrm f}}\) is the final mission time. It must connect \(\bm{x}_s\) to
+\(\bm{x}_g\), avoid buildings with a prescribed clearance, and satisfy vehicle
+limits on airspeed, acceleration, and thrust. We denote by \(E(\tau;\bm{w})\)
+the physical energy of trajectory \(\tau\) under wind field \(\bm{w}\), and
+write \(E_{\mathrm{CFD}}(\tau)=E(\tau;\bm{w}_{\mathrm{CFD}})\) for the final
+CFD-evaluated energy.
+
+The problem studied in this paper is a coupled geometry-to-wind-to-planning
+decision problem:
+\begin{equation}
+    (\mathcal{G},\bm{u}_{\mathrm{bg}},\bm{x}_s,\bm{x}_g)
+    \xrightarrow{\;\Pi_{\phi}\;}
+    \widehat{\bm{w}}_{\mathrm{local}}
+    \xrightarrow{\;\mathcal{P}\;}
+    \tau^\star,
+    \qquad
+    \mathrm{score}(\tau^\star)
+    =
+    E_{\mathrm{CFD}}(\tau^\star).
+    \label{eq:geometry_wind_planning_map}
+\end{equation}
+Here \(\Pi_{\phi}\) is the corridor-localized wind prediction module and
+\(\mathcal{P}\) is the trajectory planner. The online planner computes
+\begin{equation}
+    \tau^\star
+    \in
+    \arg\min_{\tau\in\mathcal{T}(\mathcal{G},\bm{x}_s,\bm{x}_g)}
+    E(\tau;\widehat{\bm{w}}_{\mathrm{local}}),
+    \label{eq:planning_objective}
+\end{equation}
+where \(\mathcal{T}(\mathcal{G},\bm{x}_s,\bm{x}_g)\) denotes the set of
+collision-free and dynamically feasible trajectories connecting the start and
+goal. The final decision is evaluated by \(E_{\mathrm{CFD}}(\tau^\star)\), not
+only by the pointwise error of \(\widehat{\bm{w}}_{\mathrm{local}}\). This
+decision-level objective is central to our framework: the goal is not pointwise CFD reconstruction, but a fast, low-cost wind estimate that preserves the flow structures needed for energy-efficient planning at mission time.
+
+\subsection{Localized geometry-conditioned neural operator for wind prediction}
+\label{sec:wind_prediction}
+
+\paragraph{Challenge.}
+A CFD wind field is a solution for one city geometry under one inflow boundary
+condition. When the background wind direction or speed changes, the physical
+boundary-value problem changes and a new CFD simulation is required. Directly
+learning over the product space of urban geometries, wind directions, and wind
+speeds would require a prohibitive number of high-fidelity 3D CFD labels.
+GeoWind2Plan addresses this challenge by separating the wind prediction module into
+three parts: a reference-frame neural wind predictor, a physically motivated
+wind-condition transformation, and corridor-localized patch inference.
+
+\paragraph{Reference-frame neural wind predictor.}
+Let \(\bm{e}_1=(1,0,0)^\top\) denote the reference inflow direction, and let
+\(U_{\mathrm{ref}}\) be the reference inflow speed used in the training data.
+The wind-prediction engine is a localized geometry-conditioned neural operator
+\(F_{\phi}\), trained offline under the reference inflow
+\(U_{\mathrm{ref}}\bm{e}_1\). Given building-aware geometric features in a local
+3D patch, \(F_{\phi}\) predicts the time-averaged 3D velocity field in that
+patch. In our implementation, \(F_{\phi}\) follows a localized FNO design with
+multi-directional distance features, but in this paper it is used as one module
+inside the full geometry-to-wind-to-planning framework rather than as an
+isolated field surrogate.
+
+\paragraph{Wind-direction adaptation by yaw covariance.}
+The key structure used for wind-direction adaptation is the yaw covariance of
+the building-resolved flow equations. Let \(Q_{\theta}\in \mathrm{SO}(3)\) be the yaw
+rotation that maps the mission wind direction to the reference direction,
+\(Q_{\theta}\bm{d}_{\theta}=\bm{e}_1\). For a scalar geometry field
+\(\mathcal{G}\), define the rotated geometry
+\begin{equation}
+    (\mathcal{R}_{\theta}\mathcal{G})(\bm{y})
+    =
+    \mathcal{G}(Q_{\theta}^{\top}\bm{y}).
+    \label{eq:rotated_geometry}
+\end{equation}
+
+\begin{proposition}[Yaw covariance of building-resolved mean flow]
+\label{prop:yaw_covariance}
+Let \(\mathcal{S}(\mathcal{G},U\bm{d})\) denote the unique steady or
+ensemble-mean velocity solution of a neutral incompressible urban flow problem
+with yaw-symmetric boundary conditions, no-slip building walls, and a
+horizontally uniform inflow direction \(\bm{d}\). Then, for any yaw rotation
+\(Q_{\theta}\) satisfying \(Q_{\theta}\bm{d}_{\theta}=\bm{e}_1\),
+\begin{equation}
+    \mathcal{S}(\mathcal{G},U\bm{d}_{\theta})(\bm{x})
+    =
+    Q_{\theta}^{\top}
+    \mathcal{S}(\mathcal{R}_{\theta}\mathcal{G},U\bm{e}_1)
+    (Q_{\theta}\bm{x}).
+    \label{eq:yaw_covariance}
+\end{equation}
+\end{proposition}
+
+Proposition~\ref{prop:yaw_covariance} is a covariance statement rather than an
+invariance statement: rotating the city and inflow into a reference-wind frame
+also rotates the vector wind field, so the predicted velocity vectors must be
+rotated back to the original city coordinates. The proof follows from applying
+a rigid yaw-coordinate transformation to the flow equations and boundary
+conditions; it is provided in Appendix~\ref{app:yaw_covariance_proof}. In the learned framework, this covariance relation lets direction variation be represented as variation in the wind-aligned geometry seen by the reference-frame neural operator, rather than as a separate neural model for every inflow angle.
+
+\paragraph{Wind-speed adaptation by mean-flow similarity.}
+The reference-frame neural operator is trained at \(U_{\mathrm{ref}}\), while
+the mission wind speed may be \(U\neq U_{\mathrm{ref}}\). We use the following
+high-Reynolds-number mean-flow approximation.
+
+\begin{assumption}[Reference-speed similarity of mean urban flow]
+\label{assump:speed_similarity}
+For the neutral, mechanically driven urban flows considered in this work, with
+fixed city geometry, fixed incoming wind direction, and fixed inflow profile
+shape, the normalized time-averaged mean wind field varies weakly with inflow
+speed over the tested operating range. Thus,
+\begin{equation}
+    \mathcal{S}(\mathcal{G},U\bm{e}_1)(\bm{x})
+    \approx
+    \frac{U}{U_{\mathrm{ref}}}
+    \mathcal{S}(\mathcal{G},U_{\mathrm{ref}}\bm{e}_1)(\bm{x}).
+    \label{eq:speed_similarity}
+\end{equation}
+\end{assumption}
+
+This assumption is not a claim that the Navier--Stokes equations behave linearly in
+velocity. It only states that the normalized, time-averaged urban mean-flow
+patterns relevant to the planner are approximately preserved across the
+tested wind-speed range. Appendix~\ref{app:speed_generalization} provides the
+physical basis and experimental validations of this approximation.
+
+\paragraph{Building-aware geometry encoding.}
+To provide the neural operator with geometric information, we convert the
+occupancy field into a feature field
+\(\mathcal{H}(\mathcal{G})\) consisting of occupancy, signed distance function
+(SDF)~\cite{li2023geometry}, and multi-directional distance features (MDDFs)~\cite{qin2025data}: $\mathcal{H}(\mathcal{G})
+    =
+    \left[
+    \mathcal{G},
+    \mathrm{SDF}_{\mathcal{G}},
+    \mathrm{MDDF}_{\mathcal{G}}^{1:K}
+    \right]$. The SDF encodes distance to the nearest building surface, while the \revo{\(K\) MDDF channels} encode
+distances to obstacles along multiple directions. These directional features
+help the predictor represent local obstacle bearing, channeling, wake exposure,
+and other geometry-induced structures that are difficult to infer from
+occupancy alone.
+
+\paragraph{Corridor-localized patch inference.}
+High-resolution 3D urban wind fields contain millions of grid cells, whereas a
+single UAV mission only requires wind information near feasible routes. Given
+\((\bm{x}_s,\bm{x}_g)\), we define a task region
+\(\Omega_{\mathrm{task}}(r)\) as a 3D corridor around the horizontal
+\revo{start-goal} segment, extruded through the flight-altitude band. If \(d_{sg}\)
+is the horizontal \revo{start-goal} distance, then the relative width \(r\) specifies
+a total corridor width of \(r d_{sg}\).
+
+After rotating the city into the reference-wind frame, GeoWind2Plan evaluates
+only the prediction patches \rev{\(\Omega_j\)} that intersect the rotated task region,
+\begin{equation}
+    \mathcal{J}_{\mathrm{task}}(r)
+    =
+    \left\{
+    j:
+    \revo{\Omega_j} \cap Q_{\theta}\Omega_{\mathrm{task}}(r)
+    \neq \emptyset
+    \right\}.
+    \label{eq:task_patch_set}
+\end{equation}
+The selected patch predictions are stitched, rotated back to the city frame,
+and scaled by \(U/U_{\mathrm{ref}}\) to form a queryable local wind field
+\(\widehat{\bm{w}}_{\mathrm{local}}\). The planner queries this field by
+interpolation along continuous trajectories. In corridor-constrained
+experiments, the same \(\Omega_{\mathrm{task}}(r)\) also restricts RRT
+initialization and trajectory optimization, reducing mission-time inference
+while preserving the wind structures available to the route search.
+
+\subsection{UAV energy model in 3D wind fields}
+\label{sec:energy_model_main}
+
+\paragraph{Challenge.}
+Energy evaluation for multirotor flight in urban wind must depend on air-relative motion, since local wind changes airspeed, drag, required thrust, and rotor power along a 3D trajectory. Existing models remain simplified: Ebert et~al.~\cite{ebert2023trajectory} use an empirical power--airspeed curve, while Gu et~al.~\cite{ruijia2025integrating} omit energy changes due to acceleration and altitude variation. 
+These simplifications are insufficient for jointly optimizing 3D path geometry
+and speed in spatially varying urban wind. We therefore derive a tractable
+multirotor energy model from basic physical principles for variable-speed motion
+in three-dimensional, time-averaged wind fields.
+
+We discretize a trajectory into \(N\) nodes
+\(\{(\bm{x}_i,\bm{v}_i,\bm{a}_i)\}_{i=0}^{N-1}\), where \(\bm{x}_i\),
+\(\bm{v}_i\), and \(\bm{a}_i\) are position, ground-relative velocity, and
+acceleration. For a wind field \(\bm{w}\), either the predicted wind during
+planning or the CFD wind during evaluation, the air-relative velocity is $\bm{v}_{a,i}
+    =
+    \bm{v}_i-\bm{w}(\bm{x}_i)$. The parasite drag and required thrust are modeled as
+\begin{equation}
+    \bm{D}_i
+    =
+    -\frac{1}{2}\rho C_d A_f
+    \|\bm{v}_{a,i}\|\bm{v}_{a,i},
+    \qquad
+    \bm{T}_i
+    =
+    m\bm{a}_i
+    -
+    m\bm{g}
+    -
+    \bm{D}_i .
+    \label{eq:drag_thrust}
+\end{equation}
+Thus, the trajectory geometry, speed profile, acceleration, and local wind are
+coupled through the required thrust. The nodal power is decomposed into useful mechanical power, induced power, and
+blade profile power:
+\begin{equation}
+    P_i
+    =
+    \bm{T}_i^{\top}\bm{v}_{a,i}
+    +
+    P_{\mathrm{ind}}(\bm{T}_i,\bm{v}_{a,i})
+    +
+    P_{\mathrm{prof}}(\bm{T}_i).
+    \label{eq:nodal_power}
+\end{equation}
+The rotor-loss terms follow standard momentum-theory approximations and are
+given in Appendix~\ref{sec:energy_model}. The trajectory energy under wind
+field \(\bm{w}\) is computed by trapezoidal integration:
+\begin{equation}
+    E(\tau;\bm{w})
+    =
+    \sum_{i=0}^{N-2}
+    \frac{1}{2}
+    \left(P_i+P_{i+1}\right)
+    \Delta t_i .
+    \label{eq:trajectory_energy}
+\end{equation}
+
+This model uses time-averaged wind fields and quasi-steady rotor power terms.
+It does not explicitly model gusts, short-time turbulent fluctuations,
+motor-controller transients, or vehicle-specific attitude dynamics. These
+approximations keep the optimization tractable while capturing the main
+mechanisms through which 3D urban wind affects UAV energy: air-relative speed,
+drag, required thrust, altitude change, acceleration, and rotor losses.
+
+\subsection{Energy-aware trajectory optimization}
+\label{sec:path_planning}
+
+\paragraph{Challenge.}
+Existing wind-aware planners often restrict UAV motion to fixed altitude, fixed speed, or discrete graph nodes~\cite{rienecker2023energy, ebert2023trajectory, ruijia2025integrating}, which can produce unrealistic turns and inaccurate energy estimates. Pure continuous gradient-based optimization, however, can become trapped in local minima. 
+GeoWind2Plan therefore combines sampling-based feasible
+initialization with continuous energy optimization.
+
+\paragraph{RRT warm starts.}
+We first run RRT (rapidly-exploring random tree)~\cite{Lav98c} multiple times in the 3D free space to generate collision-free
+candidate paths. The occupancy grid is used for obstacle checking, and the SDF
+is used to enforce a clearance margin. These paths provide diverse feasible
+initializations with different spatial layouts and wind exposure, but they are
+not energy-optimized.
+
+\paragraph{Continuous refinement.}
+Each RRT path is resampled into \(N\) nodes and refined by nonlinear trajectory
+optimization. For a planning wind field \(\bm{w}_p\), where
+\(\bm{w}_p=\widehat{\bm{w}}_{\mathrm{local}}\) for GeoWind2Plan, the decision
+variables are
+\(\mathcal{Z}=\{\bm{x}_i,\bm{v}_i,\bm{a}_i\}_{i=0}^{N-1}\cup\{\Delta t\}\).
+The optimizer solves
+\begin{equation}
+    \min_{\mathcal{Z}}
+    \sum_{i=0}^{N-2}
+    \frac{1}{2}
+    \left(P_i+P_{i+1}\right)\Delta t,
+    \qquad
+    P_i
+    =
+    P\!\left(
+    \bm{x}_i,\bm{v}_i,\bm{a}_i,\bm{w}_p(\bm{x}_i)
+    \right).
+    \label{eq:trajectory_optimization_objective}
+\end{equation}
+
+The constraints enforce boundary conditions, kinematic consistency, obstacle
+clearance, and vehicle feasibility. Boundary constraints fix
+\(\bm{x}_0=\bm{x}_s\) and \(\bm{x}_{N-1}=\bm{x}_g\). Trapezoidal collocation
+enforces
+\begin{equation}
+    \bm{x}_{i+1}
+    =
+    \bm{x}_i
+    +
+    \frac{1}{2}
+    \left(\bm{v}_i+\bm{v}_{i+1}\right)\Delta t,
+    \qquad
+    \bm{v}_{i+1}
+    =
+    \bm{v}_i
+    +
+    \frac{1}{2}
+    \left(\bm{a}_i+\bm{a}_{i+1}\right)\Delta t .
+    \label{eq:collocation}
+\end{equation}
+Collision avoidance is enforced by requiring the SDF at trajectory nodes and
+selected intermediate segment samples to exceed a prescribed clearance. Vehicle
+limits are enforced by
+\begin{equation}
+    \|\bm{v}_i-\bm{w}_p(\bm{x}_i)\|\le v_{\max},
+    \qquad
+    \|\bm{a}_i\|\le a_{\max},
+    \qquad
+    \|\bm{T}_i\|\le T_{\max}.
+    \label{eq:vehicle_limits}
+\end{equation}
+
+The resulting nonlinear program is solved with an interior-point optimizer~\cite{wachter2006implementation} for
+each RRT initialization, and the trajectory with the lowest planning energy is
+selected. Because node positions are continuous variables, the final path can
+smooth, shorten, climb, descend, or laterally shift relative to the RRT warm
+start to exploit favorable wind structures while maintaining clearance and
+dynamic feasibility. In all experiments, the selected trajectory is evaluated
+under \(\bm{w}_{\mathrm{CFD}}\). Therefore, only the planning wind field varies
+across methods; the energy model, constraints, optimizer, and CFD evaluation
+protocol are held fixed.

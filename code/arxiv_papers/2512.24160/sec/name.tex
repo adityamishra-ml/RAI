@@ -1,0 +1,511 @@
+\section*{Appendix}
+
+% ============================================================
+% Algorithm using algorithm2e (CVPR compatible)
+% ============================================================
+\section{Reproducibility and Code Release}
+
+To facilitate reproducibility and future research, we have released comprehensive code, lightweight pre-trained model snapshots, and detailed documentation through our GitHub repository:  
+\url{https://github.com/NinaNeon/IMDD-1M-Towards-Open-Vocabulary-Industrial-Defect-}.  
+This section provides an overview of the released materials and instructions for reproducing our experimental results.
+
+\subsection{ Repository Structure}
+
+Our codebase is organized into the following components:
+
+\begin{itemize}
+    \item \texttt{models/}: Core model implementations, including the Industrial Diffusion U-Net, Implicit Captioner, and Mask2Former generator.
+    \item \texttt{third\_party/}: Integration of external third-party libraries used by our framework.
+    \item \texttt{Object\_detection.py}: Object-level defect detection implementation.
+    \item \texttt{classify.py}: Defect classification module.
+    \item \texttt{integrate\_custom\_unet.py}: Utilities for integrating custom U-Net variants.
+    \item \texttt{README.md}: Comprehensive documentation including installation, usage, examples, and training instructions.
+    \item \texttt{requirements.txt}: Full dependency specification to reproduce all experiments.
+    \item \texttt{LICENSE}: Open-source license governing code usage and redistribution.
+\end{itemize}
+
+\subsection{Model and Dataset Release}
+
+Due to storage and hosting limits, we cannot release the full pre-trained models and datasets in the repository, but provide lightweight snapshots, configurations, and preparation scripts, with complete resources available to qualified researchers upon request under institutional data-sharing policies.
+
+
+
+\section{Limitations}
+\label{subsec:limitations}
+
+\subsection{Training Limitations.}
+While our IMDD-1M dataset comprises 1.24 million samples, training the diffusion U-Net from scratch requires substantial computational resources. The complete Stage 1 pre-training demands 72 hours on 8× NVIDIA H100 80GB GPUs (576 GPU-hours total), which may limit accessibility for researchers with constrained computational budgets. The peak memory consumption reaches 76GB per GPU at batch size 32 with mixed precision training, necessitating high-end hardware.
+
+The two-stage training paradigm (diffusion pre-training followed by mask generator fine-tuning) introduces additional complexity compared to end-to-end approaches. Researchers must carefully manage frozen and trainable parameters across stages, and hyperparameter tuning requires iterating through both stages, multiplying computational costs.
+
+\subsection{Inference Limitations.}
+Our model requires 0.35 seconds per image on an A100 GPU, which may be slower than specialized detectors like YOLOv8 for real-time industrial inspection scenarios requiring 50-200 frames per second. The diffusion-based feature extraction at timestep $t=50$ adds computational overhead compared to standard feed-forward architectures. Memory consumption of 18.7GB during inference exceeds the capacity of edge devices commonly used in industrial settings.
+
+\subsection{Application Limitations.}
+Despite achieving competitive performance with less than 5\% of supervised training data (200 samples per class), our approach still requires this minimum amount for effective fine-tuning. For extremely rare defects occurring less than once per 10,000 products, collecting 200 samples may be impractical. The framework currently focuses on 2D analysis and does not incorporate temporal information for video-based inspection or 3D geometric reasoning for volumetric defects. IMDD-1M predominantly covers visible-light RGB imaging, while industrial settings often employ X-ray, infrared, ultrasonic, or hyperspectral imaging.
+
+\section{Societal Impact}
+\label{subsec:societal_impact}
+
+\subsection{Positive Impacts.}
+This work contributes to improved manufacturing quality control, potentially reducing defective products and enhancing consumer safety. By enabling data-efficient defect detection with reduced annotation requirements (less than 5\%), our approach democratizes access to advanced AI-powered inspection for small and medium-sized enterprises that lack extensive labeled datasets. The multimodal framework facilitates knowledge transfer across manufacturing domains, accelerating AOI adoption. Automated systems improve workplace safety by reducing human exposure to hazardous environments including high-temperature processes, toxic materials, and repetitive strain injuries.
+
+\subsection{Potential Concerns.}
+Deployment of automated defect detection systems may impact employment in traditional quality inspection roles, necessitating workforce retraining and transition support. There exist risks of automation bias where operators over-rely on AI predictions without verification. We emphasize human-in-the-loop workflows for safety-critical applications. The dataset contains proprietary manufacturing patterns; organizations should evaluate intellectual property concerns before releasing defect imagery. The computer vision techniques could be repurposed for surveillance or discriminatory practices. We advocate for responsible AI principles and regulatory frameworks preventing misuse.
+% ============================================================
+% B. PRELIMINARIES  
+% ============================================================
+\section{Preliminaries}
+
+\subsection{Denoising Diffusion Probabilistic Models}
+
+\subsubsection{Forward Diffusion Process}
+
+Progressive noise addition over $T$ timesteps:
+\begin{equation}
+q(\mathbf{x}_t | \mathbf{x}_{t-1}) = \mathcal{N}(\mathbf{x}_t; \sqrt{1-\beta_t}\mathbf{x}_{t-1}, \beta_t\mathbf{I}),
+\end{equation}
+where $\{\beta_t\}_{t=1}^T$ controls noise injection rate.
+
+\paragraph{Closed-Form Sampling.}
+Define $\alpha_t = 1 - \beta_t$ and $\bar{\alpha}_t = \prod_{s=1}^t \alpha_s$. Through recursive substitution:
+\begin{equation}
+\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\mathbf{x}_0 + \sqrt{1-\bar{\alpha}_t}\boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}).
+\end{equation}
+
+This reparameterization enables efficient training without iterating through timesteps. As $t \to T$, we have $\mathbf{x}_T \approx \mathcal{N}(\mathbf{0}, \mathbf{I})$.
+
+\paragraph{Variance Schedule.}
+We use linear schedule: $\beta_t = \beta_1 + \frac{t-1}{T-1}(\beta_T - \beta_1)$ with $\beta_1 = 10^{-4}, \beta_T = 0.02$. Alternative cosine schedule: $\bar{\alpha}_t = \frac{f(t)}{f(0)}$ where $f(t) = \cos\left(\frac{t/T + s}{1+s} \cdot \frac{\pi}{2}\right)^2$ with $s=0.008$.
+
+\subsubsection{Reverse Denoising Process}
+
+Learn reverse process $p_\theta(\mathbf{x}_{0:T}) = p(\mathbf{x}_T) \prod_{t=1}^T p_\theta(\mathbf{x}_{t-1} | \mathbf{x}_t)$ where $p(\mathbf{x}_T) = \mathcal{N}(\mathbf{0}, \mathbf{I})$.
+
+\paragraph{Posterior Distribution.}
+The true reverse transition is:
+\begin{align}
+q(\mathbf{x}_{t-1} | \mathbf{x}_t, \mathbf{x}_0) &= \mathcal{N}(\mathbf{x}_{t-1}; \tilde{\boldsymbol{\mu}}_t, \tilde{\beta}_t\mathbf{I}), \\
+\tilde{\boldsymbol{\mu}}_t &= \frac{\sqrt{\bar{\alpha}_{t-1}}\beta_t}{1-\bar{\alpha}_t}\mathbf{x}_0 + \frac{\sqrt{\alpha_t}(1-\bar{\alpha}_{t-1})}{1-\bar{\alpha}_t}\mathbf{x}_t.
+\end{align}
+
+\paragraph{Neural Parameterization.}
+We parameterize by predicting added noise:
+\begin{equation}
+\boldsymbol{\mu}_\theta(\mathbf{x}_t, t) = \frac{1}{\sqrt{\alpha_t}}\left(\mathbf{x}_t - \frac{\beta_t}{\sqrt{1-\bar{\alpha}_t}}\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)\right),
+\end{equation}
+where $\boldsymbol{\epsilon}_\theta$ is a U-Net predicting noise $\boldsymbol{\epsilon}$.
+
+\paragraph{Training Objective.}
+Simplified denoising score matching:
+\begin{equation}
+\mathcal{L}_{\text{simple}} = \mathbb{E}_{t \sim \text{Uniform}(1,T), \mathbf{x}_0, \boldsymbol{\epsilon}}\left[\|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)\|^2\right].
+\end{equation}
+
+\paragraph{Sampling.}
+Reverse diffusion from $\mathbf{x}_T \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$:
+\begin{equation}
+\mathbf{x}_{t-1} = \frac{1}{\sqrt{\alpha_t}}\left(\mathbf{x}_t - \frac{1-\alpha_t}{\sqrt{1-\bar{\alpha}_t}}\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)\right) + \sigma_t\mathbf{z},
+\end{equation}
+where $\mathbf{z} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ for $t > 1$, else $\mathbf{z} = \mathbf{0}$.
+
+\subsubsection{Conditional Generation}
+
+Extend to text conditioning: $\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \mathbf{c})$ where $\mathbf{c} \in \mathbb{R}^{768}$ is CLIP text embedding.
+
+\paragraph{Cross-Attention.}
+At each U-Net layer with features $\mathbf{F} \in \mathbb{R}^{h \times w \times c}$ and text $\mathbf{C} \in \mathbb{R}^{L \times d}$:
+\begin{align}
+\mathbf{Q} &= \mathbf{W}_Q \text{Flatten}(\mathbf{F}), \quad
+\mathbf{K} = \mathbf{W}_K \mathbf{C}, \quad
+\mathbf{V} = \mathbf{W}_V \mathbf{C}, \\
+\text{Attention} &= \text{softmax}\left(\frac{\mathbf{Q}\mathbf{K}^T}{\sqrt{d_k}}\right)\mathbf{V}.
+\end{align}
+
+\paragraph{Classifier-Free Guidance.}
+Strengthen conditioning at inference:
+\begin{equation}
+\tilde{\boldsymbol{\epsilon}}_\theta = \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \emptyset) + w \cdot (\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \mathbf{c}) - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \emptyset)),
+\end{equation}
+where $w > 1$ is guidance scale and $\emptyset$ denotes null conditioning.
+
+\subsection{Latent Diffusion Models}
+
+Operate in compressed VAE space. Pre-trained encoder $\mathcal{E}$ and decoder $\mathcal{D}$ with downsampling $f$:
+\begin{equation}
+\mathbf{z} = \mathcal{E}(\mathbf{x}) \in \mathbb{R}^{H/f \times W/f \times c_z}, \quad \hat{\mathbf{x}} = \mathcal{D}(\mathbf{z}) \in \mathbb{R}^{H \times W \times 3}.
+\end{equation}
+
+For Stable Diffusion: $f=8$, $c_z=4$. This provides 64× speedup per attention layer and 16-32× overall training acceleration. Latent objective:
+\begin{equation}
+\mathcal{L}_{\text{latent}} = \mathbb{E}_{t, \mathbf{z}_0, \boldsymbol{\epsilon}}\left[\|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{z}_t, t, \mathbf{c})\|^2\right].
+\end{equation}
+
+\subsection{U-Net Architecture}
+
+Following Stable Diffusion v1.5 with random initialization (860M parameters).
+
+\paragraph{Structure.}
+Four stages at resolutions $\{h, h/2, h/4, h/8\}$ with channels $\{320, 640, 1280, 1280\}$. Each stage:
+\begin{itemize}
+\item 2-3 ResNet blocks with timestep injection
+\item Self-attention (heads=8) for coarser resolutions
+\item Cross-attention (heads=8) to CLIP text embeddings
+\item Down/upsampling between stages
+\end{itemize}
+
+\paragraph{ResNet Block.}
+\begin{align}
+\mathbf{h} &= \text{Conv}_{3\times3}(\text{SiLU}(\text{GroupNorm}_{32}(\mathbf{F})), C_{\text{out}}), \\
+\mathbf{h} &= \mathbf{h} + \text{Linear}(t_{\text{emb}}), \\
+\mathbf{h} &= \text{Conv}_{3\times3}(\text{SiLU}(\text{GroupNorm}_{32}(\mathbf{h})), C_{\text{out}}), \\
+\mathbf{F}_{\text{out}} &= \mathbf{h} + \text{Residual}(\mathbf{F}).
+\end{align}
+
+\paragraph{Timestep Embedding.}
+Sinusoidal encoding with MLP projection to 1280-dim:
+\begin{equation}
+\text{PE}_i(t) = \begin{cases}
+\sin(t / 10000^{2i/256}) & \text{if } i \text{ even} \\
+\cos(t / 10000^{2(i-1)/256}) & \text{if } i \text{ odd}
+\end{cases}.
+\end{equation}
+
+Projected via Linear(256→1024)
+
+→SiLU→Linear(1024→1280).
+% ============================================================
+% C. IMPLEMENTATION DETAILS
+% ============================================================  
+\section{Implementation Details}
+\label{sec:implementation}
+
+
+This section provides comprehensive technical specifications for reproducibility. Our training pipeline consists of two stages with distinct configurations (as shown in Tables~\ref{tab:stage1_config} and \ref{tab:stage2_config}), executed on high-performance computing infrastructure (as shown in Table~\ref{tab:compute_full}). The baseline models for comparison are configured following their original implementations with adaptations for our evaluation protocol (see Section~\ref{subsec:baseline_models}).
+\subsection{Dataset Details}
+\label{subsec:dataset_details}
+
+\paragraph{Data Collection Timeline.}
+The 18-month collection phase (January 2023 - June 2024):
+
+\noindent\textbf{Stage 1 (Months 1-6):} Integration of 20 public benchmarks (MVTec AD, VisA, BTAD, etc.)
+
+\noindent\textbf{Stage 2 (Months 7-12):} Web mining across GitHub, RoboFlow, PaddlePaddle, Tianchi using multilingual queries in English, Chinese, Japanese. Keywords included defect detection, quality inspection. Yielded ~180K samples.
+
+\noindent\textbf{Stage 3 (Months 13-18):} Industrial partnerships with 12 companies across petrochemical (4 companies), metal processing (5 companies), and powder metallurgy (3 companies). All data anonymized: EXIF removal, serial number blurring, facility layout suppression.
+
+\paragraph{Annotation Protocol.}
+23 expert annotators (5-15 years QC experience) following three-stage verification:
+
+\noindent\textbf{Stage 1 - Initial Annotation:} Primary annotator creates masks and textual descriptions following template:
+\begin{quote}
+\small
+\texttt{[Product Category] [Material] with [Defect Type] located at [Spatial Location], characterized by [Morphological Descriptors], potentially caused by [Root Cause].}
+\end{quote}
+
+\noindent\textbf{Stage 2 - Peer Review:} Secondary annotator verifies technical accuracy. Disagreements (18.3\%) flagged.
+
+\noindent\textbf{Stage 3 - Consensus:} Panel of 3+ experts resolves conflicts. Highly ambiguous cases (2.7\%) undergo additional inspection.
+
+Inter-annotator agreement: Cohen's $\kappa = 0.87$ (classification), $\kappa = 0.81$ (segmentation IoU>0.75).
+
+\paragraph{Representative Qualitative Examples.}
+
+To contextualize our dataset and illustrate the breadth of visual patterns it captures, we present representative defect samples from multiple industrial domains (Figures~\ref{fig:alu} and \ref{fig:llm}). The first group focuses on aluminum surfaces, exhibiting subtle yet distinct failure modes that vary widely in morphology and optical response. The broader cross-material selection spans photovoltaics, metallic alloys, packaging components, precision gears, and textile fibers, including microcracks, oxidation, pin holes, dents, and fiber breakage, demonstrating the dataset’s diversity and realism across industrial settings.
+
+
+\subsection{Compared Model Settings}
+\label{subsec:baseline_models}
+
+\paragraph{YOLOv8-m Configuration.}
+For object detection comparison (Table 4, main paper):
+\begin{itemize}
+\item Architecture: CSPDarknet53 backbone, PANet neck, decoupled head
+\item Parameters: 25.9M (backbone: 13.2M, neck: 8.4M, head: 4.3M)
+\item Input: $640 \times 640$ pixels with letterbox padding
+\item Training: 300 epochs, batch size 16, early stopping (patience=50)
+\item Optimizer: SGD (momentum 0.937, weight decay $5 \times 10^{-4}$)
+\item Learning rate: $10^{-2}$ initial, cosine decay to $10^{-5}$, 3 epochs warmup
+\item Loss: CIoU (7.5) + DFL (1.5) + BCE (0.5)
+\item Augmentation: Mosaic (0.8), Mixup (0.15), HSV jitter, flip (0.5)
+\item Training time: 8 hours on 4× RTX 3090 (32 GPU-hours)
+\item Inference: 6.2ms per image on A100 (161 FPS)
+\end{itemize}
+
+
+\clearpage
+\begin{strip}
+\centering
+\includegraphics[width=0.95\textwidth]{alu.jpg}
+\vspace{-0.5em}
+\captionof{figure}{
+This figure showcases a diverse set of aluminum surface defects, including
+base-exposed regions, coating cracks, powder bumps, dents, scratches,
+minor dings, dust spots, scuffing marks, non-conductive stripes, deformation
+artifacts, orange-peel textures, and pitting defects. The samples highlight
+variations in texture, reflectivity, and severity, providing a comprehensive
+visual reference for real-world aluminum anomaly patterns.
+}
+\label{fig:alu}
+\end{strip}
+
+\clearpage
+\begin{strip}
+\centering
+\includegraphics[width=0.75\textwidth]{LLM.jpg}
+\vspace{-0.5em}
+\captionof{figure}{
+A diverse collection of real-world defect examples across multiple material domains, including microcracks in solar panels, surface streaks on metallic alloys, stains and pin holes on aluminum sheets, scratches and dents on bottle caps, oxidation on mechanical gears, and fiber breakage in textile fabrics. These samples highlight the wide variability in appearance, texture, and failure modes encountered in practical industrial settings.
+}
+\label{fig:llm}
+\end{strip}
+
+
+
+
+
+
+The complete Stage 1 pre-training hyperparameters are detailed in Table~\ref{tab:stage1_config}, while Stage 2 fine-tuning settings are provided in Table~\ref{tab:stage2_config}.
+
+\paragraph{Anomaly Detection Baselines.}
+For segmentation comparison (Table 6, main paper):
+
+\noindent\textbf{1. MuSc (Mutual Scoring):}
+ViT-B/16 pre-trained on ImageNet-21K. Self-supervised contrastive learning on unlabeled normals. 86M frozen backbone + 2.3M trainable projection. 100 epochs, batch size 32, lr=$10^{-3}$.
+
+\noindent\textbf{2. PromptAD:}
+CLIP ViT-B/16 with learnable prompts. 86M frozen encoders + 0.8M prompts (10 tokens per category). 4-shot (4 normal samples), 50 epochs, AdamW lr=$10^{-4}$.
+
+\noindent\textbf{3. DMAD (Diversity-Measurable):}
+Diffusion U-Net 250M params. 200 epochs per category (3000 total for MVTec AD). 100 diffusion steps, cosine schedule. Unsupervised (normal samples only). ~15 hours per category on 8× A100.
+
+\noindent\textbf{4. SimpleNet:}
+WideResNet-50 frozen + 12M adaptation network. 150 epochs, batch size 32, lr=$10^{-3}$. Mahalanobis distance to memory bank. 2.5 hours per category on 4× RTX 3090.
+
+\noindent\textbf{5. FAIR (Frequency-Aware):}
+Dual-branch (spatial 25M + frequency 18M + fusion 2M). 200 epochs, batch size 16, lr=$5 \times 10^{-4}$. Loss: L1 (1.0) + perceptual (0.1) + frequency (0.5). 6 hours per category on 4× A100.
+
+All baselines trained on full MVTec AD (~4000 samples per class after 20× augmentation).
+
+\subsection{Training Details}
+\label{subsec:training_details}
+
+\paragraph{Stage 1: Diffusion U-Net Pre-training.}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Configuration} & \textbf{Value} \\
+\midrule
+Optimizer & AdamW \\
+Base Learning Rate & $1 \times 10^{-4}$ \\
+Weight Decay & $1 \times 10^{-4}$ \\
+Optimizer Momentum & $\beta_1=0.9$, $\beta_2=0.999$ \\
+Batch Size & 256 (32 per GPU × 8) \\
+Learning Rate Schedule & Cosine Decay \\
+Warmup Steps & 5,000 iterations \\
+Training Epochs & 100 \\
+Gradient Clipping & Max norm 1.0 \\
+EMA Decay & 0.9999 \\
+Mixed Precision & FP16 (AMP) \\
+\midrule
+Diffusion Steps $T$ & 1000 \\
+Noise Schedule & Linear \\
+$\beta_1$ (start) & $1 \times 10^{-4}$ \\
+$\beta_T$ (end) & $2 \times 10^{-2}$ \\
+\midrule
+Loss Weight $\mathcal{L}_{\text{diff}}$ & 1.0 \\
+Loss Weight $\mathcal{L}_{\text{imp}}$ & 0.3 \\
+Text Conditioning Probability & 0.5 / 0.5 \\
+\midrule
+\textbf{Augmentation} & \\
+Random Horizontal Flip & $p = 0.5$ \\
+Random Vertical Flip & $p = 0.5$ \\
+Random Rotation & $\pm 15°$ \\
+Color Jitter (BSCH) & 0.2, 0.2, 0.1, 0.05 \\
+Random Resized Crop & scale=[0.8, 1.0] \\
+\bottomrule
+\end{tabular}
+\caption{Stage 1 diffusion U-Net pre-training configuration on IMDD-1M.}
+\label{tab:stage1_config}
+\end{table}
+
+\noindent\textbf{Training Details:} U-Net trained from random initialization (He for conv, Xavier for linear). Warmup: 5000 steps from $10^{-6}$ to $10^{-4}$. Cosine decay to $10^{-6}$. Implicit captioner trained jointly with stochastic conditioning. EMA updated every iteration.
+
+\noindent\textbf{Resources:} 72 hours on 8× H100 80GB, 576 GPU-hours total. Peak memory 76GB/GPU. ~43 min/epoch, 484,500 total iterations.
+
+\paragraph{Stage 2: Mask Generator Fine-tuning.}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Configuration} & \textbf{Value} \\
+\midrule
+Optimizer & AdamW \\
+Base Learning Rate & $5 \times 10^{-5}$ \\
+Weight Decay & $1 \times 10^{-4}$ \\
+Batch Size & 16 (2 per GPU × 8) \\
+LR Schedule & Polynomial Decay (power=0.9) \\
+Warmup Steps & 500 iterations \\
+Training Epochs & 50 \\
+Gradient Clipping & Max norm 0.01 \\
+Mixed Precision & FP16 \\
+\midrule
+Feature Timestep $t$ & 50 \\
+Loss Weight $\mathcal{L}_{\text{mask}}$ & 1.0 \\
+Loss Weight $\mathcal{L}_{\text{cls/ground}}$ & 0.5 \\
+Mask Queries & 100 \\
+Transformer Layers & 9 \\
+\midrule
+\textbf{Frozen Components} & \\
+Diffusion U-Net & 860M params \\
+VAE Encoder/Decoder & 84M params \\
+CLIP & 63M params \\
+Implicit Captioner & 0.3M params \\
+\midrule
+\textbf{Trainable Components} & \\
+Mask2Former & 45M params \\
+\bottomrule
+\end{tabular}
+\caption{Stage 2 mask generator fine-tuning configuration.}
+\label{tab:stage2_config}
+\end{table}
+
+\noindent\textbf{Training Time:} MVTec AD (3629 samples): 4 hours. VisA (9621 samples): 5.5 hours.
+
+\subsection{Computing Resource Configuration}
+\label{subsec:compute_resources}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Component} & \textbf{Specification} \\
+\midrule
+\multicolumn{2}{l}{\textit{\textbf{Hardware}}} \\
+GPU & 8× NVIDIA H100 80GB \\
+CPU & 2× AMD EPYC 7763 (128 cores) \\
+RAM & 2TB DDR4-3200 ECC \\
+Storage & 100TB NVMe SSD RAID-0 \\
+\midrule
+\multicolumn{2}{l}{\textit{\textbf{Software}}} \\
+OS & Ubuntu 22.04 LTS \\
+CUDA & 12.1 \\
+PyTorch & 2.1.0 \\
+Python & 3.10 \\
+\midrule
+\multicolumn{2}{l}{\textit{\textbf{Inference}}} \\
+Latency & 0.35s per image (A100) \\
+Throughput & 2.86 images/sec \\
+Memory & 18.7 GB \\
+\bottomrule
+\end{tabular}
+\caption{Computing resource configuration.}
+\label{tab:compute_full}
+\end{table}
+
+\paragraph{Memory Optimization:}
+Gradient checkpointing (40\% memory saving), mixed precision FP16, gradient accumulation for smaller GPUs.
+
+\paragraph{Distributed Training:}
+PyTorch DDP with NCCL backend. 32 data loader workers per GPU (256 total). NVLink 4.0 for gradient all-reduce (~150ms, overlapped down to 40ms).
+
+
+% ============================================================
+% D. ADDITIONAL EXPERIMENTS
+% ============================================================
+\section{Additional Experiments}
+\label{sec:additional_experiments}
+
+\subsection{Extended Quantitative Analysis}
+
+\paragraph{Per-Category Performance.}
+We evaluate DiffuseDefect across 10 MVTec AD categories (200 samples/class). As shown in Table~\ref{tab:per_category_full}, our method achieves a remarkable $\mathbf{91.99\%}$ average accuracy (Acc) and $\mathbf{55.71\%}$ mean IoU. Results are consistent across types, including Grid ($\mathbf{94.32\%}$ Acc, $\mathbf{61.2\%}$ IoU), Leather ($\mathbf{93.67\%}$ Acc, $\mathbf{59.7\%}$ IoU), and Cable ($\mathbf{89.70\%}$ Acc, $\mathbf{51.4\%}$ IoU).
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Category} & \textbf{Acc (\%)} & \textbf{F1 (\%)} & \textbf{IoU (\%)} \\
+\midrule
+Grid & 94.32 & 67.8 & 61.2 \\
+Leather & 93.67 & 65.2 & 59.7 \\
+Cable & 89.70 & 56.8 & 51.4 \\
+\midrule
+\textbf{Average} & \textbf{91.99} & \textbf{61.48} & \textbf{55.71} \\
+\bottomrule
+\end{tabular}
+\caption{Per-category results on MVTec AD (200 samples/class).}
+\label{tab:per_category_full}
+\end{table}
+
+\paragraph{Cross-Dataset Generalization.}
+As shown in Table~\ref{tab:cross_dataset}, IMDD-1M pre-trained models achieve zero-shot transfer IoU of $\mathbf{52.9\%}$ to $\mathbf{54.7\%}$, providing an $\mathbf{11\%}$ to $\mathbf{15\%}$ IoU gain over single-dataset baselines.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Train $\rightarrow$ Test} & \textbf{Acc (\%)} & \textbf{IoU (\%)} \\
+\midrule
+MVTec AD $\rightarrow$ VisA & 83.2 & 41.3 \\
+IMDD-1M $\rightarrow$ MVTec AD & \textbf{91.0} & \textbf{52.9} \\
+IMDD-1M $\rightarrow$ VisA & \textbf{90.3} & \textbf{54.7} \\
+\bottomrule
+\end{tabular}
+\caption{Zero-shot cross-dataset transfer performance.}
+\label{tab:cross_dataset}
+\end{table}
+
+\subsection{Ablation Studies}
+
+\paragraph{Training from Scratch vs. Fine-tuning.}
+We compare training from random initialization versus fine-tuning from pre-trained Stable Diffusion weights. Random initialization achieves $\mathbf{82.7\%}$ mIoU, outperforming fine-tuned Stable Diffusion ($\mathbf{74.5\%}$) by $\mathbf{8.2\%}$. This indicates that natural image priors may actually hinder learning of industrial defect patterns, which have fundamentally different visual characteristics.
+
+\paragraph{Timestep Selection.}
+We investigate the impact of the diffusion timestep $t$ on feature extraction quality. Our analysis shows that timestep $t=50$ provides the optimal balance between semantic understanding and spatial precision, achieving $\mathbf{91.0\%}$ accuracy and $\mathbf{52.9\%}$ IoU. Earlier timesteps preserve more spatial detail but lack semantic context, while later timesteps capture high-level semantics but lose fine-grained localization.
+
+\paragraph{Sample Efficiency.}
+We evaluate the data efficiency of IMDD-1M pre-training by measuring the samples required to reach $\mathbf{95\%}$ accuracy. As shown in Table~\ref{tab:sample_efficiency}, IMDD-1M pre-training requires only $\mathbf{150}$ samples, which is $\mathbf{12.3\times}$ more efficient than random initialization ($\mathbf{1850}$ samples) and $\mathbf{3.6\times}$ more efficient than ImageNet ($\mathbf{520}$ samples). This improvement highlights the value of domain-specific pre-training.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Pre-training} & \textbf{Samples for 95\% Acc} & \textbf{Efficiency} \\
+\midrule
+Random Init & 1850 & 1.0$\times$ \\
+ImageNet & 520 & 3.6$\times$ \\
+\textbf{IMDD-1M} & \textbf{150} & \textbf{12.3$\times$} \\
+\bottomrule
+\end{tabular}
+\caption{Sample efficiency comparison across different pre-training strategies.}
+\label{tab:sample_efficiency}
+\end{table}
+
+\subsection{Dataset Statistics}
+Annotation achieved Cohen's $\kappa$ of $\mathbf{0.87}$ (classification) and $\mathbf{0.81}$ (segmentation), requiring $\mathbf{66,287}$ hours. The defect distribution exhibits a realistic long-tail: top 10 types comprise $\mathbf{47.4\%}$, while $\mathbf{411}$ rare types account for $\mathbf{52.6\%}$.
+
+\subsection{Real and Generated Visual Comparison}
+To further illustrate the visual diversity in our dataset and evaluate the generative model's effectiveness, we present qualitative comparisons between real and synthesized defect images (Figure~\ref{fig:air}).
+
+\clearpage
+\begin{strip}
+\centering
+\includegraphics[width=0.95\textwidth]{aircraft.jpg}
+\vspace{-0.5em}
+\captionof{figure}{
+Comparison between real defect samples and model-generated counterparts across various aircraft and metal-surface categories, including cracks, dents, missing regions, paint defects, scratches, and uneven textures. The generated images closely reproduce the structural morphology, surface patterns, and material appearance observed in the real samples, illustrating the model’s ability to synthesize realistic defect characteristics. Each column pair shows a real sample on the left and the corresponding generated sample on the right.
+}
+\label{fig:air}
+\end{strip}
+
+\end{document}

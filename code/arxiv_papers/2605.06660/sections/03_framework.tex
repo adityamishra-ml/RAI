@@ -1,0 +1,110 @@
+\section{Method: The {\method} Framework}
+\label{sec:framework}
+Verifier-backed hard problem generation ({\method}) is a three-party self-play framework designed to generate mathematical problems that are valid, novel, and challenging. It extends the standard setter--solver self-play paradigm by introducing a verifier: the setter proposes a problem-reference pair, the solver provides feedback on its empirical difficulty, and the verifier validates the pair's correctness. During training, generated pairs are first checked for validity, and only verifier-accepted pairs are scored for difficulty or used to train the solver. This ensures that invalid or underspecified pairs are excluded from downstream processes, mitigating reward hacking and ensuring the quality of generated problems.
+
+\paragraph{Setter $\mathrm{Q}$.}
+The setter $\mathrm{Q}$ is responsible for generating problem-reference pairs $(x,y^\star)$, where $x$ denotes a proposed mathematical problem and $y^\star$ is its reference solution. This extends the conventional self-play formulation, where the setter typically only needs to propose a problem without a reference solution. In our framework, the reference solution $y^\star$ is also part of the generated output. This inclusion enables verifiable validity checks and provides a target against which solver outputs can be evaluated. 
+The setter's role is architecture-agnostic: it can modify existing problems, compose multiple seed problems, or synthesize entirely new problems from broader contextual information. 
+In this work, we instantiate $\mathrm{Q}$ as an LLM conditioned on seed problem-reference pairs. 
+Unlike fixed hand-designed problem generators, such as template libraries or rule-based perturbation systems, our LLM-based setter is trained with feedback from both the solver and the verifier. The training signal incentivizes the setter to generate problems that are not only difficult for the solver but also formally valid according to the verifier's criteria.
+
+\paragraph{Solver $\mathrm{S}$.}
+The solver $\mathrm{S}$ is another model whose failures reflect the difficulty of problems. Given a generated problem $x$, the solver produces solution attempts under a fixed sampling budget, and its empirical accuracy $\mathrm{Acc}_S(x, y^\star)$, defined as the proportion of correct solutions, serves as the difficulty signal in the {\method} framework. This role aligns with the solver's function in standard reinforcement-learning or self-play settings: it learns to solve problems, while its current limitations reveal which problems are sufficiently challenging. A key distinction in {\method} is that solver failure only contributes to the setter's training signal if the verifier first accepts the corresponding problem-reference pair. This decouples validity from difficulty, ensuring that the setter is not rewarded for generating invalid or underspecified problems that the solver cannot answer.
+
+\paragraph{Verifier $\mathrm{V}$.}
+The verifier $\mathrm{V}$ validates the generated pair $(x,y^\star)$ by checking whether it meets a predefined acceptance criterion. In this work, we instantiate two distinct types of verifiers--hard verifiers and soft verifiers to accommodate different task constraints and availability of formal validation tools. 
+Hard verifiers are usually external computational checks to provide definitive validity judgments. For example, in the context of indefinite integrals, we use SymPy (a symbolic mathematics library) to verify that the proposed antiderivative correctly differentiates to the integrand. Hard verifiers offer high auditability and correctness guarantees when such formal checks are feasible.
+In contrast, soft verifiers use LLMs to validate problem-reference pairs.
+While soft verifiers may introduce noise compared with hard verifiers, they provide a generalizable solution that can be applied to a broader range of mathematical tasks where formal symbolic checks are unavailable or impractical.
+
+\paragraph{Training.}
+The introduction of the verifier addresses a critical limitation of vanilla self-play: without a validity check, the setter can exploit reward signals by generating invalid or underspecified problems that the solver fails to answer, leading to spurious difficulty. In {\method}, the setter's reward is conditioned on verifier acceptance, ensuring that solver failure only contributes to the reward if the problem-reference pair is valid. Formally, the setter's reward function is defined as:
+\begin{equation}
+R_{\mathrm{Q}}(x,y^\star)
+=
+\mathbf{1}_{[V(x,y^\star)=1]}\left(1-\mathrm{Acc}_S(x,y^\star)\right),
+\label{eq:verify-score}
+\end{equation}
+where $\mathrm{Acc}_S(x,y^\star)$ is estimated under a fixed sampling protocol. If the verifier rejects the pair~(when $V(x,y^\star)=0$), the solver's failure does not contribute to the reward. {This design separates validity from difficulty}, preventing invalid problem-reference pairs from being {treated} as hard examples.
+
+This differs from consensus-backed reward mechanisms, in which the reference answer is determined via majority voting across multiple solver runs, and problem validity is indirectly gauged by the degree of agreement among these outputs. 
+In our framework (Eq.~\ref{eq:verify-score}), solver behavior only influences the setter's reward after the verifier has confirmed validity. 
+The practical {\method} pipeline follows a consistent high-level workflow across tasks: (1) collect cold supervised fine-tuning (SFT) data; (2) initialize the setter via cold SFT; (3) train the setter using verifier-backed reward; (4) sample generated problem pools; (5) apply verifier and data-quality filters; (6) score accepted pairs by solver difficulty; and (7) use selected pairs for challenge evaluation or solver training.
+
+For solver training, the verifier gate is applied at the data level. Let $\mathcal{D}_{\mathrm{V}}=\{(x,y^\star):V(x,y^\star)=1\}$ denote the verifier-accepted training pool. For each $(x,y^\star)\in\mathcal{D}_{\mathrm{V}}$, the solver receives the usual task-correctness reward, written at the problem level as
+\begin{equation}
+R_{\mathrm{S}}(x,y^\star)
+=
+\mathrm{Acc}_{S}(x,y^\star),
+\qquad (x,y^\star)\in\mathcal{D}_{\mathrm{V}}.
+\label{eq:solver-reward}
+\end{equation}
+Compared with training on unverifiable synthetic pairs, this data-level verifier gate avoids introducing invalid problem-reference pairs into the solver's reinforcement-learning signal.
+
+The resulting procedure alternates between setter generation, verifier acceptance, solver-based difficulty scoring on accepted pairs, and downstream use of verifier-accepted pools. Algorithm~\ref{alg:vhg} in Appendix~\ref{app:implementation-details} gives the full pseudocode. In Sections~\ref{sec:integration} and~\ref{sec:math}, we instantiate the verifier $\mathrm{V}$ with a SymPy exact checker and an LLM-as-a-judge verifier, respectively.
+
+\section{Instantiations of VHG with Hard and Soft Verifiers}
+In this section, we introduce in detail how to apply the VHG framework to generate difficult and valid problems with two exemplar tasks. 
+For VHG with a hard verifier, we choose the task of indefinite integral, which provides a self-contained testbed where symbolic verification is available.
+We then apply VHG with a soft verifier to general math to demonstrate the broader use of VHG.
+
+\subsection{Hard Verifier on Indefinite Integral}
+\label{sec:integration}
+
+Indefinite integral provides a perfect testbed for VHG with hard verifiers.
+The problem-reference pair $(x,y^\star)$ becomes $(f,F)$, where $f$ and $F$ are the \textit{integrand} and the corresponding \textit{antiderivative}. 
+This form allows us to strictly check the validity of any generated pair $(f,F)$.
+In practice, we use SymPy to first validate the format of both $f$ and $F$.
+Then we take the derivative $F'$ of $F$, and check whether $F'$ equals $f$.
+The hard verifier for indefinite integral can be formulated as 
+\begin{equation}
+V_{\mathrm{int}}(f,F)
+=
+\mathbf{1}_{\!\left[(f,F)\in \mathcal{A}_{\mathrm{format}}\cap \mathcal{A}_{\mathrm{match}}\right]},
+\label{eq:integration-score}
+\end{equation}
+where $\mathcal{A}_{\mathrm{format}}$ denotes the set of well-formed formulas and $\mathcal{A}_{\mathrm{match}}$ denotes the set of $(f,F)$ pairs with matched $F'$ and $f$.
+
+\subsection{Soft Verifier on General Math}
+\label{sec:math}
+We extend the VHG framework to general math tasks by replacing hard verifiers with soft ones.
+Specifically, for a generated problem-reference pair $(x,y^\star)$, we use LLMs to verify its validity.
+General math is more open-ended than indefinite integral and therefore more exposed to reward hacking through malformed, underspecified, or superficially hard generations \citep{khalaf2025inference,helff2026gaming}.
+We use explicit validation rules to make the judge's decision better grounded: before judge evaluation, a hard-coded filter rejects malformed outputs, missing or multiple final answers, trivial copies, and other failures that do not require model judgment. 
+The LLM judge then checks the validity of both the problem and the answer, as well as their correspondence. 
+The verifier can be formulated as
+\begin{equation}
+V_{\mathrm{math}}(x,y^\star)
+=
+\mathbf{1}_{\!\left[
+(x,y^\star)\in
+\mathcal{A}_{\mathrm{filter}}
+\cap
+\mathcal{A}_{\mathrm{LLM}}
+\right]}.
+\label{eq:judge-valid}
+\end{equation}
+where $\mathcal{A}_{\mathrm{filter}}$ denotes the hard-coded filter and $\mathcal{A}_{\mathrm{LLM}}$ denotes the LLM judge. We show our prompts for the soft verifier in Appendix~\ref{app:soft-verifier-prompts}; the rubric is task-specific and can be extended with additional checks when stronger validation criteria are available.
+
+For both hard and soft verifier settings, to make sure setter $Q$ generates a diverse set of problems, we use existing datasets as seed sets and randomly feed seed problems as hints for $Q$ to generate harder ones. 
+We initialize the setter $Q$ by supervised finetuning on a small group of examples of problem generation. The details can be found in Appendix~\ref{app:implementation-details}.
+
+\begin{table}[t]
+\caption{Representative seed-to-generated examples. The examples illustrate structural changes made by the setter in each task.}
+\label{tab:seed-generated-examples}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{p{0.15\textwidth}XXX}
+\toprule
+Task & Original seed & Generated problem & Transformation illustrated \\
+\midrule
+\shortstack[l]{Indefinite\\integral} & Seed function $-1/x$ & $\displaystyle \int \frac{\sin(\ln |x|)-\cos(\ln |x|)}{x^2}\,dx$ & Product-style modification hides a reciprocal derivative inside a logarithmic oscillatory term. \\
+\shortstack[l]{Indefinite\\integral} & Seed function $x-\arctan(x)$ & $\displaystyle \int \frac{-x^2+2x\arctan(x)}{(1+x^2)^2}\,dx$ & Rational wrapping turns a simple inverse-trigonometric seed into a quotient-rule problem. \\
+\shortstack[l]{Indefinite\\integral} & Seed function $e^x-2\sqrt{x}$ & $\displaystyle \int \frac{e^x(2x+1)-1}{2\sqrt{x}}\,dx$ & Multiplication by $\sqrt{x}$ combines exponential and radical terms in the final integrand. \\
+General math & How many positive divisors does $6!$ have? & How many positive divisors of $10!$ are perfect squares? & Adds a square-divisor constraint, requiring parity reasoning over prime exponents. \\
+General math & What is the base-$2$ representation of $84_{10}$? & Convert the base-$5$ number $123_5$ to base $2$. & Changes direct base conversion into a two-stage conversion through decimal form. \\
+General math & Fully factor $2x^2-8$. & Fully factor $12x^4-27$. & Moves from a quadratic common-factor pattern to a quartic difference-of-squares structure. \\
+\bottomrule
+\end{tabularx}
+\end{table}

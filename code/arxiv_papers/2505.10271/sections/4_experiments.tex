@@ -1,0 +1,149 @@
+\section{Experiments}
+\label{s:experiments}
+RainPro-8 is implemented with PyTorch \citep{pytorch} and PyTorch Lightning \citep{pytorch_lightning}, trained for 100k steps using a batch size of 16, validating every 2,000 steps. Training uses a static learning rate of 3\mbox{\textsc{e-}}4, AdamW optimizer with a weight decay of 0.1 and betas \((0.9, 0.999)\), Exponential Moving Average (EMA) decay of 0.99975, dropout of 0.1, maximum stochastic depth \citep{stochastic-depth} of 0.2, and lead time decay rate of 10. We use 256 channels throughout the entire network, totaling 36.7 million parameters. Any other network hyperparameters follow those of MetNet-3 \citep{metnet3}. The model with the lowest validation loss is selected. Training is performed on an NVIDIA H100 SXM5 GPU and requires approximately 13 hours (cf. App. \ref{appendix:resources}).
+
+We use multiple data sources as input to our precipitation forecasting model, each matched to its supported spatial resolutions. RainViewer\footnote{\url{https://www.rainviewer.com/}} radar composites serve as high-resolution ground truth at 4km and 8km resolutions to capture local detail and broader context. Satellite imagery from EUMETSAT\footnote{\url{https://user.eumetsat.int/data/satellites/meteosat-second-generation}} provides cloud-related features at 8km resolution, and NOAA’s GFS\footnote{\url{https://registry.opendata.aws/noaa-gfs-bdp-pds}} provides atmospheric variables and precipitation forecasts at 16km resolution. Topographical information from Copernicus DEM\footnote{\url{https://registry.opendata.aws/copernicus-dem}} is incorporated at 4km resolution. To ensure consistency across these heterogeneous sources, all datasets are resampled to achieve spatial and temporal alignment. They further undergo normalization, clipping, and binning to handle varying scales and precipitation skewness. The data cover one year and over one million samples, with defined training, validation, and testing splits to ensure reliable model evaluation. Details on data, preprocessing, and samples in App. \ref{s:dataset}.
+
+We use Critical Success Index (CSI) \citep{csi} at different thresholds, a standard accuracy metric in precipitation nowcasting \citep{metnet3, earthformer, cascast}, and Continuous Ranked Probability Score (CRPS) \citep{crps}, which assesses alignment of predicted probability distribution with observed values, rewarding sharp and reliable predictions. Fractions Skill Score (FSS) \citep{fss} accounts for intensity shifts and offers tolerance to translation and deformation. Frequency Bias Index (FBI) \citep{fbi} quantifies over- and underforecasting, but not forecast quality. We also report Mean Absolute Error (MAE) and Mean Squared Error (MSE), but note that they are sensitive to high frequency of no-rain cases and thus less suitable for skewed distributions \citep{metnet3} (cf. App. \ref{appendix:metric_definition}).
+%
+Taking inspiration from the thresholding approach in MetNet \citep{metnet2}, intensity-based metrics use the mean of the highest activated bucket of the cumulative output distribution. A bucket is activated if its predicted probability mass exceeds the corresponding threshold, where thresholds are computed for each bucket and lead time using the validation set. This approach effectively captures rare high-precipitation events, which tend to have lower predicted probability masses. 
+
+\subsection{Performance Evaluation}
+RainPro-8 is benchmarked against global NWP GFS\footnote{\url{https://registry.opendata.aws/noaa-gfs-bdp-pds}}, and PySTEPS \citep{pysteps} which extrapolates radar echoes with a 512 km context. GFS forecasts are bilinearly interpolated to 2 km/px and temporally aligned to 10 min for radar comparison. No other deep-learning nowcasting model can learn from all our input sources: Earthformer \citep{earthformer} and SimVP \citep{simvp} operate only on radar with fixed resolution and coverage, and other data sources cannot be handled by their architectures. For fairness, all models use the same input region (with added context) but are evaluated only on the central target region, including a radar-only RainPro-8 variant (RainPro-8R) to demonstrate that our approach provides further performance benefits beyond its multiple data source capabilities. SimVP, which produces outputs matching its input length, is run autoregressively with inputs interpolated from 4 km to 2 km to achieve the target resolution. Earthformer is trained at 4 km due to attention limits, with outputs upsampled to 2 km for evaluation.
+%
+MetNet-3 \citep{metnet3} is challenging to evaluate due to its private code, reliance on US-specific data, and substantial computational requirements (227M parameters trained on 512 TPU v3 cores over 7 days). MetNet-3* is our faithful reimplementation of the architecture and training described in the original paper, adapted to our data and compute constraints, presenting a reproducible competitor under fair conditions. It incorporates lead time conditioning and cross-entropy loss, and it only computes the loss on the high-resolution precipitation maps, not on accumulated rain or NWP initial state since we do not perform densification from weather stations.
+
+As shown in Table \ref{all_metrics}, RainPro-8 outperforms all competitors on both precipitation metrics, CSI and FSS. 
+RainPro-8 performs slightly better than MetNet-3*, and offers additional advantages: a \(48\times\) inference speedup through single-step prediction and more coherent probability maps, enabled by the ordinal-consistent loss that accounts for class ordinality in probabilistic forecasts. RainPro-8R surpasses existing radar-only baselines, demonstrating that our approach offers superior performance, but also lagging behind RainPro-8 at longer lead times, underscoring the benefit of our multi-source integration in our full model. 
+%
+FBI indicates that RainPro-8 slightly overpredicts precipitation, Earthformer and SimVP significantly underpredict, and PySTEPS is the least biased. Although SimVP and Earthformer achieve lowest MAE and MSE due to their MSE loss, these do not translate into higher CSI or FSS, likely suffering from impact of the dominating no-rain class. 
+
+\begin{table}
+    \caption{Performance (CSI, FSS), bias (FBI), error (MAE, MSE) across lead times and intensities.}
+    \label{all_metrics}
+    \begin{center}
+    \begin{tabular}{lcccccc}
+    \toprule
+    Model & Radar-only? & CSI (\(\uparrow\)) & FSS (\(\uparrow\)) & FBI (\(\approx 1\)) & MAE (\(\downarrow\)) & MSE (\(\downarrow\)) \\
+    \midrule
+    RainPro-8 (ours) & \(\times\) & \textbf{0.279} & \textbf{0.537} & 1.262 & 0.126 & 1.503 \\
+    MetNet-3* & \(\times\) & 0.270 & 0.517 & 1.318 & 0.132 & 1.620 \\
+    GFS & \(\times\) & 0.110 & 0.253 & 0.780 & 0.164 & 1.453 \\
+    PySTEPS & \(\surd\) & 0.149 & 0.364 & \textbf{0.983} & 0.162 & 2.324 \\
+    RainPro-8R & \(\surd\) & 0.229 & 0.449 & 1.346 & 0.144 & 1.735 \\
+    Earthformer & \(\surd\) & 0.111 & 0.267 & 0.163 & \textbf{0.110} & 1.358 \\
+    SimVP & \(\surd\) & 0.122 & 0.287 & 0.189 & 0.118 & \textbf{1.340} \\
+    \bottomrule
+    \end{tabular}
+    \end{center}
+\end{table}
+
+
+Figure \ref{csi-test} illustrates model performance (CSI) at different rain intensities and lead times up to eight hours (further details in App. \ref{appendix:metrics}). Our model demonstrates superior performance across lead times and rainfall thresholds, from light to heavy rain. The skill gap with extrapolation-based PySTEPS grows as lead times increase due to its assumption of constant motion and intensity. The skill gap also widens with lead time, where Earthformer and SimVP lack sufficient input and probabilistic output capabilities. RainPro-8R confirms the impact of lack of additional data sources over time. In contrast, GFS shows a skill gap at shorter lead times because of its longer convergence time. Performance is slightly lower for all models at higher precipitation intensities, likely due to complexity in forecasting extreme weather, which often involves more chaotic and unpredictable patterns.
+
+\begin{figure}[h]
+\begin{center}
+  \includegraphics[width=0.8\columnwidth]{resources/plots/csi_lt_plot_small.pdf}
+  \caption{Critical Success Index (CSI) across different thresholds and lead times.}
+  \label{csi-test}
+\end{center}
+\end{figure}
+
+
+Figure \ref{viz-comparison} visualizes a \(1000^2\textit{km}^2\) cropped region of at least 4 target patches of \(512^2\textit{km}^2\), at 3 lead times (Europe-wide in App. \ref{appendix:visualizations}). RainPro-8 effectively captures areas with rainfall, both in intensity and location, with some blurriness as lead time increases uncertainty. GFS shows major deviations from ground truth, with large differences in intensity and rain-covered areas. PySTEPS struggles to capture changes in intensity or account for non-linear motion patterns at later lead times as it only extrapolates the latest radar image. RainPro-8R, Earthformer, and SimVP cannot exploit additional data, and the latter two suffer from MSE loss favoring no-rain events.
+
+\begin{figure}[h]
+\begin{center}
+  \includegraphics[width=\columnwidth]{resources/comparisons/2024-01-23T11_20_00_limited_bbox.pdf}
+  \caption{Sample ground truth and forecasts for different models at selected lead times with origin at 2024-01-23 11:20 UTC in cropped region. Dark grey areas indicate regions beyond radar coverage.}
+  \label{viz-comparison}
+\end{center}
+\end{figure}
+
+\subsection{Ablation Studies}
+Table \ref{ablation} shows ablation studies of our ordinal-consistent loss, single-pass predictions, lead time weighting and multi-source input, 
+compared to MetNet-3* using non-ordinal cross-entropy loss and lead time conditioning \citep{metnet3}. Results confirm the effectiveness of our approach, and the contribution of each of our design choices and learning strategies. 
+%
+The slight yet consistent gains of our model over the cross-entropy-based model (cf. App \ref{appendix:robustness}) are due to the latter enforcing ordinality only at inference time via cumulative probability computation, rather than learning it during training. Compared to models using lead time conditioning, our single-pass prediction not only improves inference speed (cf. App \ref{appendix:resources}) but also delivers superior performance across metrics. Excluding lead time weights leads to a noticeable drop in performance. Finally, an architecture capable of integrating all available data is key to top accuracy compared to radar-only RainPro-8R.
+%
+\begin{table}[H]
+  \caption{Ablation loss function, timesteps per forward pass, lead time weights, data sources.}
+  \label{ablation}
+  \begin{center}
+  \begin{tabular}{lccccccc}
+    \toprule
+    Model & \(\mathcal{L}\) & T\textsubscript{size} & OC\textsubscript{ltw} & Srcs. & CRPS \((\downarrow)\) & CSI \((\uparrow)\) & FSS \((\uparrow)\) \\
+    \midrule
+    RainPro-8 (ours) & OC & 48 & \(\surd\) & \(\surd\) & \textbf{0.06096} & \textbf{0.2791} & \textbf{0.5367} \\
+    \hspace{5pt} CE loss (no OC) & CE & 48 & \(\surd\) & \(\surd\) & 0.06098 & 0.2787 & 0.5357 \\
+    \hspace{5pt} Lead time conditioning & OC & 1 & - & \(\surd\) & 0.06203 & 0.2695 & 0.5191 \\
+    \hspace{5pt} No lead time weights & OC & 48 & \(\times\) & \(\surd\) & 0.06156 & 0.2733 & 0.5258 \\
+    \hspace{5pt} Radar-only (RainPro-8R) & OC & 48 & \(\surd\) & \(\times\) & 0.06574 & 0.2289 & 0.4491 \\
+    MetNet-3* & CE & 1 & - & \(\surd\) & 0.06199 & 0.2697 & 0.5173 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+\end{table}
+%
+%
+\subsection{Probability Maps}
+RainPro-8 not only outperforms baselines in precipitation intensity forecasts but also quantifies uncertainty for each intensity. Figure \ref{probability_map} displays probability maps and ground truth for two rain intensities and lead times (same sample and crop as Figure \ref{viz-comparison}), with intensities derived from these probabilities. Uncertainty is higher for longer lead times and light rain, reflecting the challenge of predicting scattered light rain far into the future at high resolution. Higher intensities are predicted with lower probabilities because of their low likelihood, particularly at extended lead times. The model ensures consistency by never assigning higher probabilities to higher precipitation levels.
+
+\begin{figure}[h]
+\begin{center}  \includegraphics[width=0.8\columnwidth]{resources/probabilities/2024-01-23T11_20_00_bbox.pdf}
+  \caption{Ground truth and RainPro-8 probability map for different rain intensities and lead times, origin at 2024-01-23 11:20 UTC. Dark grey areas indicate regions beyond radar coverage.}
+\label{probability_map}
+\end{center}
+\end{figure}
+
+
+\subsection{Attribution}
+\label{attribution}
+We analyze RainPro-8 with Integrated Gradients (IG) \citep{integrated_gradients}, as in MetNet-2 \citep{metnet2}, attributing predictions to inputs to reveal how data sources are used. Rather than isolating each source with separate experiments, we use IG to assess their relative importance across lead times and variables (cf. App. \ref{appendix:integrated_gradients}). Results show recent high-res radar drives short lead times, while low-res radar gains value around 4 hours for broader coverage. Beyond 4 hours, satellite data becomes more useful, though visible channels contribute little due to daytime limits. GFS variables become more influential for longer lead times, with key contributors including wind components, vertical velocity, storm motion parameters, specific humidity, and surface metrics such as pressure and the Best Lifted Index (a measure of atmospheric instability), which are particularly relevant for forecasting cloud movement, precipitation, and thunderstorms. GFS forecasts become increasingly impactful at longer lead times, while less relevant for the first 4 hours.
+
+
+\subsection{Radar-Only Short-Term Nowcasting (SEVIR Benchmark)}
+While RainPro-8 targets 8-hour high-resolution precipitation forecasts using multi-source data, we also evaluate a radar-only short-term version (RainPro-2R) for 2-hour predictions on the SEVIR benchmark for direct comparison with existing nowcasting models (App.~\ref{appendix:sevir}).
+%
+Table~\ref{sevir_benchmark} shows RainPro-2R outperforms state-of-the-art deterministic models. Compared to generative models, it achieves higher CSI and HSS (pixel-wise metrics) but lower pooled CSI and perceptual metrics (LPIPS, SSIM), reported in \cite{diffcast} (App.~\ref{appendix:sevir}). Pooled CSI only checks whether any pixel within a neighborhood is hit, ignoring how many pixels match, whereas FSS rewards both correct pixels and the fraction of pixels correctly predicted, giving a more nuanced measure of spatial accuracy at full resolution (Figure~\ref{rainpro2r}).
+%
+Perceptual metrics reflect a trade-off: sharper outputs sacrifice per-pixel performance \citep{facl}. RainPro-2R’s probabilistic predictions appear blurrier but capture uncertainty and higher accuracy. RainPro-2R also outperforms DiffCast on CRPS and FSS while being 13× faster at inference.
+%
+These results highlight RainPro’s performance both for the targeted 8-hour multi-source forecasting and SEVIR's short-term radar-only nowcasting setting.
+%
+\begin{table}[h]
+    \caption{SEVIR benchmark; best results in bold per category; $^{\star}$ from DiffCast \citep{diffcast}}
+    \label{sevir_benchmark}
+    \begin{center}
+    \begin{tabular}{llcccccc}
+    \toprule
+    \multicolumn{2}{l}{Method} & CSI \((\uparrow)\) & CSI-p4 \((\uparrow)\) & CSI-p16 \((\uparrow)\) & HSS \((\uparrow)\) & LPIPS \((\downarrow)\) & SSIM\((\uparrow)\) \\
+    \midrule
+
+    \multirow{7}{*}{\rotatebox{90}{Deterministic}} 
+        & RainPro-2R & \textbf{0.3524} & \textbf{0.3834} & \textbf{0.4171} & \textbf{0.4501} & \textbf{0.2353} & 0.5966 \\
+        & PhyDnet$^{\star}$ & 0.2560 & 0.2685 & 0.3005 & 0.3124 & 0.3785 & 0.6764 \\
+        & MAU$^{\star}$ & 0.2463 & 0.2566 & 0.2861 & 0.3004 & 0.3933 & 0.6361 \\
+        & ConvGRU$^{\star}$ & 0.2416 & 0.2554 & 0.3050 & 0.2834 & 0.3766 & 0.6532 \\
+        & SimVP$^{\star}$ & 0.2662 & 0.2844 & 0.3452 & 0.3369 & 0.3914 & 0.6304 \\
+        & Earthformer$^{\star}$ & 0.2513 & 0.2617 & 0.2910 & 0.3073 & 0.4140 & \textbf{0.6773} \\
+    \midrule
+
+    \multirow{4}{*}{\rotatebox{90}{Generative}} 
+        & STRPM$^{\star}$ & 0.2512 & 0.3243 & 0.4959 & 0.3277 & 0.2577 & \textbf{0.6513} \\
+        & MCVD$^{\star}$ & 0.2148 & 0.3020 & 0.4706 & 0.2743 & 0.2170 & 0.5265 \\
+        & PreDiff$^{\star}$ & 0.2304 & 0.3041 & 0.4028 & 0.2986 & 0.2851 & 0.5185 \\
+        & DiffCast$^{\star}$ & \textbf{0.3077} & \textbf{0.4122} & \textbf{0.5683} & \textbf{0.4033} & \textbf{0.1812} & 0.6354 \\
+    \bottomrule
+    \end{tabular}
+    \end{center}
+\end{table}
+
+\begin{figure}[h]
+\begin{center}
+\includegraphics[width=\columnwidth]{resources/rainpro2r.pdf}
+  \caption{CRPS and FSS across different neighborhoods, thresholds, and lead times.}
+\label{rainpro2r}
+\end{center}
+\end{figure}
+

@@ -1,0 +1,112 @@
+\section{Localized geometry-conditioned neural operator}
+\label{sec:model_detail}
+
+This section provides the implementation details of the localized geometry-conditioned neural operator used in GeoWind2Plan. Its purpose is to learn a mapping from building-resolved geometric features to local velocity fields under a reference inflow condition. The geometry encoding and model design are inspired by previous work in using 3D FNO for large-scale CFD simulations~\citep{li2023geometry, qin2025data}.
+
+\paragraph{Model design.}
+A high-resolution urban CFD field contains millions to tens of millions of grid cells. Learning a full-domain geometry-to-wind map directly would make each training sample extremely high-dimensional, require more CFD cases, and exceed the memory budget of modest GPUs. We therefore use a shared local neural operator on fixed-size 3D patches. Before cropping, the full urban geometry is encoded at every grid point by geometric features, including occupancy, SDF, \revo{and} MDDF, \revo{together with} coordinates, so each patch carries precomputed information about its surrounding building layout. The same local operator is then applied to all patches. It lifts the input features to a latent field, applies Fourier layers for spatial mixing, uses MLP blocks for channel mixing, and projects the output to the three wind-velocity components. At inference time, overlapping patch predictions are blended into a continuous wind field. This design reduces memory cost, turns each CFD case into many training samples, and allows prediction to be limited to task-relevant regions.
+
+\paragraph{Geometry encoding.}
+The input geometry is represented by occupancy, signed distance function (SDF)~\citep{li2023geometry}, \revo{and} multi-directional distance feature (MDDF)~\citep{qin2025data}, \revo{together with} spatial coordinates. The SDF gives the nearest signed distance to building surfaces. The MDDF complements this scalar distance by measuring, at each grid point, how far unobstructed space extends along a set of rays before reaching a building. We compute MDDF on the full domain before patch extraction, so obstacles outside a later cropped patch can still influence the feature value inside the patch. Two groups of directional rays are used: horizontal rays encode plan-view blockage and opening patterns, while wind-aligned vertical rays encode height-dependent obstruction along the main flow direction. To reduce channel count, the angular MDDF samples are transformed along the direction dimension, and only low-frequency components are retained. In our implementation, the ray directions are densely and uniformly sampled with several dozen angles, and \revo{no more than four} complete low-frequency angular modes are retained after compression. \rev{Each ray distance is capped at a length longer than the $1.2\,\mathrm{km}$ side of a standard block. In practice, almost no finite building distances are truncated, and the cap is reached primarily when a ray encounters no building and therefore replaces an otherwise infinite value.}
+
+\paragraph{CFD data generation.}
+Training labels are generated with CityFFD~\cite{mortezazadeh2022cityffd}, a GPU-based urban airflow solver that uses fast fluid dynamics with large-eddy simulation to resolve building-induced mean flow. CityFFD advances the flow with a semi-Lagrangian scheme and a pressure projection step, and uses high-order interpolation to reduce numerical diffusion on urban-scale grids. \rev{CityFFD has been validated against measured urban wind data~\cite{mortezazadeh2022estimating}.} We use it only to generate offline CFD labels; the planner does not call CityFFD at mission time. \rev{Each simulation covers a region much larger than the urban block. The block itself is resolved by a uniform $4\,\mathrm{m}\times4\,\mathrm{m}\times1.5\,\mathrm{m}$ grid, and it is surrounded by a buffer zone whose grid cells become progressively larger toward the edges of the simulated region. Following standard urban CFD practice, the buffer keeps the boundaries of the simulated region far from the buildings. Only the uniform-grid block is retained as data. Buildings are mapped onto this grid conservatively. Every cell that intersects a building is solid, and gaps narrower than one cell are closed.} The inlet wind follows a power-law profile with exponent $\alpha=0.15$ and reference height $z_{\mathrm{ref}}=10\,\mathrm{m}$\rev{, with a speed of $4\,\mathrm{m/s}$ at the reference height ($2$ and $8\,\mathrm{m/s}$ in the wind-speed tests on block A). Ground and building surfaces are no-slip, the lateral and top boundaries are symmetry boundaries, and the outlet has a constant pressure. Each simulation runs for 20{,}000 time steps of $0.5\,\mathrm{s}$, corresponding to a Courant number of about 0.5 at $4\,\mathrm{m/s}$. The first 10{,}000 steps are discarded, and the supervised target is the average of 500 velocity snapshots saved every 20 steps over the remaining steps.}
+
+\rev{\paragraph{Dataset.} The dataset contains 33 urban blocks from real cities and is publicly available at \url{https://huggingface.co/datasets/UMBE-LAB/CityFFD-UrbanMicroclimate}. Table~\ref{tab:dataset} lists the blocks. The neural operator used in this paper is trained on 23 blocks, uses 3 further blocks only for early stopping, and does not see the remaining 7 blocks, including the evaluation blocks A--E, during training. The training, validation, and unseen blocks do not overlap and share no building geometry or CFD data, and all blocks are simulated with the same solver and boundary-condition setup. The wind-speed and wind-direction evaluations on block A use separate CFD simulations at $2$ and $8\,\mathrm{m/s}$ and with the incoming wind rotated by $30^\circ$ and $60^\circ$.}
+
+\begin{table}[tp]
+\revcolor
+\centering
+\small
+\captionsetup{skip=7pt}
+\caption{\rev{Urban blocks in the dataset. Training blocks are used to train the neural operator, validation blocks are used only for early stopping, and unseen blocks are not used in training. Letters A--E mark the evaluation blocks. Building coverage is the fraction of the block area covered by buildings, and height statistics are computed over all horizontal grid cells covered by buildings. Blocks marked with $^\dagger$ are $3\,\mathrm{km}\times3\,\mathrm{km}$, and all others are $1.2\,\mathrm{km}\times1.2\,\mathrm{km}$.}}
+\label{tab:dataset}
+\renewcommand{\arraystretch}{1.08}
+\begin{tabular}{@{}lllcccc@{}}
+\toprule
+\multirow{2}{*}{{\bfseries\boldmath Block}} & \multirow{2}{*}{{\bfseries\boldmath City}} & \multirow{2}{*}{{\bfseries\boldmath Use}} & \multirow{2}{*}{{\bfseries\boldmath \makecell{Building\\coverage}}} & \multicolumn{3}{c}{{\bfseries\boldmath Building height (m)}} \\
+\cmidrule{5-7}
+ & & & & Mean & Std. & Max \\
+\midrule
+bcn01 & Barcelona & Training & 0.33 & 18.8 & 19.2 & 114.0 \\
+hkg01 & Hong Kong & Training & 0.29 & 37.9 & 37.8 & 193.5 \\
+hkg02 & Hong Kong & Validation & 0.30 & 35.4 & 34.2 & 124.5 \\
+hkg03 & Hong Kong & Training & 0.21 & 33.3 & 37.5 & 109.5 \\
+hkg04 & Hong Kong & Training & 0.19 & 30.3 & 37.4 & 147.0 \\
+hkg05 & Hong Kong & Unseen & 0.24 & 38.9 & 46.4 & 217.5 \\
+hkg06 & Hong Kong & Training & 0.21 & 37.3 & 36.2 & 118.5 \\
+hkg07 & Hong Kong & Training & 0.26 & 41.8 & 43.1 & 211.5 \\
+hkg08 & Hong Kong & Unseen & 0.26 & 42.7 & 34.4 & 147.0 \\
+hkg09 & Hong Kong & Training & 0.19 & 41.1 & 41.5 & 181.5 \\
+hkg10 & Hong Kong & Training & 0.28 & 35.3 & 34.2 & 240.0 \\
+hkg11 & Hong Kong & Training & 0.26 & 33.6 & 30.3 & 178.5 \\
+hkg12 & Hong Kong & Training & 0.18 & 52.3 & 51.7 & 214.5 \\
+hkg13 & Hong Kong & Unseen (A) & 0.18 & 52.4 & 54.1 & 144.0 \\
+lon01 & London & Training & 0.45 & 38.6 & 50.8 & 240.0 \\
+lon02 & London & Validation & 0.28 & 69.6 & 66.7 & 235.5 \\
+mel01 & Melbourne & Training & 0.48 & 34.7 & 41.6 & 219.0 \\
+mel02 & Melbourne & Unseen (C) & 0.36 & 22.5 & 35.9 & 193.5 \\
+mel03 & Melbourne & Training & 0.43 & 44.1 & 40.3 & 240.0 \\
+mel04 & Melbourne & Training & 0.27 & 44.8 & 31.9 & 142.5 \\
+mtr01 & Montreal & Unseen (B) & 0.23 & 35.9 & 44.9 & 202.5 \\
+nbo01 & Nairobi & Training & 0.17 & 14.1 & 27.2 & 184.5 \\
+nbo02 & Nairobi & Training & 0.26 & 15.0 & 20.0 & 121.5 \\
+osa01$^\dagger$ & Osaka & Unseen (E) & 0.27 & 33.0 & 26.0 & 169.5 \\
+sfo01 & San Francisco & Training & 0.39 & 37.9 & 26.0 & 160.5 \\
+syd01 & Sydney & Training & 0.33 & 39.9 & 41.8 & 240.0 \\
+syd02 & Sydney & Unseen (D) & 0.34 & 39.6 & 42.1 & 240.0 \\
+syd03 & Sydney & Training & 0.37 & 13.9 & 14.2 & 145.5 \\
+syd04 & Sydney & Validation & 0.40 & 53.8 & 51.3 & 240.0 \\
+syd05 & Sydney & Training & 0.28 & 19.3 & 24.3 & 157.5 \\
+tor01 & Toronto & Training & 0.30 & 34.4 & 36.1 & 187.5 \\
+tor02 & Toronto & Training & 0.37 & 33.0 & 34.0 & 162.0 \\
+tyo01$^\dagger$ & Tokyo & Training & 0.27 & 33.7 & 29.7 & 180.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tp]
+    \centering
+    \includegraphics[width=0.803\linewidth]{figures_v2/patch_examples.pdf}
+    \caption{\rev{Patch predictions in urban block A without stitching. Left: three patches, each predicted individually. Each row shows the horizontal wind speed from CFD and from the patch prediction, and the magnitude of the velocity error, on the horizontal slice at the mid-height of a $45\times45\times45$ patch ($180\,\mathrm{m}\times180\,\mathrm{m}$ horizontally). Buildings are shown in gray in the error panels. Right: mean velocity error of 40,000 individually predicted patches, averaged over all 45 layers of each patch, at each horizontal position in the patch. The incoming wind blows along $x$.}}
+    \label{fig:patch_examples}
+\end{figure}
+
+\begin{figure}[tp]
+    \centering
+    \includegraphics[width=0.703\linewidth]{figures_v2/stitching_compare.pdf}
+    \caption{\rev{Horizontal wind speed at $75\,\mathrm{m}$ in urban block A reconstructed from the same patch predictions by smooth blending and by a direct cut at the middle of each overlap, compared with CFD.}}
+    \label{fig:stitching}
+\end{figure}
+
+\paragraph{Training and inference.}
+After computing the full-domain feature fields, we extract local 3D samples of size $45\times45\times45$ grid cells. Each sample contains the geometric features in the patch and uses the co-located CFD velocity patch as the target. Patch locations are randomly sampled during training. The model is trained with an RMSE loss on the predicted velocity field. We use a hidden width of 60 and 12 Fourier modes in each spatial direction. The 3D FNO has four Fourier layers. We train with AdamW, weight decay $10^{-4}$, batch size 16, and an initial learning rate of $10^{-2}$, which is halved every 20 epochs by StepLR. The patch-based training procedure turns each CFD simulation into many local supervision samples while preserving large-scale geometric context through the precomputed SDF and MDDF fields. At test time, the same operator can be evaluated on all patches for full-field prediction or only on corridor-intersecting patches for mission-local planning. Directly stitching non-overlapping patch predictions can introduce boundary discontinuities, which are largely removed by overlapping patches and smooth blending at inference time. The inference time is approximately proportional to the total number of predicted grid cells. All training and testing in this work are conducted on a single $32\,\mathrm{GB}$ NVIDIA V100 GPU. Training takes around 7 hours. Since the available CFD dataset is small, data availability is the main bottleneck. Performance is not highly sensitive to hyperparameter choices as long as severe overfitting is avoided.
+
+\begin{table}[tp]
+\revcolor
+\centering
+\small
+\captionsetup{skip=7pt}
+\caption{\rev{Mean velocity error $(\mathrm{m/s})$ over all free-space grid points of each evaluation block, for our neural operator with and without MDDF.}}
+\label{tab:mddf_ablation}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+{\bfseries\boldmath Urban block} & {\bfseries\boldmath A} & {\bfseries\boldmath B} & {\bfseries\boldmath C} & {\bfseries\boldmath D} & {\bfseries\boldmath E} \\
+\midrule
+With MDDF (Ours) & 0.530 & 0.471 & 0.400 & 0.481 & 0.585 \\
+Without MDDF & 0.680 & 0.693 & 0.640 & 0.651 & 0.838 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tp]
+    \centering
+    \includegraphics[width=0.801\linewidth]{figures_v2/mddf_ablation_blockC.pdf}
+    \caption{\rev{Horizontal slices at $75\,\mathrm{m}$ in urban block C. Top: horizontal wind speed with streamlines from CFD and from our neural operator with and without MDDF. Bottom: magnitude of the velocity error of the two predictions relative to CFD, with buildings in gray.}}
+    \label{fig:mddf_ablation}
+\end{figure}
+
+\rev{\paragraph{Patch boundaries and stitching.} A patch predicted on its own is less accurate near its boundary, as Figure~\ref{fig:patch_examples} shows. Measured as the magnitude of the 3D velocity difference from CFD at free-space grid points, the mean error is low in the patch interior and rises toward the boundary, most strongly at the downstream side. At inference time, neighboring patches overlap by at least $40\%$ of the patch size, and each prediction is weighted by a Hann window that decays to nearly zero at the patch boundary. Compared with a direct cut at the middle of each overlap, this smooth blending removes the visible seams (Figure~\ref{fig:stitching}).}
+
+\rev{\paragraph{Effect of MDDF.} We train a second model without the MDDF input channels, with the same architecture and training procedure. Table~\ref{tab:mddf_ablation} compares the mean velocity error of the two models on the five evaluation blocks. Removing MDDF increases the error on every block, by $28\%$ on block A and up to $60\%$ on block C. Figure~\ref{fig:mddf_ablation} shows block C at $75\,\mathrm{m}$. Without MDDF, the predicted wakes behind the buildings are shorter and break up into blocky patches, and the error grows mainly downstream of the buildings.}
+

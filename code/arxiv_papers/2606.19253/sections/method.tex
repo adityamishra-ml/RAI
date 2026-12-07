@@ -1,0 +1,67 @@
+\section{Method}
+\label{sec:method}
+
+Given a set of $K$ posed RGB images $\{I_k\}_{k=1}^{K}$ with metric depth maps $\{D_k\}$ and pinhole camera intrinsics $C_k = (f_x, f_y, c_x, c_y)$ (per-frame focal lengths and principal point), our goal is to construct a single panoramic representation that a pretrained VLM can ingest directly. The representation is built in two steps (\Cref{fig:method}): (1)~extract per-patch features from each view and lift them into 3D world coordinates (\Cref{sec:lifting}), and (2)~reproject the lifted patches onto a shared equirectangular canvas, add a 3D position embedding of each patch's metric coordinates, and assemble the VLM's input sequence with its native 3D-RoPE position encoding (\Cref{sec:projection}). Training proceeds in two stages (\Cref{fig:training_stages}): a stage-1 spatial pretraining phase (\Cref{sec:curriculum}) followed by stage-2 adaptation on downstream target data (\Cref{sec:training}).
+
+% ── Method overview figure ─────────────────────────────────────────────────
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth,trim=19 6 20 0,clip]{pipeline.pdf}
+    \caption{\textbf{Method overview.} Multi-view images are encoded by Qwen3-VL's frozen vision encoder, and lifted patches land at continuous positions on a shared equirectangular panorama. The VLM consumes this representation through its native attention layers.}
+    \label{fig:method}
+\end{figure*}
+
+\subsection{Feature Extraction and 3D Lifting}
+\label{sec:lifting}
+
+Each image $I_k$ is passed through Qwen3-VL's frozen vision encoder~\cite{qwen3vl} to obtain a patch-level feature map $F_k \in \mathbb{R}^{H_f \times W_f \times D}$ at the encoder's grid resolution $H_f \times W_f$ and per-patch feature dimension $D$. Each patch $(u,v)$ is lifted to world coordinates using its depth $z = D_k(u,v)$, intrinsics scaled to the feature-map resolution, and the camera-to-world pose $T_k \in \text{SE}(3)$:
+\begin{equation}
+    \mathbf{p}^{\text{world}}_{u,v} = T_k \begin{pmatrix} (u - c_x)\,z/f_x \\ (v - c_y)\,z/f_y \\ z \end{pmatrix},
+\end{equation}
+where $T_k \in \text{SE}(3)$ acts as $T_k \mathbf{x} = R_k \mathbf{x} + \mathbf{t}_k$, and $(u, v, z)$ follow the OpenCV camera convention (x right, y down, z forward).
+After lifting all $K$ views we obtain a set $\mathcal{P} = \{(\mathbf{p}_i, \mathbf{f}_i, t_i)\}$ of lifted patches, with world coordinates $\mathbf{p}_i \in \mathbb{R}^3$, features $\mathbf{f}_i \in \mathbb{R}^D$, and a per-patch temporal index $t_i \in \{1,\dots,K\}$ recording the position of the source frame in the input video. We carry $t_i$ through to panoramic placement (\Cref{sec:projection}), where it becomes the patch's coordinate on the language model's temporal MRoPE axis.
+
+\subsection{Panoramic Canvas and Position Encoding}
+\label{sec:projection}
+
+We place each lifted patch on an equirectangular canvas defined by its origin $\mathbf{c} \in \mathbb{R}^3$ and orientation $R \in \text{SO}(3)$. The pair $(\mathbf{c}, R)$ is a free design choice and can be set to whatever frame is most natural for the task: an agent pose for situated reasoning, a viewpoint that maximizes scene coverage, or any other reference. Specific conventions used at training and inference are given in \Cref{sec:impl}.
+
+For each lifted patch, we compute the local offset $\mathbf{q}_i = R^\top(\mathbf{p}_i - \mathbf{c}) = (q_x, q_y, q_z)$ in the canvas frame and continuous spherical coordinates: longitude $\theta_i = \operatorname{atan2}(q_x, q_z)$ and latitude $\phi_i = \arctan(-q_y/\sqrt{q_x^2 + q_z^2})$. The image y-axis points downward in the camera frame, so $q_y$ measures the downward direction and the $-q_y$ in the latitude formula gives positive latitude upward.
+
+\paragraph{Continuous positions, not a pixel grid.} A natural alternative is to rasterize the lifted patches onto a fixed pixel grid and reduce cell contents through a hand-designed rule (averaging, depth-based selection, last-write). This collapses patches that project to the same or nearby angular position (for instance occluded surfaces along a common viewing ray or co-located observations from overlapping frames), destroying the distinction between surfaces and replacing a pretrained-attention decision with a fixed reduction. We instead keep each lifted patch as its own input token at its continuous $(\phi, \theta)$ position. Co-located patches remain distinct tokens, disambiguated by the 3D position embedding described below, and the model resolves overlap through attention rather than a pre-baked rule. Rasterization, rendered-pixel, and longitude-seam controls are reported in \Cref{app:representation_controls} and \Cref{app:seam}.
+
+\paragraph{Position encoding.} The VLM uses its stock 3D Rotary Position Embedding (3D-RoPE)~\cite{qwen3vl} unchanged. Only the \emph{content} of the position IDs differs from the standard image/video setting. We set $W$ to the longitude $\theta_i \in [-\pi, \pi]$, $H$ to the latitude $\phi_i \in [-\pi/2, \pi/2]$, and $T$ to the source frame index $t_i \in \{1, \dots, K\}$, with all three linearly rescaled to $[0, 100]$ to stay within the effective positional distribution the model was pretrained on. $T$ retains its standard ``temporal / frame-ordering'' semantics from video. Equirectangular distortion and the longitude seam are discussed in \Cref{app:seam}.
+
+\paragraph{3D position embedding.} A 2D VLM picks up only a class-conditioned scale prior from pixels, not a metric reading of the actual layout. We supply explicit per-patch metric position by encoding the canvas-frame offset $\mathbf{q}_i = (q_x, q_y, q_z)$ as the concatenation of (i) per-axis sinusoids $\{\sin(\omega_k q_a), \cos(\omega_k q_a), q_a\}$ for $a \in \{x, y, z\}$ at 16 log-spaced frequencies $\omega_k \in [0.1, 100]\,\text{rad/m}$, (ii) the same form on the radial primitives $\|\mathbf{q}_i\|$ and $r_{xz} = \sqrt{q_x^2 + q_z^2}$ at 8 log-spaced frequencies $\nu_k \in [0.1, 10]\,\text{rad/m}$, and (iii) the unit-ray direction $\mathbf{q}_i / \|\mathbf{q}_i\|$ as raw passthrough. These radial primitives directly expose quantities relevant to pairwise distance and horizontal-radial reads such as floor area, rather than requiring the model to synthesise them from per-axis components. The 136-channel encoding is projected by a 2-layer MLP with hidden width 64 and added to the patch feature through a learned scalar gate. Injecting metric position in feature space rather than as additional RoPE dimensions keeps 3D-RoPE's pretrained angular and temporal semantics intact, and lets the VLM attend to metric position through the same content-attention pathway it uses for any other feature.
+
+\subsection{Spatial Pretraining Curriculum}
+\label{sec:curriculum}
+
+Spatial reasoning is difficult to acquire from downstream QA alone. The supervision is indirect, target-task distributions are narrow, and scene-appearance cues dominate the gradient before any geometric reading forms, so a model fits the per-template answer marginal long before it learns to read the input. Once that prior is absorbed it is hard to displace, since switching to a geometric readout requires a transient drop in accuracy that the QA gradient is not strong enough to reward. We therefore want supervision in which the answer follows causally from the input geometry, with no language-prior or scene-memorisation shortcut. The panoramic canvas is the natural input format for it: arbitrary 3D content can be placed at any world position with metric coordinates carried in the per-patch embedding, so the geometric answer can be read directly from the placements through the same path the model uses on a real scene.
+
+\paragraph{Curriculum objects.} Placing recognisable real objects on the canvas can weaken the supervision we are trying to provide, since doors tend to be the same height and bathrooms a fairly consistent size, so a model that has seen enough scenes can often answer geometric questions from class identity alone. In our default formulation we populate a box-sized area of the canvas with a single feature patch sampled from a real scene, and refer to that placement in the prompt by inserting the same patch where a class name would appear. This inline copy keeps the MRoPE position of its slot in the prompt text, like any other token, rather than the longitude/latitude canvas position carried by its counterpart on the canvas. It also receives the additive 3D position embedding. Removing object identity as a shortcut makes the tasks rely primarily on the known geometry of the placements and their references. The patch is drawn from a precomputed pool of activations harvested from training-source scenes of ScanNet~\cite{dai2017scannet}, ScanNet++~\cite{yeshwanthliu2023scannetpp}, and ARKitScenes~\cite{dehghan2021arkitscenes}, so the vision encoder treats it as ordinary visual content. An alternative class-labelled scheme based on EmbodiedScan~\cite{embodiedscan} object features, and a head-to-head VSI-Bench comparison, are reported in \Cref{app:synthetic_vs_real}.
+
+\paragraph{Task types.}  To learn geometry-based spatial understanding we construct a compact set of tasks generated on-the-fly across six families:
+\begin{itemize}
+    \item \textbf{Metric measurement.} Surface-to-surface distance between two placed objects, relative-distance comparisons (which of several candidates is closer to a reference, matching VSI-Bench's relative-distance task), and floor-area readout as a room-size signal.
+    \item \textbf{Egocentric direction.} ``Left / right / front / back'' queries from a chosen viewpoint, at three difficulty levels, plus an $o$'clock-direction variant and a camera-perspective variant matching downstream SI-style queries.
+    \item \textbf{Multi-turn navigation.} $N$-turn path queries between two placed targets, $N \in \{1,2,3,4\}$.
+    \item \textbf{Observability.} When a placement first becomes visible along the frame sequence (appearance-order), and whether a target is visible from a given pose.
+    \item \textbf{Counting.} Counts of placed objects under divisibility conditions (parity, divisibility by three) or location conditions (placements on the agent's left, right, front, or back).
+    \item \textbf{Multi-target bounding-box readout.} Two to four placed objects, with the prompt asking for each one's 3D bounding box in canonical order.
+\end{itemize}
+
+\subsection{Two-Stage Training}
+\label{sec:training}
+
+% ── Two-stage training schematic ───────────────────────────────────────────
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth,trim=17 2 17 2,clip]{stages.pdf}
+    \caption{\textbf{Two-stage training.} Stage 1 trains LoRA~\cite{lora} adapters and the 3D position embedding on the spatial pretraining curriculum, where objects placed on an otherwise empty canvas and their inline references carry the geometric signal. Stage 2 merges the stage-1 adapter back into the base language model and trains a fresh, smaller adapter on real-scene downstream QA. Token embeddings stay frozen across both stages.}
+    \label{fig:training_stages}
+\end{figure}
+
+\paragraph{Stage 1: spatial pretraining.} We train on the spatial pretraining curriculum alone, teaching the geometric reasoning skills downstream 3D-QA depends on under supervision designed to suppress the scene-prior shortcuts available in real-scene QA. Because each curriculum sample carries far fewer tokens than a full scene panorama, stage 1 is cheap to run and we can afford a long training schedule.
+
+\paragraph{Stage 2: target adaptation.} We \emph{merge} the stage-1 LoRA weights back into the base language model and train a fresh, lower-rank LoRA adapter ($r{=}64$) on top, on a weighted mixture of downstream spatial QA (SQA3D, VSI-Bench-style data, and ViCA-family corpora). Merging freezes the stage-1 update into the base weights, and the lower rank of the new adapter limits how far stage~2 can drift from the stage-1 geometric reading while still allowing answer-format adaptation.

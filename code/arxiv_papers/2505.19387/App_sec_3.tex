@@ -1,0 +1,2249 @@
+\section{Algorithm Implementations and Proofs in Section~\ref{sec:method and analysis}}
+
+
+\subsection{Practical implementations of CAID}
+\label{app:practical implementation}
+
+We present two practical implementations of CAID in Algorithm~\ref{alg:Dual-based training algorithm}, one in a model-based setting and the other in a preference-based setting: Algorithm~\ref{alg:Dual-based training algorithm model-based} and Algorithm~\ref{alg:Dual-based training algorithm preference-based}.  These implementations build on the one-shot algorithms~\cite{huang2024one} to address constrained alignment via iterative dualization. 
+
+In the model-based setting, we are given the downstream reward and utility models $(r,\{g_i\}_{i\,=\,1}^m)$ and a prompt dataset $\mathcal{D}$. We present a model-based constrained alignment method (MoCAID) in Algorithm~\ref{alg:Dual-based training algorithm model-based}. To perform the dual subgradient step of Algorithm~\ref{alg:Dual-based training algorithm}, at time $t$, we collect an online dataset of $(\bx,\by) \sim \mathcal{D}\circ\pi_{\theta(t)}$ and use it to estimate a subgradient $u(\lambda(t))= \partial_\lambda L(\pi_{\theta(t)},\lambda(t))$:
+\[
+u(\lambda(t))
+\; = \;
+\mathbb{E}_{(\bx,\by)\,\sim\,\mathcal{D}\circ\pi_{\theta(t)}}\left[\,h(\bx,\by)\,\right]
+\]
+where $h(\bx,\by)\DefinedAs g(\bx,\by) - \mathbb{E}_{\pi_{\text{ref}}}[ \,g(\bx,\by)\,] -b$.
+
+To implement the LLM policy optimization step in Algorithm~\ref{alg:Dual-based training algorithm}, we use the formulation of RLHF as maximum likelihood in direct preference optimization (DPO)~\cite{rafailov2024direct}. Denote $r_{\lambda(t+1)} \DefinedAs r + (\lambda(t+1))^\top g$ as a composite reward at time $t+1$. Thus, implementation of DPO warrants generating pseudo preferences that are associated with the composite reward $r_{\lambda(t+1)}$. Specifically, we draw a batch of $(\bx,\by_0,\by_1)$-triples with a prompt $\bx\sim\mathcal{D}$ and two responses $(\by_0,\by_1)$ that are sampled independently from a reference model, e.g., $\pi_{\text{ref}}$. Then, we construct a pseudo preference $\one_{r_{\lambda(t+1)}}(\by_1\succ\by_0) \in \{0,1\}$ for the two responses by sampling them from a synthetic Bradley-Terry model:
+\begin{equation}\label{eq:BT model}
+\mathbb{P}\left(\one_{r_{\lambda(t+1)}}(\by_1\succ\by_0) = 1\,\vert\,\bx\right) 
+\; = \;
+\sigma\left(r_{\lambda(t+1)}(\bx,\by_1) - r_{\lambda(t+1)}(\bx,\by_0) \right)
+\end{equation}
+where $\sigma(\cdot)$ is the sigmoid function. We re-label the two responses as $\by_+ \DefinedAs \by_{\one_{r_{\lambda(t+1)}}(\by_1\succ\by_0)}$ and $\by_-\DefinedAs \by_{1-\one_{r_{\lambda(t+1)}}(\by_1\succ\by_0)}$. We denote the set of newly ranked triples $(\bx,\by_{+},\by_{-})$ as $\mathcal{D}_{\lambda(t+1)}^\dagger$. By applying the maximum likelihood objective of DPO~\cite[Equation~(7)]{rafailov2024direct} to the pseudo preference dataset $\mathcal{D}_{\lambda(t+1)}^\dagger$, we reduce the LLM policy optimization step of CAID to
+\[
+\maximize_{\theta\,\in\,\Theta}\;
+\mathbb{E}_{(\bx,\by_+,\by_-)\,\sim\,\mathcal{D}_{\lambda(t+1)}^\dagger}
+\left[
+\log \sigma \left( 
+\beta 
+\log \frac{\pi_\theta(\by_+\,\vert\,\bx)}{\pi_{\text{ref}}(\by_+\,\vert\,\bx)}
+-
+\beta 
+\log \frac{\pi_\theta(\by_-\,\vert\,\bx)}{\pi_{\text{ref}}(\by_-\,\vert\,\bx)}
+\right)
+\right].
+\]
+The pseudo preference-based DPO is also employed in~\cite{liu2024enhancing,huang2024one}, albeit with different dual updates that are found to be biased or unstable when evaluated in practice. We note that other DPO variants, such as SimPO~\cite{meng2024simpo}, could also be used for the LLM policy optimization step in MoCAID, though this is beyond the scope of our work. 
+
+\begin{algorithm}[H]
+	\caption{{\underline{M}odel-based \underline{C}onstrained \underline{A}lignment via \underline{I}terative \underline{D}ualization (MoCAID)}}
+    \label{alg:Dual-based training algorithm model-based}
+	\begin{algorithmic}[1]
+		\State \textbf{Input}: reference model $\pi_{\text{ref}}$, initial dual $\lambda_{\text{init}}$, reward and utility models: $r$, $\{g_i\}_{i\,=\,1}^m$, stepsize $\eta$, total iteration $T$, regularization parameter $\beta$, and thresholds $\{b_i\}_{i\,=\,1}^m$.
+        \State \textbf{Initialization}: $\lambda(0) = \lambda_{\text{init}}$ and $\pi_{\theta^\star(0)} =  \pi_{\text{ref}}$.
+        \State Collect an offline dataset of $g(\bx,\by)$ with $(\bx,\by)\sim\mathcal{D}\circ \pi_{\text{ref}}$.
+        \State Estimate $\mathbb{E}_{\pi_{\text{ref}}}[ \,g(\bx,\by)\,]$ with the offline dataset.
+        \For{$t = 0, 1, 2,\ldots, T-1$}
+        \State Dual subgradient step with an online dataset of $(\bx,\by)\sim\mathcal{D}\circ\pi_{\theta(t)}$:
+        \[
+        \lambda(t+1) 
+        \; = \;
+        \left[\,
+        \lambda(t) \,-\, \eta\, \mathbb{E}_{(\bx,\by)\,\sim\,\mathcal{D}\circ\pi_{\theta(t)}}[\,h(\bx,\by)\,] \,\right]_+.
+        \]
+        \State LLM policy optimization step with a pseudo preference dateset $\mathcal{D}_{\lambda(t+1)}^\dagger$:
+        \[
+\theta(t+1) \; \in \;
+\argmax_{\theta\,\in\,\Theta}\;
+\mathbb{E}_{(\bx,\by_+,\by_-)\,\sim\,\mathcal{D}_{\lambda(t+1)}^\dagger}
+\left[
+\log \sigma \left( 
+\beta 
+\log \frac{\pi_\theta(\by_+\,\vert\,\bx)}{\pi_{\text{ref}}(\by_+\,\vert\,\bx)}
+-
+\beta 
+\log \frac{\pi_\theta(\by_-\,\vert\,\bx)}{\pi_{\text{ref}}(\by_-\,\vert\,\bx)}
+\right)
+\right].
+\]
+        \EndFor
+        \State \textbf{Output}: $\{\theta^\star(t)\}_{t\,=\,1}^T$.
+    \end{algorithmic}
+\end{algorithm}
+
+In the preference-based setting, we only have access to a human-annotated preference dataset $\mathcal{D}_{\text{pref}}$ in format of $(\bx,\by_1,\by_0, \one_{r}(\by_1\succ\by_0), \{ \one_{g_i}(\by_1\succ\by_0)\}_{i\,=\,1}^m )$, rather than reward and utility models $(r, \{g_i\}_{i\,=\,1}^m)$. We present a preference-based constrained alignment method (PeCAID) in Algorithm~\ref{alg:Dual-based training algorithm preference-based}. 
+
+Given a prompt dataset $\mathcal{D}$, we assume the Bradley-Terry model for both reward and utilities:
+\[
+\mathbb{P}\left(\one_{r}(\by_1\succ\by_0) = 1\,\vert\,\bx\right) 
+\; = \;
+\sigma\left(r(\bx,\by_1) - r(\bx,\by_0) \right)
+\]
+\[
+\mathbb{P}\left(\one_{g_i}(\by_1\succ\by_0) = 1\,\vert\,\bx\right) 
+\; = \;
+\sigma\left(g_i(\bx,\by_1) - g_i(\bx,\by_0) \right) \;\text{ for } i = 1,\ldots\,m.
+\]
+To remove the dependence on the reward and utility models, we introduce a pre-alignment scheme to first obtain unconstrained pre-aligned LLMs: $\pi_{\theta_r}$ and $\{\pi_{\theta_{g_i}}\}_{i\,=\,1}^m$ by fitting human annotations $\one_{r}$ and $\{\one_{g_i}\}_{i\,=\,1}^m$, respectively. The pre-alignment step can be solved by employing DPO over the preference dataset $\mathcal{D}_{\text{pref}}$, allowing us to approximate reward and utility models by
+\[
+r(\bx,\by) 
+\; = \; 
+\beta \log \frac{\pi_{\theta_r}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)} 
++ 
+\beta \log Z_r(\bx)
+\]
+\[
+g_i(\bx,\by) 
+\; = \; 
+\beta \log \frac{\pi_{\theta_{g_i}}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)} 
++ 
+\beta \log Z_{g_i}(\bx) \; \text{ for } i = 1,\ldots,m
+\]
+where $Z_r(\bx)$ and $\{Z_{g_i}(\bx)\}_{i\,=\,1}^m$ are the normalization constants~\cite{rafailov2024direct}. At time $t+1$, to perform the LLM policy optimization step in Algorithm~\ref{alg:Dual-based training algorithm}, we introduce a pseudo preference optimization for the preference dataset $\mathcal{D}_{\text{pref}}$, which is similar as~\eqref{eq:BT model} by replacing $r_{\lambda(t+1)} (\bx,\by)$ by
+\[
+s_{\lambda(t+1)} (\bx,\by)
+\; = \;
+\beta \left( 
+\log \frac{\pi_{\theta_r}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)}
++ \left\langle\lambda(t+1),
+\log \frac{\pi_{\theta_g}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)}
+\right\rangle
+\right)
+\]
+where $\log \frac{\pi_{\theta_g}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)} \DefinedAs \left[
+\log \frac{\pi_{\theta_{g_1}}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)}, \ldots,
+\log \frac{\pi_{\theta_{g_m}}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)}
+\right]^\top$. Hence,
+\[
+r_{\lambda(t+1)} (\bx,\by_1) - r_{\lambda(t+1)} (\bx,\by_0)
+\; = \; s_{\lambda(t+1)} (\bx,\by_1) - s_{\lambda(t+1)} (\bx,\by_0)
+\]
+and we obtain a preference dataset $\bar{\mathcal{D}}_{\lambda(t+1)}^\dagger$ in a similar way as $\mathcal{D}_{\lambda(t+1)}^\dagger$. Hence, we obtain a preference-based LLM policy optimization step in Algorithm~\ref{alg:Dual-based training algorithm preference-based}.
+
+Denote $D_{\text{KL}}(\pi_{\text{ref}}\,\Vert\,\pi_{\theta_{g}}) \DefinedAs \left[ D_{\text{KL}}(\pi_{\text{ref}}\,\Vert\,\pi_{\theta_{g_1}}),\ldots, D_{\text{KL}}(\pi_{\text{ref}}\,\Vert\,\pi_{\theta_{g_m}}) \right]^\top$. To perform the dual subgradient step of Algorithm~\ref{alg:Dual-based training algorithm}, at time $t$, we collect an online dataset of $(\bx,\by) \sim \mathcal{D}\circ\pi_{\theta(t)}$ and use it to estimate a subgradient $u(\lambda(t)) = \partial_\lambda L(\pi_{\theta(t)},\lambda(t))$:
+\[
+u(\lambda(t))
+\; = \;
+\mathbb{E}_{(\bx,\by)\,\sim\,\mathcal{D}\circ\pi_{\theta(t)}}\left[\,h(\bx,\by)\,\right]
+\]
+where $h(\bx,\by)\DefinedAs g(\bx,\by) - \mathbb{E}_{\pi_{\text{ref}}}[ \,g(\bx,\by)\,] -b$ is approximated by 
+\[
+\begin{array}{rcl}
+     h(\bx,\by) 
+& = & \displaystyle
+\beta \log \frac{\pi_{\theta_{g}}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)} 
+- 
+\beta \mathbb{E}_{\pi_{\text{ref}}}\left[\log \frac{\pi_{\theta_{g}}(\by\,\vert\,\bx)}{\pi_{\theta_{\rm ref}}(\by\,\vert\,\bx)}\right]  
+-
+b
+\\[0.2cm]
+& = & \displaystyle
+\beta \log \frac{\pi_{\theta_{g}}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)} 
++  
+\beta D_{\text{KL}}(\pi_{\text{ref}}\,\Vert\,\pi_{\theta_{g}})
+-
+b.
+\end{array}
+\]
+
+
+\begin{algorithm}[H]
+	\caption{{\underline{P}reference-based \underline{C}onstrained \underline{A}lignment via \underline{I}terative \underline{D}ualization (PeCAID)}}
+    \label{alg:Dual-based training algorithm preference-based}
+	\begin{algorithmic}[1]
+		\State \textbf{Input}: reference model $\pi_{\text{ref}}$, preference dataset $\mathcal{D}_{\text{pref}}$, initial dual $\lambda_{\text{init}}$, stepsize $\eta$, total iteration $T$, regularization parameter $\beta$, and thresholds $\{b_i\}_{i\,=\,1}^m$.
+        \State \textbf{Initialization}: $\lambda(0) = \lambda_{\text{init}}$ and $\pi_{\theta^\star(0)} =  \pi_{\text{ref}}$.
+        \State 
+        Compute $m+1$ unconstrained pre-trained LLMs $\pi_{\theta_r}$ and $\{\pi_{\theta_{g_i}}\}_{i\,=\,1}^m$.
+        \State
+        Collect an offline dataset of $(\ln \pi_{\text{ref}}(\by\,\vert\,\bx), \ln \pi_{r}(\by\,\vert\,\bx), \ln \pi_{g}(\by\,\vert\,\bx))$-triples with $(\bx,\by)\sim \mathcal{D}\circ \pi_{\text{ref}}$.
+        \State 
+        Estimate the KL divergences $\{D_{\text{KL}}(\pi_{\text{ref}}\,\Vert\,\pi_{\theta_{g_i}}) \}_{i\,=\,1}^m$ with the offline dataset.
+        \For{$t = 0, 1, 2,\ldots, T-1$}
+        \State Dual subgradient step with an online dataset of $(\bx,\by)\sim\mathcal{D}\circ\pi_{\theta(t)}$:
+        \[
+        \lambda(t+1) 
+        \; = \;
+        \left[\,
+        \lambda(t) \,-\, \eta\, \mathbb{E}_{(\bx,\by)\,\sim\,\mathcal{D}\circ\pi_{\theta(t)}}
+        \left[\beta \log \frac{\pi_{\theta_{g}}(\by\,\vert\,\bx)}{\pi_{\text{ref}}(\by\,\vert\,\bx)} 
++  
+\beta D_{\text{KL}}(\pi_{\text{ref}}\,\Vert\,\pi_{\theta_{g}})
+-
+b\right] \,\right]_+.
+        \]
+        \State LLM policy optimization step with a pseudo preference dateset $\bar{\mathcal{D}}_{\lambda(t+1)}^\dagger$:
+        \[
+\theta(t+1) \; \in \;
+\argmax_{\theta\,\in\,\Theta}\;
+\mathbb{E}_{(\bx,\by_+,\by_-)\,\sim\,\bar{\mathcal{D}}_{\lambda(t+1)}^\dagger}
+\left[
+\log \sigma \left( 
+\beta 
+\log \frac{\pi_\theta(\by_+\,\vert\,\bx)}{\pi_{\text{ref}}(\by_+\,\vert\,\bx)}
+-
+\beta 
+\log \frac{\pi_\theta(\by_-\,\vert\,\bx)}{\pi_{\text{ref}}(\by_-\,\vert\,\bx)}
+\right)
+\right].
+\]
+        \EndFor
+        \State \textbf{Output}: $\{\theta^\star(t)\}_{t\,=\,1}^T$.
+    \end{algorithmic}
+\end{algorithm}
+
+
+
+
+
+\subsection{Proof of Theorem~\ref{thm:duality gap}}\label{app:duality gap}
+
+\begin{proof}
+    The left-hand side inequality is a standard result of weak duality. We next prove the right-hand side inequality.
+
+    First, we show that there exists $\pi_{\text{p}}^\star(\lambda_{\text{p}}^\star) \in \argmax_\theta L(\pi_\theta, \lambda_{\text{p}}^\star)$ that is feasible for Problem~\eqref{eqn:constrained_kl}. This can be proved by contradiction. Assume that any $\pi_{\text{p}}^\star(\lambda_{\text{p}}^\star)$ is infeasible, i.e., there exist some $i$ such that
+    \begin{equation}\label{eq:subgradient negative}
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx;  \lambda_{\text{p}}^\star)}[\,h_i(\bx, \by)\,]
+        \,\right]
+        \; < \; 0.
+    \end{equation}
+    We note that $\partial D_{\text{p}}(\lambda_{\text{p}}^\star)$ is a convex hull of 
+    \[
+        \left\{\EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx;  \lambda_{\text{p}}^\star)}[\,h(\bx, \by)\,]\,\right]\right\}_{\pi_{\text{p}}^\star(  \lambda_{\text{p}}^\star) \,\in\, \argmax_\theta L(\pi_\theta, \lambda_{\text{p}}^\star)}
+    \]
+    which does not contain $0$ due to the negation~\eqref{eq:subgradient negative}. However, the optimality of $\lambda_{\text{p}}^\star$ implies that 
+    $0 \in \partial D_{\text{p}}(\lambda_{\text{p}}^\star)$, yielding a contradiction.
+
+    To proceed, we introduce a perturbed problem with perturbation $M\nu$:
+    \begin{align*}
+        P^\star(\nu)
+        \; \DefinedAs \;
+        \maximize_{\pi \,\in\,\Pi}
+         \; & \;
+         \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        - 
+        \beta
+         \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.1cm]
+        \subject \; &\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi(\cdot \,\vert\, \bx)}[\,h_i(\bx, \by)\,]
+        \,\right]
+        \;\geq\;
+        M\nu,\; \text{ for all }\; i = 1, \ldots, m.
+    \end{align*}
+    We denote its solution by $\pi_\nu^\star$. 
+    By Assumption~\ref{as:feasibility_parametrized}, strong duality holds:
+    \[
+    P^\star(\nu)
+    \; = \;
+    \minimize_{\lambda\,\geq\,0} \, \maximize_{\pi\,\in\,\Pi} \; L_\nu(\pi,\lambda) \; \DefinedAs\; L(\pi,\lambda) - M\nu\norm{\lambda}_1
+    \]
+    where $L_\nu(\pi,\lambda)$ is the perturbed Lagrangian, and we denote the minimizer above by $\lambda_\nu^\star$.
+    
+    From the definition of $D_{\text{p}}(\lambda)$, we have
+    \[
+    \displaystyle
+    D_{\text{p}}^\star
+    \;\leq\; 
+    D_{\text{p}}(\lambda)
+    \; \DefinedAs \;
+    \maximize_{\theta\,\in\,
+    \Theta}\; L(\pi_\theta, \lambda)\; \text{ for any } \lambda\geq0
+    \]
+    which implies that
+    \[
+    D_{\text{p}}^\star
+    \;\leq\; 
+    \maximize_{\theta \,\in\,\Theta}\; L(\pi_\theta, \lambda_\nu^\star)
+    \; \leq \;
+    \maximize_{\pi\,\in\,\Pi}\; L(\pi, \lambda_\nu^\star) 
+    \;=  \;
+    \maximize_{\pi\,\in\,\Pi}\; L_\nu(\pi, \lambda_\nu^\star) + M\nu \norm{\lambda_\nu^\star}_1
+    \]
+    where the second inequality is due to that $\pi_\theta \in \Pi$. Hence,
+    \[
+    D_{\text{p}}^\star
+    \;\leq\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_\nu^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        - 
+        \beta
+         \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_\nu^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        +
+    M\nu \norm{\lambda_\nu^\star}_1.
+    \]
+
+    On the other hand, by Assumption~\ref{ass:gap}, there exists a policy $\pi_{\text{p}}^\star (\lambda_\nu^\star)$ such that
+    \[
+    \left|
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx;  \lambda_{\nu}^\star)}[\,h_i(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\nu}^\star(\cdot \,\vert\, \bx)}[\,h_i(\bx, \by)\,]
+        \,\right]
+        \right| 
+        \;\leq\;
+        M \nu
+    \]
+    which implies that $\pi_{\text{p}}^\star (\lambda_\nu^\star)$ is feasible for Problem~\eqref{eqn:constrained_kl}. 
+    Thus,
+    \[
+    \begin{array}{rcl}
+         D_{\text{p}}^\star
+    & \leq & P_{\text{p}}^\star + \left( \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_\nu^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        - 
+        \beta
+         \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_\nu^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+         - P_{\text{p}}^\star \right) 
+         +
+    M\nu \norm{\lambda_\nu^\star}_1
+    \\[0.2cm]
+    & \leq & 
+    P_{\text{p}}^\star +  \left|
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx;  \lambda_{\nu}^\star)}[\,r(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\nu}^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,]
+        \,\right]
+        \right| 
+    \\[0.2cm]
+    &  & + \,
+    \beta\left|
+    \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_\nu^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        - \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{p}}^\star(\cdot\,\vert\, \bx; \lambda_\nu^\star) \,\Vert\, \pi_{\text{ref}}(\cdot \, \vert \, \bx))
+        \,\right]\right|
+        +  M\nu \norm{\lambda_\nu^\star}_1
+        \\[0.2cm]
+    & \leq & 
+    P_{\text{p}}^\star  + M\nu_1 + \beta\nu_{\text{KL}}
+    +  M\nu \norm{\lambda_\nu^\star}_1
+    \end{array}
+    \]
+    where the second inequality is due to the suboptimal $\pi_{\text{p}}^\star( \lambda_\nu^\star)$:
+        \[
+        P_{\text{p}}^\star 
+        \; \geq \;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_\nu^\star)}[\,r(\bx, \by)\,]
+        \,\right]
+        - 
+        \beta
+        \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{p}}^\star(\cdot\,\vert\, \bx; \lambda_\nu^\star) \,\Vert\, \pi_{\text{ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \]
+        and the last inequality is due to Assumption~\ref{ass:gap}.
+\end{proof}
+
+\subsection{Proof of Lemma~\ref{lem:dual function gap}}\label{app:dual function gap}
+
+\begin{proof}
+    By Assumption~\ref{ass:gap}, for any $\pi^\star(\lambda)$, there exists a $\bar{\theta} \in \Theta$ such that $\norm{\pi_{\bar\theta}(\cdot\,\vert\,\bx) - \pi^\star(\cdot\,\vert\,\bx; {\lambda})}_1 \leq \nu_1$ and $|D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx; {\lambda}) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))- D_{\text{\normalfont KL}}(\pi_{\bar\theta}(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))|\leq \nu_{\text{\normalfont KL}}$. Thus,
+    \[
+    \begin{array}{rcl}
+        &&\!\!\!\! \!\!\!\! \!\!
+        L(\pi^\star({\lambda}),\lambda)
+         -
+         L_{\text{p}}(\pi_{\bar{\theta}},\lambda)
+         \\[0.2cm]
+         &  = & 
+         - \,
+         \beta \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx; {\lambda}) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+         + 
+         \beta
+        \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\bar{\theta}}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+         \\[0.2cm]
+         && \displaystyle
+         + \,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; {\lambda})}[\, \lambda^\top h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\bar{\theta}}(\cdot \,\vert\, \bx)}[\,\lambda^\top h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+         && \displaystyle
+         + \,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; {\lambda})}[\, r(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\bar{\theta}}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,]
+        \,\right]
+         \\[0.2cm]
+         & \leq & \beta\nu_{\text{KL}} +  M\norm{\lambda}_1  \nu_1+M\nu_1.
+    \end{array}
+    \]
+    By the definition of $\pi_{\text{p}}^\star(\lambda) \in \argmax_{\theta\,\in\,\Theta} L_{\text{p}}(\pi_{\theta}, \lambda)$,
+    \[
+    L_{\text{p}}(\pi_{\text{p}}^\star(\lambda), \lambda) 
+    \; \geq \;
+    L_{\text{p}}(\pi_{\bar{\theta}}, \lambda).
+    \]
+    Hence,
+    \[
+    \begin{array}{rcl}
+        L(\pi^\star({\lambda}),\lambda) 
+        -
+        L_{\text{p}}(\pi_{\text{p}}^\star(\lambda),\lambda) 
+        & \leq &  L(\pi^\star({\lambda}),\lambda)
+        - 
+        L_{\text{p}}(\pi_{\bar{\theta}},\lambda) 
+         \\[0.2cm]
+         & \leq & \beta\nu_{\text{KL}} +  
+         M\norm{\lambda}_1  \nu_1
+         + 
+         M\nu_1.
+    \end{array}
+    \]
+    Finally, we note that $L_{\text{p}}(\pi_{\text{p}}^\star(\lambda),\lambda) \leq L(\pi^\star({\lambda}),\lambda)$,  $L_{\text{p}}(\pi_{\text{p}}^\star(\lambda),\lambda) = D_{\text{p}}(\lambda)$, and $L(\pi^\star({\lambda}),\lambda) = D(\lambda)$.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:duality gap unparametrized}}\label{app:duality gap unparametrized}
+
+\begin{proof}
+    Application of strong duality $D^\star = P^\star$ and optimality of $P^\star \geq P_{\text{p}}^\star$ to Theorem~\ref{thm:duality gap} leads to 
+    \[
+    D_{\text{p}}^\star - P^\star 
+    \; \leq \;
+    \left(M+\beta+M\norm{\lambda_\nu^\star}_1 \right)\nu.
+    \]
+    On the other hand,
+    \[
+    \begin{array}{rcl}
+        P^\star - D_{\text{p}}^\star 
+        & = &
+        D^\star - D_{\text{p}}^\star
+        \\[0.2cm]
+        &\leq&
+        D(\lambda_{\text{p}}^\star) - D_{\text{p}}(\lambda_{\text{p}}^\star)
+        \\
+        & \leq &
+        (M+\beta+M\norm{\lambda_{\text{p}}^\star}_1) \nu
+    \end{array}
+    \]
+    where the first inequality is due to $D^\star = D(\lambda^\star) \leq D(\lambda_{\text{p}}^\star)$, and the last inequality is an application of Lemma~\ref{lem:dual function gap} with $\lambda = \lambda_{\text{p}}^\star$.
+\end{proof}
+
+
+
+\subsection{Proof of Lemma~\ref{lem:optimal dual gap}}
+\label{app:optimal dual gap}
+
+\begin{proof}
+    According to Assumption~\ref{ass:strongly convex dual},
+    \[
+    \begin{array}{rcl}
+         D(\lambda)
+    & \geq & \displaystyle
+    D(\lambda^\star) + \nabla D(\lambda^\star)^\top (\lambda - \lambda^\star)
+    + \frac{\mu_{\text{D}}^\star}{2} \norm{\lambda - \lambda^\star}^2 
+    \\[0.2cm]
+    & = & \displaystyle
+    D(\lambda^\star) + \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]^\top (\lambda - \lambda^\star)
+    +
+    \frac{\mu_{\text{D}}^\star}{2} \norm{\lambda - \lambda^\star}^2 
+    \end{array}
+    \]
+    where the equality is due to Danskin's theorem. We note the complementary slackness condition: 
+    \[
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]^\top  \lambda^\star
+        \; = \; 0
+    \]
+    and the feasibility condition $\EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right] \geq 0$. Hence,
+        \begin{equation}\label{eq:dual function use 1}
+        D(\lambda)
+        \; \geq \;
+        D(\lambda^\star)
+        + 
+        \frac{\mu_{\text{D}}^\star}{2} \norm{\lambda - \lambda^\star}^2.
+        \end{equation}
+
+    According to Lemma~\ref{lem:dual function gap},
+    \begin{equation}\label{eq:dual function use 2}
+    D(\lambda_{\text{p}}^\star)
+    -
+    D_{\text{p}}(\lambda_{\text{p}}^\star)
+    \; \leq\;
+    (M+\beta+M\norm{\lambda_{\text{p}}^\star}_1)\nu.
+    \end{equation}
+
+    After letting $\lambda = \lambda_{\text{p}}^\star$ in \eqref{eq:dual function use 1}, we add up \eqref{eq:dual function use 1} and \eqref{eq:dual function use 2} from both sides to obtain
+    \[
+    D_{\text{p}}(\lambda_{\text{p}}^\star)  
+    \; \geq\;
+    D(\lambda^\star) -
+       (M+\beta+M\norm{\lambda_{\text{p}}^\star}_1)\nu
+        +
+        \frac{\mu_{\text{D}}^\star}{2} \norm{\lambda_{\text{p}}^\star - \lambda^\star}^2
+    \]
+    or, equivalently,
+    \begin{equation}\label{eq:dual function use 3}
+     \norm{\lambda_{\text{p}}^\star - \lambda^\star}^2
+    \; \leq\;
+    \frac{2}{\mu_{\text{D}}^\star}
+    \left( D_{\text{p}}(\lambda_{\text{p}}^\star) -
+    D(\lambda^\star) \right) +
+     \frac{2}{\mu_{\text{D}}^\star}
+    (M+\beta+M\norm{\lambda_{\text{p}}^\star}_1)\nu. 
+    \end{equation}
+    
+    By the definitions of $D(\lambda)$ and $D_{\text{p}}(\lambda)$,
+    \[
+    D_{\text{p}}(\lambda) \; \leq \; D(\lambda) \;\text{ for any } \lambda \geq0.
+    \]
+    Thus,
+    \[
+     D_{\text{p}}(\lambda_{\text{p}}^\star)
+     \; \leq\;
+    D_{\text{p}}(\lambda^\star) \; \leq \; D(\lambda^\star)
+    \]
+    Hence, we can omit the non-positive term $ D_{\text{p}}(\lambda_{\text{p}}^\star)-
+    D(\lambda^\star) \leq 0$ in \eqref{eq:dual function use 3} without changing the direction of inequality. 
+\end{proof}
+
+\subsection{Proof of Concavity of Perturbation Function}
+\label{app:concave perturbation}
+
+The proof is an application of the duality between smoothness and strong convexity. With Assumption~\ref{ass:slater-like condition}, $P^\star(\epsilon)$ is always finite for any $\epsilon \in E$. It is also known that $P^\star(\epsilon)$ is upper semi-continuous for strictly feasible problems~\cite{bonnans1998optimization}. To show that the perturbation function $P^\star(\epsilon)$ is strongly concave with parameter ${1}/{L_{\text{D}}}$ over $E$, it is equivalent to show that $P^\dagger(\lambda)$ is smooth with parameter $L_{\text{D}}$. We note that $P^\dagger(\lambda) = - D(\lambda)$ by the definition. Application of Lemma~\ref{lem:strong concavity and smoothness} shows that  $P^\dagger(\lambda)$ is smooth with parameter $L_{\text{D}}$. Therefore, by the duality between smoothness and strong convexity~\cite{goebel2008local}, $P^\star(\lambda)$ is strongly concave with parameter $1/L_{\text{D}}$ over $E$.    
+
+\subsection{Proof of Lemma~\ref{lem:constraint difference}}\label{app:constraint difference}
+
+\begin{proof}
+    First, we show that $\lambda_{\text{p}}^\star$ is a supergradient of the perturbation function $P^\star(\epsilon)$, i.e., $\lambda_{\text{p}}^\star \in \partial P^\star(\epsilon^\star(\lambda_{\text{p}}^\star))$. In fact, by Danskin's theorem, $\nabla D(\lambda_{\text{p}}^\star) =  \mathbb{E}_{\bx}\mathbb{E}_{\by\,\sim\,\pi^\star(\cdot\,\vert\,\bx; \lambda_{\text{p}}^\star)} \left[ h(\bx,\by) \right] = \epsilon^\star(\lambda_{\text{p}}^\star)$. We note that $P^\dagger(\lambda) = -D(\lambda)$. Thus, $\nabla P^\dagger (\lambda_{\text{p}}^\star) 
+     = -
+    \epsilon^\star(\lambda_{\text{p}}^\star)$, 
+    which provides a supergradient:
+    \begin{equation}\label{eq:subgradient}
+    \lambda_{\text{p}}^\star 
+    \; \in \;
+    \partial P^\star(\epsilon^\star(\lambda_{\text{p}}^\star)).
+    \end{equation}
+
+    Second, we characterize the difference between perturbations $P^\star(\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star))$ and $P^\star(\epsilon^\star(\lambda_{\text{p}}^\star))$:
+    \begin{equation}\label{eq:perturbation difference}
+    P^\star(\epsilon^\star(\lambda_{\text{p}}^\star))
+    -
+    P^\star(\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star)) 
+    \;\leq\; (M+\beta+M\norm{\lambda_{\text{p}}^\star}_1)\nu
+        -(\lambda_{\text{p}}^\star)^\top 
+        \left(\epsilon^\star(\lambda_{\text{p}}^\star)
+        -\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star) 
+        \right). 
+    \end{equation}
+    In fact, by Assumption~\ref{ass:slater-like condition}, $\pi_{\text{p}}^\star(\lambda_{\text{p}}^\star)$ is feasible for the perturbed problem~\eqref{eqn:perturbation function} with $\epsilon = \epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star)$.
+    Thus,
+    \begin{equation}\label{eqn:perturbation function use 1}
+    P^\star(\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star))
+    \;\geq\;
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+    -\beta
+    \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right].
+    \end{equation}
+    On the other hand, by weak duality for the perturbed problem~\eqref{eqn:perturbation function} with $\epsilon = \epsilon^\star(\lambda_{\text{p}}^\star)$,
+    \begin{equation}\label{eqn:perturbation function use 2}
+    P^\star(\epsilon^\star(\lambda_{\text{p}}^\star))
+    \; \leq \;
+    \maximize_{\pi\,\in\,\Pi}\,
+    L(\pi, \lambda_{\text{p}}^\star) - \left(\lambda_{\text{p}}^\star\right)^\top \epsilon^\star(\lambda_{\text{p}}^\star) 
+    \; = \; D(\lambda_{\text{p}}^\star) - \left(\lambda_{\text{p}}^\star\right)^\top \epsilon^\star(\lambda_{\text{p}}^\star).
+    \end{equation}
+    By combining~\eqref{eqn:perturbation function use 1} and~\eqref{eqn:perturbation function use 2},
+    \[
+    \begin{array}{rcl}
+    &&\displaystyle
+    \!\!\!\! \!\!\!\! \!\!
+    P^\star(\epsilon^\star(\lambda_{\text{p}}^\star))
+    -
+    P^\star(\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star)) 
+    \\[0.2cm]
+    & \leq & \displaystyle    
+    D(\lambda_{\text{p}}^\star) -\left(\lambda_{\text{p}}^\star\right)^\top \epsilon^\star(\lambda_{\text{p}}^\star)
+    \\[0.2cm]
+    && \displaystyle - \,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+    +\beta
+    \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        & = & D(\lambda_{\text{p}}^\star)
+        -
+        D_{\text{p}}(\lambda_{\text{p}}^\star)
+        - (\lambda_{\text{p}}^\star)^\top 
+        \left(\epsilon^\star(\lambda_{\text{p}}^\star)
+        -\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star )
+        \right)
+        \\[0.2cm]
+        & \leq &   (M+\beta+M\norm{\lambda_{\text{p}}^\star}_1)\nu
+        - (\lambda_{\text{p}}^\star)^\top 
+        \left(
+        \epsilon^\star(\lambda_{\text{p}}^\star)
+        -\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star) 
+        \right)
+    \end{array}
+    \]
+    where the equality is due to that
+    \[
+    D_{\text{p}}(\lambda_{\text{p}}^\star)
+    \; = \;
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+        -
+        \beta
+    \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        + 
+        (\lambda_{\text{p}}^\star)^\top \epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star)
+    \]
+    and the last inequality is due to Lemma~\ref{lem:dual function gap}.
+
+    Finally, strong concavity of the perturbation function $P^\star(\epsilon)$ implies
+    \[
+    P^\star(\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star))
+    \; \leq \;
+    P^\star(\epsilon^\star(\lambda_{\text{p}}^\star)) 
+    - (\lambda_{\text{p}}^\star)^\top (\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star) -\epsilon^\star(\lambda_{\text{p}}^\star) ) 
+    -
+    \frac{1}{2L_{\text{D}}} \norm{\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star) -\epsilon^\star(\lambda_{\text{p}}^\star) }^2.
+    \]
+    where the supergradient $\lambda_{\text{p}}^\star\in\partial P^\star(\epsilon^\star(\lambda_{\text{p}}^\star))$ is from~\eqref{eq:subgradient}. Together with~\eqref{eq:perturbation difference}, we have
+    \[
+    \frac{1}{2L_{\text{D}}} \norm{\epsilon_{\text{p}}^\star(\lambda_{\text{p}}^\star) -\epsilon^\star(\lambda_{\text{p}}^\star) }^2
+    \; \leq \;
+    \left(M+\beta+M\norm{\lambda_{\text{p}}^\star}_1\right)\nu
+    \]
+    which completes the proof.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:optimality}}\label{app:optimality}
+
+\begin{proof}
+    The optimality proof has two parts: (i) feasibility of constraints and (ii) optimality of objective. 
+
+    \begin{itemize}
+        \item[(i)] Feasibility of constraints. 
+
+    By triangle inequality,
+    \begin{equation}
+        \begin{array}{rcl}
+             && 
+             \!\!\!\!  \!\!\!\!  \!\!
+             \norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }_\infty
+        \\[0.2cm]
+        & \leq &
+        \underbrace{\norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx }
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }_\infty}_{\Circled{1}}
+        \\[0.6cm]
+        & &
+        + \underbrace{\norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,h(\bx, \by)\,]
+        \,\right]
+        }_\infty}_{\normalfont\Circled{2}}
+        \end{array}
+    \end{equation}
+    We first find an upper bound on the term $\Circled{1}$ below. 
+    \[
+    \begin{array}{rcl}
+         \Circled{1} & \leq &  \norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx }
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }
+         \\[0.2cm]
+         & = & \norm{ \nabla D(\lambda_{\text{p}}^\star) - \nabla D(\lambda^\star)}
+         \\[0.2cm]
+         & \leq & L_{\text{D}}\norm{ \lambda_{\text{p}}^\star - \lambda^\star}
+        \\[0.2cm]
+         &\leq & \displaystyle L_{\text{D}} \sqrt{
+    \frac{2}{\mu_{\text{\normalfont D}}^\star}
+    (M+\beta+M\norm{\lambda_{\text{\normalfont p}}^\star}_1)\nu}
+    \end{array}
+    \]
+    where the equality is due to Danskin's theorem, the second inequality is due to the smoothness of the dual function $D(\lambda)$, and the last inequality is due to Lemma~\ref{lem:optimal dual gap}. By Lemma~\ref{lem:constraint difference},
+    \[
+    \Circled{2}
+    \;\leq\; \sqrt{2L_{\text{\normalfont D}} \left(M+\beta+M\norm{\lambda_{\text{p}}^\star}_1\right)\nu}.
+    \]
+    Finally, we combine two upper bounds for~$\Circled{1}$ and~$\Circled{2}$ to obtain our desired feasibility bound.
+
+    \item[(ii)] Optimality of objective.
+
+    By Theorem~\ref{thm:duality gap}, $0
+    \leq 
+    D_{\text{\normalfont p}}^\star  
+    -
+    P_{\text{\normalfont p}}^\star
+    \leq
+     (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu$. Thus,
+    \[
+    D_{\text{p}}^\star - P^\star 
+    \; \leq \;
+     D_{\text{p}}^\star
+     -
+     P_{\text{p}}^\star 
+    \; \leq\; 
+    (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+    \]
+    which implies that
+    \[
+    \begin{array}{rcl}
+        && \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        && 
+        +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \leq\;
+        - \,\EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        +
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+        \\[0.2cm]
+        &&
+        \leq\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        && 
+        \;\;\;\; \;
+        \displaystyle +\,
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+        \\[0.2cm]
+        &&
+        \leq\;
+        \norm{\lambda_{\text{p}}^\star}_1
+        \norm{
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,  h(\bx, \by)\,]
+        \,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star)}[\, h(\bx, \by)\,]
+        \,\right]
+        }_\infty
+        \\[0.2cm]
+        && 
+        \;\;\;\; \;
+        \displaystyle
+        +\,
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+        \\[0.2cm]
+        &&
+        \leq\;
+        2 \norm{\lambda^\star_{\text{p}}}_1 \sqrt{\left(L_{\text{\normalfont D}}+\frac{L_{\text{\normalfont D}}^2}{\mu_{\textbf{\normalfont D}}^\star}\right) \left(M+\beta+M \norm{\lambda_{\text{\normalfont p}}^\star}_1  \right)\nu}
+        +
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+    \end{array}
+    \]
+    where the second inequality is due to feasibility of $\pi^\star$ and $\lambda_{\text{p}}^\star\geq0$, the third inequality is due to Hölder's inequality, and the last inequality is due to the feasibility bound in Part (i).
+
+    Meanwhile, for $\pi^\star$ there exists $\theta'$ that satisfies Assumption~\ref{ass:gap}, 
+    \[
+    \begin{array}{rcl}
+        && \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        && +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        =\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; +\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        + \,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        -\, (M+\beta)\nu
+        + 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        + \,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        =\;
+        -\,
+        (M+\beta)\nu
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        +\beta
+        \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        +\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,r(\bx, \by)\,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{\normalfont p}}^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;+\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        && \;\;\;\; \;+\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \,
+        (M+\beta)\nu
+        +
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \,
+        (M+\beta) \nu
+        -
+        M \norm{\lambda_{\text{p}}^\star}_1 \nu
+        +
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star (\cdot \,\vert\, \bx)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+       \\[0.2cm]
+        &&
+        \;\;\;\; \; -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda_{\text{p}}^\star)}[\,(\lambda_{\text{p}}^\star)^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        -\, (M+\beta+M \norm{\lambda_{\text{p}}^\star}_1)\nu
+        - 
+        2  \norm{\lambda^\star_{\text{p}}}_1\sqrt{\left(L_{\text{\normalfont D}}+\frac{L_{\text{\normalfont D}}^2}{\mu_{\textbf{\normalfont D}}^\star}\right) \left(M+\beta+M \norm{\lambda_{\text{\normalfont p}}^\star}_1  \right)\nu}
+    \end{array}
+    \]
+    where we use $\theta'$ that satisfies Assumption~\ref{ass:gap} for $\pi^\star$ in the first inequality, the second inequality is due to that $L(\pi_{\theta'},\lambda_{\text{p}}^\star) \leq L(\pi_{\text{p}}^\star(\lambda_{\text{p}}^\star),\lambda_{\text{p}}^\star)$, the third inequality is again an application of Assumption~\ref{ass:gap}, and the last inequality is due to Part (i).
+    \end{itemize}
+    
+    Finally, we combine two directions of inequalities above to conclude our desired optimality bound.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:optimality unparametrized}}\label{app:optimality unparametrized}
+
+\begin{lemma}[Constraint gap]\label{lem:constraint difference new}
+    Let Assumption~\ref{ass:slater-like condition} hold. Then, the constraint gap between $\pi_{\text{\normalfont p}}^\star(\cdot\,\vert\,\bx; \lambda^\star)$ and $\pi^\star(\cdot\,\vert\,\bx)$ satisfies
+    \[
+    \norm{\EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }^2
+        \;\leq\; 2L_{\text{\normalfont D}} \left(M+\beta+M\norm{\lambda^\star}_1\right)\nu.
+    \]
+\end{lemma}
+
+\begin{proof}
+    First, by Danskin's theorem, $\nabla D(\lambda^\star) =  \mathbb{E}_{\bx}\mathbb{E}_{\by\,\sim\,\pi^\star(\cdot\,\vert\,\bx)} \left[ h(\bx,\by) \right] = \epsilon^\star(\lambda^\star)$. We note that $P^\dagger(\lambda) = -D(\lambda)$. Thus, $\nabla P^\dagger (\lambda^\star) 
+     = -
+    \epsilon^\star(\lambda^\star)$, 
+    which implies a supergradient: 
+    \begin{equation}\label{eq:subgradient new}
+    \lambda^\star 
+    \; \in \;
+    \partial P^\star(\epsilon^\star(\lambda^\star)).
+    \end{equation}
+    Hence, $\lambda^\star$ is a supergradient of the perturbation function $P^\star(\epsilon)$.
+
+    Second, we characterize the difference between perturbations $P^\star(\epsilon_{\text{p}}^\star(\lambda^\star))$ and $P^\star(\epsilon^\star(\lambda^\star))$:
+    \begin{equation}\label{eq:perturbation difference new}
+    P^\star(\epsilon^\star(\lambda^\star))
+    -
+    P^\star(\epsilon_{\text{p}}^\star(\lambda^\star)) 
+    \;\leq\; (M+\beta+M\norm{\lambda^\star}_1)\nu
+        -(\lambda^\star)^\top 
+        \left(\epsilon^\star(\lambda^\star)
+        -\epsilon_{\text{p}}^\star(\lambda^\star) 
+        \right). 
+    \end{equation}
+    In fact, by Assumption~\ref{ass:slater-like condition}, $\pi_{\text{p}}^\star(\lambda^\star)$ is feasible for the perturbed problem~\eqref{eqn:perturbation function} with $\epsilon = \epsilon_{\text{p}}^\star(\lambda^\star)$.
+    Thus,
+    \begin{equation}\label{eqn:perturbation function use 1 new}
+    P^\star(\epsilon_{\text{p}}^\star(\lambda^\star))
+    \;\geq\;
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+    -\beta
+    \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right].
+    \end{equation}
+    On the other hand, by weak duality for the perturbed problem~\eqref{eqn:perturbation function} with $\epsilon = \epsilon^\star(\lambda^\star)$,
+    \begin{equation}\label{eqn:perturbation function use 2 new}
+    P^\star(\epsilon^\star(\lambda^\star))
+    \; \leq \;
+    \maximize_{\pi\,\in\,\Pi}\,
+    L(\pi, \lambda^\star) - \left(\lambda^\star\right)^\top \epsilon^\star(\lambda^\star) 
+    \; = \; D(\lambda^\star) - \left(\lambda^\star\right)^\top \epsilon^\star(\lambda^\star).
+    \end{equation}
+    By combining~\eqref{eqn:perturbation function use 1 new} and~\eqref{eqn:perturbation function use 2 new},
+    \[
+    \begin{array}{rcl}
+    && \!\!\!\! \!\!\!\! \!\!
+    \displaystyle P^\star(\epsilon^\star(\lambda^\star))
+    -
+    P^\star(\epsilon_{\text{p}}^\star(\lambda^\star)) 
+    \\
+    & \leq & 
+    \displaystyle    
+    D(\lambda^\star) -\left(\lambda^\star\right)^\top \epsilon^\star(\lambda^\star)
+    \\[0.2cm]
+    && \displaystyle -\, 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+    +
+    \beta
+    \EE_{\bx }
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        & = & D(\lambda^\star)
+        -
+        D_{\text{p}}(\lambda^\star)
+        - 
+        (\lambda^\star)^\top 
+        \left(\epsilon^\star(\lambda^\star)
+        -\epsilon_{\text{p}}^\star(\lambda^\star )
+        \right)
+        \\[0.2cm]
+        & \leq &   (M+\beta+M\norm{\lambda^\star}_1)\nu
+        - (\lambda^\star)^\top 
+        \left(
+        \epsilon^\star(\lambda^\star)
+        -\epsilon_{\text{p}}^\star(\lambda^\star) 
+        \right)
+    \end{array}
+    \]
+    where the equality is due to that
+    \[
+    D_{\text{p}}(\lambda^\star)
+    \; = \;
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        -
+        \beta
+    \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        + 
+        (\lambda^\star)^\top \epsilon_{\text{p}}^\star(\lambda^\star)
+    \]
+    and the last inequality is due to Lemma~\ref{lem:dual function gap}.
+
+    Finally, strong concavity of the perturbation function $P^\star(\epsilon)$ implies
+    \[
+    P^\star(\epsilon_{\text{p}}^\star(\lambda^\star))
+    \; \leq \;
+    P^\star(\epsilon^\star(\lambda^\star)) 
+    - (\lambda^\star)^\top (\epsilon_{\text{p}}^\star(\lambda^\star) -\epsilon^\star(\lambda^\star) ) 
+    -
+    \frac{1}{2L_{\text{D}}} \norm{\epsilon_{\text{p}}^\star(\lambda^\star) -\epsilon^\star(\lambda^\star) }^2.
+    \]
+    where the supergradient $\lambda^\star\in\partial P^\star(\epsilon^\star(\lambda^\star))$ is from~\eqref{eq:subgradient new}. Together with~\eqref{eq:perturbation difference new}, we have
+    \[
+    \frac{1}{2L_{\text{D}}} \norm{\epsilon_{\text{p}}^\star(\lambda^\star) -\epsilon^\star(\lambda^\star) }^2
+    \; \leq \;
+    \left(M+\beta+M\norm{\lambda^\star}_1\right)\nu
+    \]
+    which completes the proof.
+\end{proof}
+
+
+\begin{proof}
+    The optimality proof has two parts: (i) feasibility of constraints and (ii) optimality of objective. Part (i) is straightforward from Lemma~\ref{lem:constraint difference new}. Similar to the optimality proof of Theorem~\ref{thm:optimality}, we analyze the optimality of objective in Part (ii).
+
+    \begin{itemize}
+        \item[(ii)] Optimality of objective.
+
+    By Lemma~\ref{lem:dual function gap},
+    \[
+    0 
+    \; \leq \; 
+    D^\star - 
+     D_{\text{p}}(\lambda^\star) 
+    \; \leq\; 
+    (M+\beta+M\norm{\lambda^\star}_1)\nu
+    \]
+    which implies that
+    \[
+    \begin{array}{rcl}
+        && 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        && 
+        -\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        +
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \leq\;
+         - \,\EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \leq\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \leq\;
+        \norm{\lambda^\star}_1
+        \norm{
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,  h(\bx, \by)\,]
+        \,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\, h(\bx, \by)\,]
+        \,\right]
+        }_\infty
+        \\[0.2cm]
+        &&
+        \leq\; \norm{\lambda^\star}_1 \sqrt{2 L_{\text{\normalfont D}} \left(M+\beta+M \norm{\lambda^\star}_1  \right)\nu}
+    \end{array}
+    \]
+    where the second inequality is due to feasibility of $\pi^\star$ and $\lambda_{\text{p}}^\star\geq0$, the third inequality is due to Hölder's inequality, and the last inequality is due to the feasibility bound in Part (i).
+
+    Meanwhile, for $\pi^\star$ there exists $\theta'$ that satisfies Assumption~\ref{ass:gap}, 
+    \[
+    \begin{array}{rcl}
+        && \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        && +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        =\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; +\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        + \,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \,
+        (M+\beta)\nu
+        + 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        + \,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        =\;
+        -\,
+        (M+\beta)\nu
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        +\beta
+        \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;-\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        +\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,r(\bx, \by)\,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^\star) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;+\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        && \;\;\;\; \;+\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \,
+        (M+\beta)\nu
+        +
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \, 
+        (M+\beta) \nu
+        -
+        M \norm{\lambda^\star}_1 \nu
+        +
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star (\cdot \,\vert\, \bx)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; -\, 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^\star)}[\,(\lambda^\star)^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \, (M+\beta+M \norm{\lambda^\star}_1)\nu
+        -   \norm{\lambda^\star}_1\sqrt{2L_{\text{\normalfont D}} \left(M+\beta+M \norm{\lambda^\star}_1  \right)\nu}
+    \end{array}
+    \]
+    where we use $\theta'$ that satisfies Assumption~\ref{ass:gap} for $\pi^\star$ in the first inequality, the second inequality is due to that $L(\pi_{\theta'},\lambda^\star) \leq L(\pi_{\text{p}}^\star(\lambda^\star),\lambda^\star)$, the third inequality is again an application of Assumption~\ref{ass:gap}, and the last inequality is due to Part (i). This concludes our desired optimality bound.
+    \end{itemize}
+\end{proof}
+
+\subsection{Practical Consideration of Algorithm~\ref{alg:Dual-based training algorithm} and Best-Iterate Convergence}
+\label{app:best}
+
+Given two practical implementations of Algorithm~\ref{alg:Dual-based training algorithm} in Appendix~\ref{app:practical implementation}, we further establish its convergence while accounting for stochastic gradients. First, we replace the subgradient direction $u(\lambda(t))$ in the the subgradient step~\eqref{eq:dual gradient step} by a stochastic subgradient direction:
+\[
+u^\dagger(\lambda(t))
+\; = \; 
+\hat{\mathbb{E}}_{\bx} \left[\,\hat{\mathbb{E}}_{\by\,\sim\,\bar\pi^\dagger(t)} [\, g(\bx,\by)\,] \, - \, \hat{\mathbb{E}}_{\by \,\sim\, \pi_{\text{ref}}}[\,g(\bx, \by)\,] \,\right] \, - \, b
+\]
+where $\hat{\mathbb{E}}$ is an average over an empirical distribution of some underlying distribution, and $\bar\pi^\dagger(t)$ is the current LLM policy at time $t$. Thus, the subgradient step~\eqref{eq:dual gradient step} becomes a stochastic subgradient descent:
+\begin{equation}\label{eq:dual gradient step app}
+  \lambda(t+1) 
+        \; = \;
+        \left[\,
+        \lambda(t) \,-\, \eta\, u^\dagger(\lambda(t)) \,\right]_+.
+\end{equation}
+where ${u}^\dagger(\lambda(t))$ is an unbiased estimate of the true subgradient $u(\lambda(t))$, i.e., $\mathbb{E}\left[ u^\dagger(\lambda(t)) \,\vert\, \lambda(t)\right]  = u(\lambda(t))$. Hence, this relaxation captures the randomness inherent in estimating the subgradient direction from samples in practice. 
+
+Second, for the LLM policy optimization step~\eqref{eq:model optimization}, it is realistic that we only have access to an approximate solution 
+$\bar\pi^\dagger(t+1) = \pi_{\theta^\dagger(t+1)} (\lambda(t+1))$:
+\begin{equation}\label{eq:model optimization app}
+L(\pi_{\theta^\dagger(t+1)}, \lambda(t+1)) 
+\; \geq \;
+\max_{\theta\,\in\,\Theta} \, L(\pi_\theta, \lambda(t+1)) - \epsilon_{\text{app}}
+\end{equation}
+where $\epsilon_{\text{app}}$ is the approximation error of a solution $\theta^\dagger(t+1)$ for solving the Lagrangian maximization problem. This approximation has been captured in different forms of online settings (e.g.,~\cite{song2024importance,zhao2025logarithmic}). 
+
+We next establish the optimality of Algorithm~\ref{alg:Dual-based training algorithm} using the updates~\eqref{eq:dual gradient step app} and~\eqref{eq:model optimization app}. We denote the best dual value in history by $D_{\text{p}}^{\text{best}}(t\,\vert\,\lambda(t_0)) \DefinedAs \min_{s\,\in\, [t_0, t]} D_{\text{p}}(\lambda(s))$ and the best dual variable by $\lambda^{\text{best}}(t) \DefinedAs \lambda(t^{\text{best}})$, where $t^\text{best}$ is the time achieving $D_{\text{p}}^{\text{best}}(t\,\vert\,\lambda(t_0))$. We abbreviate $D_{\text{p}}^{\text{best}}(t\,\vert\,\lambda(t_0))$ as $D_{\text{p}}^{\text{best}}$ or $D_{\text{p}}(\lambda^\text{best}(t))$. Denote $S^2 \geq \mathbb{E} \left[ \norm{u^\dagger(\lambda(t))}^2 \,\vert\, \lambda(t)\right]$ for all $t$.
+
+To begin with, we focus on the primal-dual gap between the best dual value $D_{\text{p}}^{\text{best}}$ and the primal value $P^\star$. We first characterize the dual optimality gap $D_{\text{\normalfont p}}(\lambda(t)) - D_{\text{\normalfont p}}^\star$ in terms of the dual iterates in Lemma~\ref{lem:dual gap improvement}.
+
+\begin{lemma}\label{lem:dual gap improvement}
+    For Algorithm~\ref{alg:Dual-based training algorithm} using the updates~\eqref{eq:dual gradient step app} and~\eqref{eq:model optimization app}, we have 
+    \[
+    \mathbb{E}\left[ \norm{\lambda(t+1) - \lambda_{\text{\normalfont p}}^\star}^2 \,\vert\,\lambda(t) \right]
+    \; \leq \;
+    \norm{\lambda(t) - \lambda_{\text{\normalfont p}}^\star}^2 
+    + 
+    \eta^2 S^2
+    -
+    2\eta \left( D_{\text{\normalfont p}}(\lambda(t)) - D_{\text{\normalfont p}}^\star - \epsilon_{\text{\normalfont app}} \right).
+    \]
+\end{lemma}
+\begin{proof}
+    By the stochastic subgradient update~\eqref{eq:dual gradient step app},
+    \[
+    \begin{array}{rcl}
+         \norm{\lambda(t+1) - \lambda_{\text{\normalfont p}}^\star}^2
+         & = & \norm{\left[\,
+        \lambda(t) \,-\, \eta\, u^\dagger(\lambda(t)) \,\right]_+ - \lambda_{\text{\normalfont p}}^\star}^2
+         \\[0.2cm]
+         & \leq & 
+         \norm{\lambda(t) - \lambda_{\text{\normalfont p}}^\star}^2 + \eta^2 \norm{u^\dagger(\lambda(t))}^2
+         - 2\eta \left\langle u^\dagger(\lambda(t)),  \lambda(t) - \lambda_{\text{p}}^\star \right\rangle 
+    \end{array}
+    \]
+    where the inequality is due to the non-expansiveness of projection. Application of the conditional expectation over the both sides of the inequality above yields
+    \begin{equation}\label{eq:dual iteration gap}
+    \begin{array}{rcl}
+         \mathbb{E}\left[ 
+         \norm{\lambda(t+1) - \lambda_{\text{\normalfont p}}^\star}^2\,\vert\,\lambda(t)\right]
+         & \leq & 
+         \norm{\lambda(t) - \lambda_{\text{\normalfont p}}^\star}^2 + \eta^2 \mathbb{E}\left[  \norm{u^\dagger(\lambda(t))}^2\,\vert\,\lambda(t)\right]
+         \\[0.2cm]
+         && - 2\eta \left\langle \mathbb{E}\left[u^\dagger(\lambda(t))\,\vert\,\lambda(t)\right],  \lambda(t) - \lambda_{\text{p}}^\star \right\rangle 
+          \\[0.2cm]
+         & \leq & 
+         \norm{\lambda(t) - \lambda_{\text{\normalfont p}}^\star}^2 + \eta^2 S^2
+        \\[0.2cm]
+         && - 2\eta \left\langle \mathbb{E}\left[u^\dagger(\lambda(t))\,\vert\,\lambda(t)\right],  \lambda(t) - \lambda_{\text{p}}^\star \right\rangle
+    \end{array}
+    \end{equation}
+    where the last inequality is due to the boundedness of the stochastic subgradient $u^\dagger(\lambda(t))$. 
+
+    We note that $\mathbb{E}\left[u^\dagger(\lambda(t))\,\vert\,\lambda(t)\right] = u(\lambda(t))$. By the convexity of $D_{\text{p}}(\lambda)$,
+    \[
+    D_{\text{p}}^\star 
+    \; \DefinedAs \;
+    D_{\text{p}}(\lambda_{\text{p}}^\star) 
+    \; \geq \;
+    D_{\text{p}}(\lambda(t))
+    + \langle u^\dagger(\lambda(t)), \lambda_{\text{p}}^\star-\lambda(t) \rangle.
+    \]
+    Hence,
+    \[
+    \left\langle \mathbb{E}\left[u^\dagger(\lambda(t))\,\vert\,\lambda(t)\right],  \lambda(t) - \lambda_{\text{p}}^\star \right\rangle 
+    \; \geq \;
+    D_{\text{p}}(\lambda(t))
+    -
+     D_{\text{p}}^\star  
+    - 
+    \epsilon_{\text{app}}.
+    \]
+    Substitution of the inequality above into~\eqref{eq:dual iteration gap} yields our desired bound.
+\end{proof}
+
+\begin{lemma}\label{lem:dual best}
+    For Algorithm~\ref{alg:Dual-based training algorithm} using the updates~\eqref{eq:dual gradient step app} and~\eqref{eq:model optimization app}, the best dual value in history up to time $t$ satisfies  
+    \[
+    \lim_{t\,\to\,\infty} \, D_{\text{\normalfont p}}(\lambda^{\text{\normalfont best}}(t))
+    \; \leq \;
+    D_{\text{\normalfont p}}^\star + \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}} \;\;\;\; \text{almost surely}.
+    \]
+\end{lemma}
+\begin{proof}
+    The proof is an application of the supermartingale convergence theorem~\cite[Theorem E7.4]{solo1994adaptive}. We introduce two processes:
+    \[
+    \alpha(t) 
+    \; \DefinedAs \; 
+    \norm{\lambda(t) - \lambda_{\text{\normalfont p}}^\star}^2 
+    \one\left( D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star > \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}} \right)
+    \]
+    \[
+    \beta(t) 
+    \; \DefinedAs \; 
+    \left(
+    2\eta\left(
+    D_{\text{p}}(\lambda(t)) - D_{\text{p}}^\star - \epsilon_{\text{app}}
+    \right)
+    -\eta^2 S^2
+    \right)
+    \one\left( D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star > \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}} \right)
+    \]
+    where $\alpha(t)$ measures the gap between $\lambda(t)$ and $\lambda_{\text{p}}^\star$ until the optimality gap $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star$ is below a threshold, and $\beta(t)$ measures the gap between $D_{\text{p}}(\lambda(t))$ and $D_{\text{p}}^\star$ (up to some optimization errors) until when the optimality gap $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star$ is below a threshold. By the definition, $\alpha(t) \geq 0$. It is easy to check that $\beta(t) \geq 0$, because
+    \[
+    2\eta\left(
+    D_{\text{p}}(\lambda(t)) - D_{\text{p}}^\star - \epsilon_{\text{app}}
+    \right)
+    -\eta^2 S^2
+    \; \geq \;
+    2\eta\left(
+    D_{\text{p}}(\lambda^{\text{best}}(t)) - D_{\text{p}}^\star - \epsilon_{\text{app}}
+    \right)
+    -\eta^2 S^2.
+    \]
+
+    To apply the supermartingale convergence to the stochastic sequences $\{ \alpha(t) \}_{t\,\geq\,0}$ and $\{ \beta(t) \}_{t\,\geq\,0}$, we introduce a natural filtration $\{\mathcal{F}_t\}_{t\,\geq\,0}$ as the underlying $\sigma$-algebras. We note that $\alpha(t+1)$ and $\beta(t+1)$ are determined by $\lambda(t)$ at each time $t$. Thus,
+    \[
+    \begin{array}{rcl}
+         \mathbb{E}\left[ \alpha(t+1)\,\vert\, \mathcal{F}_t\right] 
+         & = & \mathbb{E}\left[ \alpha(t+1)\,\vert\, \lambda(t)\right] 
+         \\[0.2cm]
+         & = & \mathbb{E}\left[ \alpha(t+1)\,\vert\, \lambda(t), \alpha(t) = 0\right] \mathbb{P}(\alpha(t) = 0) 
+         \\[0.2cm]
+         & & + 
+         \mathbb{E}\left[ \alpha(t+1)\,\vert\, \lambda(t), \alpha(t) > 0\right] \mathbb{P}(\alpha(t) > 0)
+    \end{array}
+    \]
+    We next prove that 
+    \begin{equation}\label{eq:alpha beta inequality}
+    \mathbb{E}\left[ \alpha(t+1) \,\vert\, \mathcal{F}_t \right]
+    \; \leq \;
+    \alpha(t) - \beta(t).
+    \end{equation}
+
+    \begin{itemize}
+        \item [(i)] A simple case is when $\alpha(t) = 0$,
+    \[
+    \mathbb{E}\left[ \alpha(t+1)\,\vert\, \mathcal{F}_t\right]
+    \; = \;
+    \mathbb{E}\left[ \alpha(t+1)\,\vert\, \lambda(t), \alpha(t) = 0\right].
+    \]
+    There are two situations. First, if $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star \leq \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}}$, then $\alpha(t) = \beta(t) = 0$. In fact, $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) \geq D_{\text{\normalfont p}}(\lambda^{\text{best}}(t+1))$ leads to $\beta(t+1) = 0$, and thus $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t+1)) - D_{\text{\normalfont p}}^\star \leq \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}}$. Hence, $\alpha(t+1) = 1$ and~\eqref{eq:alpha beta inequality} holds. Second, if $\lambda(t) = \lambda_{\text{p}}^\star$, but $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star > \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}}$, then $D_{\text{\normalfont p}}^\star  = D_{\text{\normalfont p}}(\lambda(t))$. Hence, $\beta(t) <0$, which is a contradiction to $\beta(t)\geq0$. Therefore, $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star \leq \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}}$ has to hold, which is the first situation.
+
+    \item[(ii)]A general case is when $\alpha(t) > 0$,
+    \[
+    \begin{array}{rcl}
+         \mathbb{E}\left[ \alpha(t+1)\,\vert\, \mathcal{F}_t\right]
+         & = & \mathbb{E}\left[ \alpha(t+1)\,\vert\, \lambda(t), \alpha(t) > 0\right]
+         \\[0.2cm]
+         & = & \mathbb{E}\left[ \norm{\lambda(t+1) - \lambda_{\text{\normalfont p}}^\star}^2 
+    \one\left( D_{\text{\normalfont p}}(\lambda^{\text{best}}(t+1)) - D_{\text{\normalfont p}}^\star > \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}} \right)\,\vert\,\lambda(t)\right]
+    \\[0.2cm]
+         & \leq & \mathbb{E}\left[ \norm{\lambda(t+1) - \lambda_{\text{\normalfont p}}^\star}^2\,\vert\,\lambda(t)\right]
+         \\[0.2cm]
+         & \leq & \norm{\lambda(t) - \lambda_{\text{\normalfont p}}^\star}^2 
+    + 
+    \eta^2 S^2
+    -
+    2\eta \left( D_{\text{\normalfont p}}(\lambda(t)) - D_{\text{\normalfont p}}^\star - \epsilon_{\text{\normalfont app}} \right)
+    \\[0.2cm]
+         & \leq & \alpha(t) - \beta(t)
+    \end{array}
+    \]
+    where the second inequality is due to Lemma~\ref{lem:dual gap improvement} and the third inequality is from the definitions of $\alpha(t)$ and $\beta(t)$.
+    \end{itemize}
+
+    Therefore,~\eqref{eq:alpha beta inequality} holds. We now can apply the supermartingale convergence theorem~\cite[Theorem E7.4]{solo1994adaptive} to the stochastic sequences $\{ \alpha(t) \}_{t\,\geq\,0}$ and $\{ \beta(t) \}_{t\,\geq\,0}$ to conclude that $\{ \beta(t) \}_{t\,\geq\,0}$ is almost surely summable:
+    \[
+    \liminf_{t\,\to\,\infty} \,\beta(t)
+    \; = \;0.
+    \]
+    This implies that either 
+    \[
+    \liminf_{t\,\to\,\infty} \,
+    2\eta \left( D_{\text{\normalfont p}}(\lambda(t)) - D_{\text{\normalfont p}}^\star - \epsilon_{\text{\normalfont app}} \right)
+    - \eta^2 S^2
+    \; = \;0
+    \]
+    or $D_{\text{\normalfont p}}(\lambda^{\text{best}}(t)) - D_{\text{\normalfont p}}^\star \leq \frac{\eta S^2}{2}+  \epsilon_{\text{\normalfont app}}$, which concludes our proof.
+\end{proof}
+
+Lemma~\ref{lem:dual best} shows that there exists a time $t^{\text{best}}$ such that $D_{\text{p}}(\lambda(t^{\text{best}})) \leq D_{\text{\normalfont p}}^\star + \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}}$. With a slight abuse of notation, we next denote by $\lambda^\text{best} \DefinedAs \lambda(\bar{t})$ for some time $\bar{t}$ such that
+\begin{equation}\label{eq:best dual output}
+D_{\text{p}}(\lambda(\bar{t})) 
+\; \leq \; D_{\text{\normalfont p}}^\star + \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}}.
+\end{equation}
+We next bound the primal-dual difference $D_{\text{p}}( \lambda^{\text{best}} ) - P^\star$ in Theorem. 
+
+\begin{theorem}[Primal-dual gap]\label{thm:duality gap unparametrized app}
+    Let Assumptions~\ref{ass:gap} and~\ref{as:feasibility_parametrized} hold. Then, it holds for Problem~\eqref{eqn:constrained_kl} that
+    \begin{equation}\label{eq:duality gap unparametrized app}
+    -\left(M+\beta+M\norm{\lambda^{\text{\normalfont best}}}_1 \right)\nu 
+    \; \leq \;
+    D_{\text{\normalfont p}} (\lambda^{\text{\normalfont best}})  
+    -
+    P^\star
+    \; \leq \; 
+    \frac{\eta S^2}{2} + 
+        \epsilon_{\text{\normalfont app}}+
+        \left(M+\beta+M\norm{\lambda_{\nu}^\star}_1 \right)\nu 
+    \end{equation}
+    where $\lambda_\nu^\star \DefinedAs \argmin_{\lambda\,\geq\;0} D(\lambda) - M\nu\norm{\lambda}_1$.
+\end{theorem}
+\begin{proof}
+    By the choice of $t^{\text{best}}$,
+    \[
+    \begin{array}{rcl}
+         D_{\text{\normalfont p}} (\lambda^{\text{\normalfont best}})  
+        -
+        P^\star
+         & = & (D_{\text{\normalfont p}} (\lambda^{\text{\normalfont best}})  
+        - D_{\text{\normalfont p}}^\star) 
+        +
+        (D_{\text{\normalfont p}}^\star -
+        P^\star)
+         \\[0.2cm]
+         & \leq &  \displaystyle
+         \frac{\eta S^2}{2} + \epsilon_{\text{app}} + (D_{\text{\normalfont p}}^\star -
+        P^\star) 
+        \\[0.2cm]
+         & \leq & \displaystyle
+         \frac{\eta S^2}{2} + 
+        \epsilon_{\text{app}}+
+        \left(M+\beta+M\norm{\lambda_{\nu}^\star}_1 \right)\nu 
+    \end{array}
+    \]
+    where the last inequality is due to Theorem~\ref{thm:duality gap unparametrized}.
+
+    On the other hand,
+    \[
+    \begin{array}{rcl}
+         P^\star
+         -
+         D_{\text{\normalfont p}} (\lambda^{\text{\normalfont best}})  
+         & = & (D^\star -D(\lambda^{\text{\normalfont best}}) )
+         +
+        (D(\lambda^{\text{\normalfont best}}) -
+        D_{\text{\normalfont p}} (\lambda^{\text{\normalfont best}}))
+         \\[0.2cm]
+         & \leq &  \displaystyle
+         D(\lambda^{\text{\normalfont best}}) -
+        D_{\text{\normalfont p}} (\lambda^{\text{\normalfont best}}) 
+        \\[0.2cm]
+         & \leq & \displaystyle
+         (M+\beta+M\norm{\lambda^{\text{\normalfont best}}}_1)\nu
+    \end{array}
+    \]
+    where the first inequality is due to $D^\star \DefinedAs D(\lambda^\star) \leq D(\lambda^{\text{\normalfont best}})$, and the second inequality is due to Lemma~\ref{thm:duality gap unparametrized}. 
+\end{proof}
+
+Theorem~\ref{thm:duality gap unparametrized app} states that the best dual value $D_{\text{p}}(\lambda^{\text{best}})$ is close to the primal value $P^\star$, up to three factors $(\nu, \eta, \epsilon_{\text{app}})$. Compared with Theorem~\ref{thm:duality gap unparametrized}, additional $(\eta, \epsilon_{\text{app}})$-dependence is caused by the stochastic subgradient update~\eqref{eq:dual gradient step app} and the approximate LLM policy optimization~\eqref{eq:model optimization app}. 
+
+We now move to characterizing the optimality of the policy $\pi_{\text{p}}^\star(\lambda^{\text{best}})$ in terms of the reward and utility functions. 
+
+\begin{assumption}[Strict feasibility]\label{ass:slater-like condition app}
+    There exists a policy $\pi \in \Pi$ such that 
+    \[
+    \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi}[\,h_i(\bx, \by)\,]
+        \,\right] 
+        \; > \;
+        \max \left(
+        0, \epsilon^\star(\lambda^{\text{\normalfont best}} ),
+        \epsilon_{\text{\normalfont p}}^\star(\lambda^{\text{\normalfont best}} ),
+        \epsilon_{\text{\normalfont p}}^\star(\lambda^\star )
+        \right)
+    \]
+    for all $i = 1,\ldots,m$.
+\end{assumption}
+
+\begin{theorem}[Reward and utility optimality]\label{thm:optimality app}
+Let Assumptions~\ref{ass:gap},~\ref{as:feasibility_parametrized},~\ref{ass:strongly convex dual}, and~\ref{ass:slater-like condition app} hold. Then, the reward and utility optimality gaps of the policy $\pi_{\text{\normalfont p}}^\star(\lambda^{\text{\normalfont best}})$ satisfy
+    \[
+    \text{\normalfont R-OPT}(\pi_{\text{\normalfont p}}^\star( \lambda^{\text{\normalfont best}}))
+        \;\leq\;
+        2 \norm{\lambda^{\text{\normalfont best}}}_1 \sqrt{\hat L_{\text{\normalfont D}} \left(M+\beta+M \norm{\lambda^{\text{\normalfont best}}}_1  \right)\nu+\Gamma(\eta, \epsilon_{\text{\normalfont app}})}
+        +
+        \left(M+\beta+M \|{\tilde{\lambda}}\|_1 \right)\nu
+    \]
+    \[
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  \!\!\!\!
+    \!\!\!\!  
+    \text{\normalfont U-OPT}(\pi_{\text{\normalfont p}}^\star( \lambda^{\text{\normalfont best}}))
+        \; \leq \; 2  \sqrt{\hat{L}_{\text{\normalfont D}} \left(M+\beta+M \norm{\lambda^{\text{\normalfont best}}}_1  \right)\nu + \Gamma(\eta, \epsilon_{\text{\normalfont app}})} 
+    \]
+    where $\hat{L}_{\textbf{\normalfont D}} \DefinedAs L_{\textbf{\normalfont D}}+ L_{\textbf{\normalfont D}}^2/ \mu_{\textbf{\normalfont D}}^\star$, $\Gamma(\eta, \epsilon_{\text{\normalfont app}}) \DefinedAs {2} \left( 
+          {\eta S^2}/{2} + \epsilon_{\text{\normalfont app}}
+          \right)/{\mu_{\text{\normalfont D}}^\star}$, and $\tilde{\lambda} \DefinedAs \max( \lambda_\nu^\star, \lambda^{\text{\normalfont best}})$.
+\end{theorem}
+\begin{proof}
+    The optimality proof has two parts: (i) feasibility of constraints and (ii) optimality of objective. 
+
+    \begin{itemize}
+        \item[(i)] Feasibility of constraints. 
+
+    By triangle inequality,
+    \begin{equation}
+        \begin{array}{rcl}
+             && 
+             \!\!\!\!  \!\!\!\!  \!\!
+             \norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }_\infty
+        \\[0.2cm]
+        & \leq &
+        \underbrace{\norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx }
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }_\infty}_{\Circled{1}}
+        \\[0.6cm]
+        & &
+        + \underbrace{\norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,h(\bx, \by)\,]
+        \,\right]
+        }_\infty}_{\normalfont\Circled{2}}
+        \end{array}
+    \end{equation}
+    We first find an upper bound on the term $\Circled{1}$ below. 
+    \[
+    \begin{array}{rcl}
+         \Circled{1} & \leq &  \norm{ \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx }
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,h(\bx, \by)\,]
+        \,\right]
+        }
+         \\[0.2cm]
+         & = & \norm{ \nabla D(\lambda^{\text{best}}) - \nabla D(\lambda^\star)}
+         \\[0.2cm]
+         & \leq & L_{\text{D}}\norm{ \lambda^{\text{best}} - \lambda^\star}
+        \\[0.2cm]
+         &\leq & \displaystyle L_{\text{D}} \sqrt{
+    \frac{2}{\mu_{\text{\normalfont D}}^\star}
+    (M+\beta+M\norm{\lambda^{\text{\normalfont best}}}_1)\nu
+    +
+    \frac{2}{\mu_{\text{D}}^\star} \left( 
+          \frac{\eta S^2}{2} + \epsilon_{\text{app}}
+          \right)
+    }
+    \end{array}
+    \]
+    where the equality is due to Danskin's theorem, the second inequality is due to the smoothness of the dual function $D(\lambda)$, and the last inequality is due to a similar argument in Lemma~\ref{lem:optimal dual gap}:
+    \[
+    \begin{array}{rcl}
+         \norm{ \lambda^{\text{best}} - \lambda^\star}^2
+         & \leq & \displaystyle
+         \frac{2}{\mu_{\text{D}}^\star} \left( D(\lambda^{\text{best}})- D(\lambda^\star)\right)
+         \\[0.4cm]
+         & = & \displaystyle
+         \frac{2}{\mu_{\text{D}}^\star} \left( D(\lambda^{\text{best}})- D_{\text{p}}(\lambda^{\text{best}})\right)
+         +
+          \frac{2}{\mu_{\text{D}}^\star} \left( D_{\text{p}}(\lambda^{\text{best}})- D(\lambda^\star)\right)
+          \\[0.4cm]
+         & \leq & \displaystyle
+          \frac{2}{\mu_{\text{D}}^\star} (M+\beta+M\norm{\lambda^{\text{best}}}_1) \nu
+          +
+          \frac{2}{\mu_{\text{D}}^\star} \left( D_{\text{p}}(\lambda^{\text{best}})- D(\lambda^\star)\right)
+           \\[0.4cm]
+         & \leq & \displaystyle
+          \frac{2}{\mu_{\text{D}}^\star} (M+\beta+M\norm{\lambda^{\text{best}}}_1) \nu
+          +
+          \frac{2}{\mu_{\text{D}}^\star} \left( D_{\text{p}}(\lambda^{\text{best}})- D_{\text{p}}(\lambda^\star)\right)
+          \\[0.4cm]
+         & \leq & \displaystyle
+          \frac{2}{\mu_{\text{D}}^\star} (M+\beta+M\norm{\lambda^{\text{best}}}_1) \nu
+          +
+          \frac{2}{\mu_{\text{D}}^\star} \left( 
+          \frac{\eta S^2}{2} + \epsilon_{\text{app}}
+          \right)
+    \end{array}
+    \]
+    where the first inequality is due to the strong convexity of the dual function at $\lambda^\star$ in Assumption~\ref{ass:strongly convex dual}, and the second inequality is due to Lemma~\ref{lem:dual function gap}, and the third inequality is due to $D_{\text{p}}(\lambda^\star) \leq D(\lambda^\star)$, and the last inequality is due to Lemma~\ref{lem:dual best}.
+    
+    
+    Similar to the perturbation analysis in Lemma~\ref{lem:constraint difference}, under Assumption~\ref{ass:slater-like condition app}, we have 
+    \[
+    \Circled{2}
+    \;\leq\; \sqrt{2L_{\text{\normalfont D}} \left(M+\beta+M\norm{\lambda^{\text{best}}}_1\right)\nu}.
+    \]
+    Finally, we combine two upper bounds for~$\Circled{1}$ and~$\Circled{2}$ to obtain our desired feasibility bound.
+
+    \item[(ii)] Optimality of objective.
+
+    By Theorem~\ref{thm:duality gap unparametrized}, $0
+    \leq 
+    D_{\text{\normalfont p}}^\star  
+    -
+    P^\star
+    \leq
+     (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu$. Thus,
+    \[
+    \begin{array}{rcl}
+         D_{\text{p}} (\lambda^{\text{best}})- P^\star 
+    & = &
+    (D_{\text{p}} (\lambda^{\text{best}})- 
+    D_{\text{p}} (\lambda^\star))
+    +
+    (D_{\text{p}} (\lambda^\star) - P^\star) 
+    \\[0.2cm]
+    & \leq & \displaystyle
+    \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}} + 
+     (D_{\text{p}} (\lambda^\star) - P^\star)
+     \\[0.2cm]
+    & \leq & 
+    \displaystyle
+    \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}}+(M+\beta+M\norm{\lambda_\nu^\star}_1)\nu 
+    \end{array}
+    \]
+    where the first inequality is due to Lemma~\ref{lem:dual best}, and the second inequality is due to Theorem~\ref{thm:duality gap unparametrized}. Hence,
+    \[
+    \begin{array}{rcl}
+        && \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        && 
+        +
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}}) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \leq\;
+        - \,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        +
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+        \\[0.2cm]
+        &&
+        \leq\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        && 
+        \;\;\;\; \;
+        \displaystyle +\,
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+        \\[0.2cm]
+        &&
+        \leq\;
+        \norm{\lambda^{\text{best}}}_1
+        \norm{
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,  h(\bx, \by)\,]
+        \,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}})}[\, h(\bx, \by)\,]
+        \,\right]
+        }_\infty
+        \\[0.2cm]
+        && 
+        \;\;\;\; \;
+        \displaystyle
+        +\,
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+        \\[0.2cm]
+        &&
+        \leq\; \displaystyle
+        2  \sqrt{\hat{L}_{\text{\normalfont D}} \left(M+\beta+M \norm{\lambda^{\text{\normalfont best}}}_1  \right)\nu + \frac{2}{\mu_{\text{\normalfont D}}^\star} \left( 
+          \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}}
+          \right)} 
+        +
+        (M+\beta+M\norm{\lambda_\nu^\star}_1)\nu
+    \end{array}
+    \]
+    where the second inequality is due to feasibility of $\pi^\star$ and $\lambda^{\text{best}}\geq0$, the third inequality is due to Hölder's inequality, and the last inequality is due to the feasibility bound in Part (i).
+
+    Meanwhile, for $\pi^\star$ there exists $\theta'$ that satisfies Assumption~\ref{ass:gap}, 
+    \[
+    \begin{array}{rcl}
+        && \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        && +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}}) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        =\;
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; +\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; +\,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi^\star(\cdot\,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        + \,
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}}) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        -\,
+        (M+\beta)\nu
+        + 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,r(\bx, \by)\,\right]
+        - 
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        +\, 
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}}) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        =\;
+        -\,
+        (M+\beta)\nu
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,r(\bx, \by)\,\right]
+        +\beta
+        \EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\theta'}(\cdot \,\vert\, \bx) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;
+        +\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,r(\bx, \by)\,\right]
+        -
+        \beta\EE_{\bx}
+        \left[\,
+        D_{\text{\normalfont KL}}(\pi_{\text{\normalfont p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{\normalfont best}}) \,\Vert\, \pi_{\text{\normalfont 
+        ref}}(\cdot \, \vert \, \bx))
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \;+\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        && \;\;\;\; \;+\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        -
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        -\,
+        (M+\beta)\nu
+        +
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\theta'}(\cdot \,\vert\, \bx)}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; 
+        -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        &&
+        \geq\;
+        - \, 
+        (M+\beta) \nu
+        -
+        M \norm{\lambda^{\text{best}}}_1 \nu
+        +
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi^\star (\cdot \,\vert\, \bx)}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]
+        \,\right]
+       \\[0.2cm]
+        &&
+        \;\;\;\; \; -\,
+        \EE_{\bx}
+        \left[\, 
+        \EE_{\by  \,\sim \,\pi_{\text{p}}^\star(\cdot \,\vert\, \bx; \lambda^{\text{best}})}[\,(\lambda^{\text{best}})^\top  h(\bx, \by)\,]\,\right]
+        \\[0.2cm]
+        && \displaystyle
+        \geq\;
+        -\, (M+\beta+M \norm{\lambda^{\text{best}}}_1)\nu
+        \\[0.2cm]
+        &&
+        \;\;\;\; \; 
+        -\, 
+        2  \norm{\lambda^{\text{best}}}_1 \sqrt{\hat{L}_{\text{\normalfont D}} \left(M+\beta+M \norm{\lambda^{\text{\normalfont best}}}_1  \right)\nu + \frac{2}{\mu_{\text{\normalfont D}}^\star} \left( 
+          \frac{\eta S^2}{2} + \epsilon_{\text{\normalfont app}}
+          \right)} 
+    \end{array}
+    \]
+    where we use $\theta'$ that satisfies Assumption~\ref{ass:gap} for $\pi^\star$ in the first inequality, the second inequality is due to that $L(\pi_{\theta'},\lambda^{\text{best}}) \leq L(\pi_{\text{p}}^\star(\lambda^{\text{best}}),\lambda^{\text{best}})$, the third inequality is again an application of Assumption~\ref{ass:gap}, and the last inequality is due to Part (i).
+    \end{itemize}
+    
+    Finally, we combine two directions of inequalities above to conclude our desired optimality bound.
+\end{proof}
+
+Theorem~\ref{thm:optimality app} characterizes the optimality gap of the policy $\pi_{\text{p}}^\star(\lambda^{\text{best}})$ regarding the reward and utility functions. The reward optimality gap $\text{R-OPT}(\pi_{\text{p}}^\star(\lambda^{\text{best}}))$ and the utility optimality gap $\text{U-OPT}(\pi_{\text{p}}^\star(\lambda^{\text{best}}))$ both scale linearly with the parametrization gap $\sqrt{\nu}$, the approximation error $\sqrt{\epsilon_{\text{app}}}$, and the dual stepsize $\sqrt{\eta}$. When the parametrization gap $\nu$ is sufficiently small, the practical implementations of Algorithm~\ref{alg:Dual-based training algorithm} readily generate an approximate solution to Problem~\eqref{eqn:constrained_kl_conv}. In addition, the reward and utility optimality gaps depend on how well the dual function $D(\lambda)$ is conditioned, as captured by $\hat{L}_{\text{D}}$, and on how sensitive an optimal policy is to the constraints, as reflected in $\lambda^{\text{best}}$ and $\lambda_\nu^\star$. Last but not least, the optimality guarantee for the policy $\pi_{\text{p}}^\star(\lambda^{\text{best}})$ is practically meaningful, as it only requires finding a dual variable $\lambda^{\text{best}}$ that satisfies the dual suboptimality condition~\eqref{eq:best dual output}.
+
+
+
+
+
+

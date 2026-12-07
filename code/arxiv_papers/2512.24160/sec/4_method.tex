@@ -1,0 +1,130 @@
+\section{Method}
+\label{sec:method}
+
+\hspace{1em}We train a text-conditioned diffusion model from scratch on IMDD-1M, then transfer learned features to downstream tasks. The framework comprises an industrial diffusion U-shaped convolutional network (U-Net, 860M parameters), an implicit captioner (0.3M parameters), and a Mask2Former~\cite{mask2} generator (45M parameters).
+
+\subsection{Problem Formulation}
+\label{subsec:formulation}
+
+\hspace{1em}Given image $\mathbf{I} \in \mathbb{R}^{H\times W\times 3}$ and optional text $\mathbf{t}$, we predict mask $\mathbf{M} \in \{0,1\}^{H\times W}$ with semantic label. We train on base categories $\mathcal{C}_{\text{train}}$ and test on disjoint $\mathcal{C}_{\text{test}}$ with only category names provided.
+
+\subsection{Architecture}
+\label{subsec:architecture}
+
+\hspace{1em}We train a text-conditioned diffusion U-Net from scratch on IMDD-1M, where an implicit captioner generates pseudo text embeddings from visual features when captions are unavailable. The mask generator processes diffusion features to predict masks and embeddings for open-vocabulary classification.Figure \ref{fig:overv} illustrates the overall architecture of our proposed framework.
+
+\subsection{Industrial Diffusion Model}
+\label{subsec:diffusion_pretraining}
+
+\hspace{1em}We adopt Stable Diffusion v1.5 U-Net with random initialization. The encoder has four blocks with channels 320, 640, 1280, 1280 at strides 1, 2, 4, 8. The decoder mirrors this with skip connections. Cross-attention layers inject text conditioning after every ResNet block. Given image $\mathbf{I}$, we encode via frozen Variational Autoencoder (VAE):
+\begin{equation}
+\mathbf{z}_0 = \mathcal{E}_{\text{VAE}}(\mathbf{I}) \in \mathbb{R}^{4 \times h \times w}, \quad h=H/8.
+\end{equation}
+\hspace{1em}We use frozen Stable Diffusion VAE for 8-fold compression. Noise follows Denoising Diffusion Probabilistic Models (DDPM):
+\begin{equation}
+\mathbf{z}_t = \sqrt{\bar{\alpha}_t}\mathbf{z}_0 + \sqrt{1-\bar{\alpha}_t}\boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I}),
+\end{equation}
+with $\bar{\alpha}_t = \prod_{s=1}^t (1-\beta_s)$ and linear schedule $\beta_1=10^{-4}, \beta_T=0.02$ over $T=1000$ steps.
+
+IMDD-1M images pair with captions like ``metal plate with scratches''. We encode via frozen CLIP:
+\begin{equation}
+\mathbf{e}_T = \text{CLIP}_{\text{text}}(\mathbf{t}) \in \mathbb{R}^{768}.
+\end{equation}
+\hspace{1em}The U-Net predicts noise conditioned on text via cross-attention:
+\begin{equation}
+\boldsymbol{\epsilon}_\theta(\mathbf{z}_t, t, \mathbf{e}_T) = \text{U-Net}_\theta(\mathbf{z}_t, t, \mathbf{e}_T).
+\end{equation}
+\hspace{1em}We minimize diffusion loss:
+\begin{equation}
+\mathcal{L}_{\text{diff}} = \mathbb{E}_{\mathbf{z}_0, \boldsymbol{\epsilon}, t} \left[ \|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{z}_t, t, \mathbf{e}_T)\|_2^2 \right],
+\end{equation}
+where $t \sim \text{Uniform}(1, T)$. Training runs 100 epochs on 1,240,379 images with batch size 256 across 8 H100 GPUs, requiring 72 hours. All 860M parameters train from random initialization.
+
+\subsection{Implicit Captioner}
+\label{subsec:implicit}
+
+\hspace{1em}Downstream datasets typically lack captions, providing only categorical labels or binary normal-versus-defective annotations. This poses a challenge for extracting diffusion features which require text conditioning. We address this by introducing an implicit captioner that synthesizes pseudo text embeddings directly from images, eliminating the need for explicit captions during both training and inference. The module consists of a frozen CLIP image encoder followed by a trainable two-layer MLP projecting 512-dimensional CLIP embeddings into the 768-dimensional text embedding space:
+\begin{equation}
+\resizebox{!}{6.5pt}{$
+\mathbf{t}_{\text{imp}} = \text{MLP}_\phi(\mathcal{V}(\mathbf{I})) = \mathbf{W}_2 \cdot \text{GELU}(\mathbf{W}_1 \cdot \mathcal{V}(\mathbf{I}) + \mathbf{b}_1) + \mathbf{b}_2
+$}
+\end{equation}
+
+
+During Stage 1 pretraining, we train the implicit captioner jointly with the diffusion U-Net via stochastic conditioning. For each training sample, we randomly select whether to condition on ground-truth captions or implicit embeddings with equal probability:
+\begin{equation}
+\mathbf{c} \sim \begin{cases}
+\mathbf{e}_T & \text{prob. } 0.5 \\
+\mathbf{t}_{\text{imp}} & \text{prob. } 0.5
+\end{cases}
+\end{equation}
+\hspace{1em}This training strategy encourages the implicit embeddings to serve as effective substitutes for real text embeddings. We further enforce alignment through an auxiliary cosine similarity loss:
+\begin{equation}
+\mathcal{L}_{\text{imp}} = 1 - \frac{\mathbf{t}_{\text{imp}}^T \mathbf{e}_T}{\|\mathbf{t}_{\text{imp}}\| \|\mathbf{e}_T\|}.
+\end{equation}
+
+\subsection{Feature Extraction}
+\label{subsec:feature_extraction}
+
+\hspace{1em}After pretraining, we freeze the diffusion model and extract features via single forward pass. Given image $\mathbf{I}$, we add noise at $t=50$ providing optimal semantic-spatial balance:
+\begin{equation}
+\mathbf{I}_t = \sqrt{\bar{\alpha}_{50}}\mathbf{I} + \sqrt{1-\bar{\alpha}_{50}}\boldsymbol{\epsilon}.
+\end{equation}
+\hspace{1em}We encode to latent $\mathbf{z}_t = \mathcal{E}_{\text{VAE}}(\mathbf{I}_t)$, generate implicit caption $\mathbf{t}_{\text{imp}} = \text{MLP}_\phi(\mathcal{V}(\mathbf{I}))$, and extract features:
+\begin{equation}
+\{\mathbf{f}_\ell\}_{\ell=1}^4 = \text{U-Net}_\theta(\mathbf{z}_t, 50, \mathbf{t}_{\text{imp}}).
+\end{equation}
+\hspace{1em}Features have resolutions $\{h, h/2, h/4, h/8\}$ with channels $\{320, 640, 1280, 1280\}$.
+
+\subsection{Mask Generation and Classification}
+\label{subsec:downstream}
+
+\hspace{1em}The mask generator adopts Mask2Former with pixel decoder and transformer decoder. The pixel decoder implements Feature Pyramid Network (FPN) producing $\mathbf{F} \in \mathbb{R}^{256 \times h \times w}$. The transformer decoder uses 100 learnable queries attending to pixel features, producing masks $\{\mathbf{m}_i\}_{i=1}^{100}$ and embeddings $\{\mathbf{z}_i\}_{i=1}^{100}$. We supervise with binary cross-entropy:
+\begin{equation}
+\resizebox{!}{6.5pt}{$
+\mathcal{L}_{\text{mask}} = -\sum_{i,j} \left[\mathbf{M}_{ij}\log \mathbf{m}_{ij} + (1 - \mathbf{M}_{ij})\log(1 - \mathbf{m}_{ij})\right].
+$}
+\end{equation}
+
+For classification, with category labels we encode training categories via CLIP forming $\mathbf{T} = [\text{CLIP}_{\text{text}}(c_1), \ldots, \text{CLIP}_{\text{text}}(c_K)]$. For mask embedding $\mathbf{z}_i$ with label $y_i$:
+\begin{equation}
+\mathcal{L}_{\text{cls}} = \frac{1}{N}\sum_{i=1}^N \text{CE}\left(\text{Softmax}(\mathbf{z}_i \cdot \mathbf{T}^T / \tau), y_i\right).
+\end{equation}
+
+With captions only, we extract nouns as pseudo-labels. Given batch $\{(\mathbf{I}^{(m)}, s^{(m)})\}_{m=1}^B$ with nouns $\mathcal{C}_{\text{word}}^{(m)}$, we compute grounding similarity:
+\begin{equation}
+\resizebox{!}{8.4pt}{$
+g(\mathbf{I}^{(m)}, s^{(m)}) =
+\frac{1}{K_w}\sum_{k=1}^{K_w} \sum_{i=1}^N
+p(\mathbf{z}_i)_k \cdot
+\langle \mathbf{z}_i, \text{CLIP}_{\text{text}}(w_k) \rangle
+$}
+\end{equation}
+where $p(\mathbf{z}_i)_k$ denotes the $k$-th element of the softmax-normalized similarity. We apply bidirectional contrastive loss:
+\begin{equation}
+\resizebox{!}{31pt}{$
+\begin{split}
+\mathcal{L}_{\text{ground}} = -\frac{1}{B}\sum_{m=1}^B \Bigg[
+& \log \frac{\exp(g(\mathbf{I}^{(m)}, s^{(m)})/\tau)}{\sum_{n=1}^B \exp(g(\mathbf{I}^{(m)}, s^{(n)})/\tau)} \\
+& + \log \frac{\exp(g(\mathbf{I}^{(m)}, s^{(m)})/\tau)}{\sum_{n=1}^B \exp(g(\mathbf{I}^{(n)}, s^{(m)})/\tau)}
+\Bigg].
+\end{split}
+$}
+\end{equation}
+
+\subsection{Training Protocol}
+\label{subsec:training}
+
+\hspace{1em}Stage 1 trains entire diffusion model from scratch on IMDD-1M for 100 epochs:
+\begin{equation}
+\mathcal{L}_{\text{Stage1}} = \mathcal{L}_{\text{diff}} + 0.3 \mathcal{L}_{\text{imp}}.
+\end{equation}
+\hspace{1em}All parameters train: U-Net (860M) and implicit captioner (0.3M). AdamW optimizer, learning rate $1 \times 10^{-4}$, batch size 256, 72 hours on 8 H100 GPUs.
+
+Stage 2 freezes diffusion model, trains mask generator on downstream datasets for 50 epochs:
+\begin{equation}
+\mathcal{L}_{\text{Stage2}} = \mathcal{L}_{\text{mask}} + 0.5 \mathcal{L}_{\text{cls/ground}}.
+\end{equation}
+\hspace{1em}Mask generator (45M) trains with AdamW, learning rate $5 \times 10^{-5}$, batch size 16, 4 hours on 8 H100 GPUs.
+
+At test time with novel categories $\mathcal{C}_{\text{test}}$, we extract features, generate masks and embeddings, and classify via $\hat{y}_i = \arg\max_c p(\mathbf{z}_i, \mathcal{C}_{\text{test}})_c$. Inference requires 0.35s per image on A100 GPU.

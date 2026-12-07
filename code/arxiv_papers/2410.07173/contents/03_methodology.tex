@@ -1,0 +1,49 @@
+\section{Probing LLMs for Visual Alignment} \label{sec:methodology_sec}
+
+This section details our methodology for quantitatively assessing the visual alignment of language models. We introduce the zero-shot evaluation protocol, describe the architecture aligning frozen vision and language backbones, and summarize implementation details to ensure reproducibility.
+
+\subsection{Zero-Shot Generalization}
+
+We determine the visual aptitude of language models by drawing on traditional zero-shot learning methodology (cf. \citet{lampert_learning_2009}) and consider how their representations facilitate generalization to novel concepts. 
+To rigorously assess \textit{true} generalization performance without concept leakage from supervision with arbitrary web-scraped image-captions pairs, we split image classification datasets into \emph{aligned} classes $\sA$ (training stage) and \emph{unaligned} classes $\sU$ (testing stage) with $\sA\cap\sU=\emptyset$ (see Figure \ref{fig:method-overview}, center).
+In the absence of image-specific captions, text-based class representations $\boldsymbol f(y_i)$ are used as supervision signals during training and for zero-shot transfer during inference.
+Crucially, this implies that the performance to discriminate novel concepts is contingent on the validity and cross-modal continuity of the class representations.
+Therefore, this setup allows us to assess the degree to which language models encode visual knowledge and semantics.
+
+\subsection{Shared Vision-Language-Locked Tuning} %
+
+To map textual inputs into visual latent spaces, we draw inspiration from late-fusion architectures in CLIP-like models.
+Texts are first encoded using a language model $\phi_\text{txt}(\cdot)$ and subsequently projected into the $d$-dimensional latent space of the vision encoder $\phi_\text{img}(\cdot)$ via a learnable projection network $\textbf{p}_\text{txt}(\cdot)$.
+The latent representation for a given input image $\textbf{x}_i$ or caption $\textbf{t}_i$ is therefore computed by $\textbf{z}_\text{img}=\phi_\text{img}(\textbf{x}_i)\in\mathbb{R}^d$ and $\textbf{z}_\text{txt}=\textbf{p}_\text{txt}(\phi_\text{txt}(\textbf{t}_i))\in\mathbb{R}^d$, respectively. 
+Their similarity $\text{sim}(\textbf{z}_\text{img}, \textbf{z}_\text{txt})$ is computed as the cosine similarity, given by the dot product of the normalized embeddings.
+
+During training, only the lightweight projection network $\textbf{p}_\text{txt}(\cdot)$ is optimized, while the pretrained vision and language backbones remain frozen. A contrastive loss encourages alignment by pulling textual representations closer to their corresponding image embeddings while pushing them away from non-matching ones, as in~\citep{radford_learning_2021}. For an image-text pair $i$ in a batch with $N$ items, it is given by
+\begin{equation}
+    \mathcal{L}(i) = %
+    - \log\frac{\exp \big(\text{sim}(\textbf{z}^i_\text{m}, \textbf{z}^i_\text{n})/\tau \big)}{\sum^{N}_{j=1}\exp(\text{sim}(\textbf{z}^i_\text{m}, \textbf{z}^j_\text{n})/\tau)}, \label{eqn:loss}
+\end{equation}
+for both alternated modalities pairings $(m,n) \in \{(\mathrm{txt, img}), (\mathrm{img,txt}) \}$ and with $\tau$ being a fixed temperature parameter.
+Given a set of classes $\sC$ and their corresponding textual class representations $\boldsymbol f(\cdot)$, the predicted class $\hat{c}$ for a sample $\textbf{x}_i$ is obtained via 
+\begin{equation}
+\textstyle \hat{c} = \underset{c\in\mathcal{C}}{\argmax}\; \text{sim}( \textbf{z}_\text{img}, \textbf{p}_\text{txt}(\phi_\text{txt}(\boldsymbol f(c)))).
+\end{equation}
+
+\subsection{Experimental Setup} \label{sec:alignment_setup}
+
+\paragraph{Datasets.}
+
+For a comprehensive evaluation, we select four datasets: AWA2~\citep{xian_good_bad_ugly_2017}, CUB~\citep{Wah_CUB_200_2011}, FGVCAircraft~\citep{maji_FGVCAircraft_2013}, and \INp, spanning natural and human-made artifacts, coarse and fine-grained categories, and varying scales ($40 \leq |\sA| \leq 1000$). 
+\INp treats ImageNet-1k~\citep{imagenet} classes as aligned concepts and the 500 most populated ImageNet-21k classes as unaligned ones. For AWA2 and CUB, we use splits by \citet{xian_good_bad_ugly_2017} while randomly dividing aircraft types into 50 aligned and 20 unaligned classes.
+We report the average per-class classification accuracy on unaligned classes $c\sA$ across the datasets as a measure of visual generalization ability facilitated by the language embeddings. 
+
+Besides the class-name-based templates proposed by \citet{radford_learning_2021} (e.g., \texttt{"a photo of a <class>"}), we generate more comprehensive Wikipedia-style descriptions with an LLM and acquire human-curated information from Wikipedia to be used as class representations (details in \ref{apdx:class_representations}).
+
+
+\paragraph{Pretrained Unimodal Backbones.}
+Given its strong performance, broad pretraining regime, and popularity, the ViT-L/14 variant of the self-supervised DINOv2 model family \citep{oquab_dinov2_2023} is the default vision backbone. Global image embeddings are obtained through the \texttt{CLS} token.
+Language representations are extracted from encoder-based models through mean token pooling or directly via the \texttt{CLS} token if fine-tuned on sentence-level representation tasks. 
+For decoder-based LLMs other than NV-Embed \citep{lee_nv-embed_2024}, features are extracted through last-token pooling (details in Appendix).
+Frozen vision and language model features are initially precomputed and stored for direct re-use in subsequent epochs.
+
+\paragraph{Training.}
+Given the data-constrained setting, we optimize a linear projection network using Adam~\citep{Kingma_Adam_2014} with a learning rate following a cosine schedule with a maximum value of $10^{-3}$. Gradient clipping to a global norm of $1$ and weight decay of $10^{-4}$ are applied. The loss of Eqn.~\ref{eqn:loss}  is applied with $\tau=0.07$, and models are trained until convergence on a randomly chosen validation split or for a maximum of $3.5$k steps with a batch size of $16{,}384$ and five different initialization seeds. Dropout~\citep{dropout} with $p=0.2$ is applied during training.

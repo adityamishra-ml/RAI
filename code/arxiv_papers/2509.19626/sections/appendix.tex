@@ -1,0 +1,227 @@
+\appendix
+\section{Algorithm Pseudocode}
+
+\textbf{Overview.} Algorithm~\ref{alg:egobridge} describes the joint policy co-training of the human and robot data with the joint OT loss. 
+
+\textbf{Mini-batch sampling.} At each iteration we draw two size--$B$ mini-batches, one from the human dataset $\mathcal{D}_H$ and one from the robot dataset $\mathcal{D}_R$ (Lines~3–4). 
+
+\textbf{Shared encoder.} Both batches are fed through a \emph{shared} encoder $f_{\phi}$ that maps raw observations $o$ to a latent embedding $z\!\in\!\mathbb{R}^{d}$ (Line~6). 
+
+\textbf{Behavioural pairing via DTW.} The Dynamic Time Warping (DTW) cost is applied on the \emph{action} sequences $a_H^{(i)}$ and $a_R^{(j)}$ from both domains. The assignment $i^{\ast}(j)$ (Line 11) identifies a single pseudo-pair in $\mathcal{D}_H$ for each robot trajectory $j$ which minimizes the DTW cost. 
+
+\textbf{Sinkhorn. } The Sinkhorn-Knopps algorithm is used to compute an entropy-regularized Optimal Transport plan from the uniform probability mass  on the minibatch supports. 
+
+\textbf{Joint-OT.} Latent distances $D_{ij}=\lVert z_H^{(i)}-z_R^{(j)}\rVert_2^{2}$ are discounted by $\lambda<1$ when $(i,j)$ is behaviourally matched (Lines 12–17), producing a shaped cost $\tilde{C}$ that biases the OT loss computed from the Sinkhorn OT transport plan.
+
+\textbf{Behaviour cloning and objective.} The decoder $\pi_{\theta}$ produces domain-specific actions and is trained with a supervised loss $\mathcal{L}_{\text{BC-cotrain}}$ (Lines 22–24).  The overall objective (Line 26)
+\[
+    \mathcal{L}\;=\;
+    \mathcal{L}_{\text{BC-cotrain}}
+    +\alpha\,\mathcal{L}_{\text{OT-joint}}
+\]
+balances imitation fidelity with latent-space alignment, with an $\alpha$ balancing factor between the two losses.
+
+\begin{algorithm}[t]
+\caption{EgoBridge Co-Training for Human $\leftrightarrow$ Robot Imitation}
+\label{alg:egobridge}
+\begin{algorithmic}[1]
+\Require Human demos $\mathcal{D}_H$, robot demos $\mathcal{D}_R$, 
+         OT loss weight $\alpha$, DTW discount $\lambda$, 
+         Sinkhorn regularization\ $\varepsilon$, LR schedule $\eta$
+\Ensure Encoder $f_{\phi}$ and policy decoder $\pi_{\theta}$
+
+\State Initialize network parameters $\phi,\theta$ 
+
+\While{training not converged}
+    \State $\mathcal{B}_H = \{o_H^{(i)}, a_H^{(i)} \}_{i=0}^B \gets \textsc{SampleBatch}(\mathcal{D}_H,B)$
+          \Comment{sample human data}
+    \State $\mathcal{B}_R = \{o_R^{(i)}, a_R^{(i)} \}_{i=0}^B \gets \textsc{SampleBatch}(\mathcal{D}_R,B)$
+          \Comment{sample robot data}
+    
+    \State ${z}_H \gets f_{\phi}(o_H)$, ${z}_R \gets f_{\phi}(o_R)$
+          \Comment{encode raw observation batch into shared latent space}
+
+    \ForAll{$i \in \{0,\dots,|B_H|{-}1\},\ j \in \{0,\dots,|B_R|{-}1\}$}
+        \State $A_{ij} \gets \textsc{DTW}(a_H^{(i)}, a_R^{(j)})$
+              \Comment{DTW distance between actions}
+    \EndFor
+
+    \State $i^\ast(j) \gets \arg\min_{i} A_{ij}\, \forall j \in \{0,\dots,|B_R|{-}1\}$
+          \Comment{pick the most similar human traj.\ for each robot traj.}
+
+    \ForAll{$i \in \{0,\dots,|B_H|{-}1\},\ j \in \{0,\dots,|B_R|{-}1\}$}
+        \State $D_{ij} \gets \|z_H^{(i)} - z_R^{(j)}\|_2^2$
+              \Comment{observation feature cost}
+        \If{$i = i^\ast(j)$}
+            \State $\tilde{C}_{ij} \gets \lambda\,D_{ij}$
+                  \Comment{discount cost if DTW says the pair matches}
+        \Else
+            \State $\tilde{C}_{ij} \gets D_{ij}$
+        \EndIf
+    \EndFor
+
+    \State $\mu_H \gets \frac{1}{|\mathcal{B}_H|}\mathbf{1}$,\;
+          $\mu_R \gets \frac{1}{|\mathcal{B}_R|}\mathbf{1}$
+          \Comment{uniform probability mass on the minibatch supports}
+
+    \State $T^\ast \gets \textsc{Sinkhorn}(\mu_H,\mu_R,\tilde{C},\varepsilon)$
+          \Comment{compute differentiable OT loss with entropic reg.}
+
+    \State $\mathcal{L}_{\text{OT-joint}}
+           \gets \sum_{i,j} T^\ast_{ij}\,\tilde{C}_{ij}$
+
+    \State $\hat a_H \gets \pi_{\theta}(z_H)$,\;
+          $\hat a_R \gets \pi_{\theta}(z_R)$
+          \Comment{predict actions for both domains}
+
+    \State $\mathcal{L}_{\text{BC‐cotrain}}
+           \gets \mathcal{L}_{\text{BC}}(\hat a_H, a_H) + \mathcal{L}_{\text{BC}}(\hat a_R, a_R)$
+    \Comment{behaviour‐cloning loss across domains}
+
+    \State $\mathcal{L} \gets \mathcal{L}_{\text{BC-cotrain}} + \alpha\,\mathcal{L}_{\text{OT-joint}}$
+
+    \State $(\phi,\theta) \gets \textsc{OptimizerStep}
+           \bigl(\phi,\theta,\nabla_{\phi,\theta}\mathcal{L},\eta\bigr)$
+\EndWhile
+
+\State \Return $f_{\phi},\pi_{\theta}$
+\end{algorithmic}
+\end{algorithm}
+
+\section{Network Architecture}
+\label{sec:network-architecture}
+The following section describes how $f_\phi$ and $\pi_\theta$ are parameterized in the simulation and real-world experiments. All hyperparameters are summarized in Table~\ref{tab:real_world_hyperparams}, Table~\ref{tab:training_details_real} for real-world and in Table~\ref{tab:training_details_sim} for simulation.
+
+\subsection{Real World Experiments}
+\input{tables/hyperparam_real}
+\subsubsection{Observation Encoder: $f_\phi$}
+$f_\phi$ consists of two components, "stems" for each observation modality and a "trunk". The stems are shallow networks that encode heterogenous input spaces into a fixed representation to allow joint learning between human and robot observations.
+
+\textbf{Vision Stem.} 
+Given an RGB frame \(\mathbf{I}\!\in\!\mathbb{R}^{H\times W\times 3}\), we normalize using ImageNet normalization and then pass it through a ResNet-18 encoder truncated \emph{before} the global-pool layer to obtain a \(7\times7\times512\) feature map.  
+The \(49\) spatial patches are flattened and projected with a single-layer MLP of hidden dimension \(d_{\text{proj}}\), producing \(49\) tokens of size \(d_{\text{proj}}\) per image.  
+A single multi-head cross-attention block (\(D_{stem}\) heads, per-head width \(d_{\text{attn}}\)) employs \(L\) learnable query tokens of dimension $d$ that attend to these \(49\) patch tokens; the resulting \(L\) query outputs constitute the vision tokens passed to the shared trunk. \\
+\textbf{Proprioceptive Stem.}  
+The proprioceptive observation vector \(\mathbf{q}\!\in\!\mathbb{R}^{d_{q}}\) (joint angles, end effector pose etc.) is z-score normalized and passed through a single‐layer MLP of hidden dimension \(d_{\text{proj}}\), producing one token \({k}_{\text{proprio}}\!\in\!\mathbb{R}^{d_{proj}}\).  
+A single multi-head cross-attention block (\(D_{stem}\) heads, per-head width \(d_{\text{attn}}\)) uses the \(L\) learnable query tokens as in the vision branch to attend to this key/value token; the resulting \(L\) query outputs constitute the proprioceptive tokens that are forwarded to the shared trunk. \\ 
+\textbf{Trunk.} The \emph{shared} ``trunk'' is a standard multi-block transformer encoder, which consists of $D_{trunk}$ heads, $N_{trunk}$ blocks, and an embedding dimension of $d$. Each head has an attention dimension of $d / D_{trunk}$. A token sequence of length $L \cdot m$ by concatenating the token outputs of $m$ observation encoding stems. A set of $M$ learnable context tokens are prepended to the the token sequence. The new sequence of $M + m \cdot L$ are input into the trunk. The first $M$ are extracted from the output sequence and represent the feature output $z$ of $f_\phi$, and consequently where $\mathcal{L}_\textbf{OT-joint}$ is applied.
+
+\subsubsection{Policy: $\pi_\theta$}
+$\pi_\theta$ is conditioned on the output $z$ of $f_\phi$ and is parameterized by a DETR-style multi-block transformer decoder "head" ~\cite{carion2020endtoendobjectdetectiontransformers}. 
+
+\textbf{Head. } The head consists of $N_{head}$ blocks and $D_{head}$ heads, a cross-attention dimension of $d_{head} \cdot D_{head}$ and a self-attention dimension of $d_{head}/D_{head}$. This hybrid attention is designed to promote increased conditioning from the latent $z$. $k$ learnable tokens of $d_{head}$ are input into the model, where $K$ corresponds to the action chunk length $k$. Each block in the decoder consists of alternating self-attention on the $k$ input tokens, and cross-attention with the context $M$ tokens ($z$) from the trunk. After the final block, a linear layer projects the output to $d_a$ corresponding to the cartesian action dimension, which is described precisely in Section~\ref{ssec:robot}. Since the human data only comprises of 3D position, the loss is a masked loss which is only calculated on the values in the prediction corresponding to the 3D position for human data. The loss $\mathcal{L_{BC}}$ on human data is Smooth L1 loss on the 3D position, while the loss $\mathcal{L_{BC}}$ on robot data is Smooth L1 loss on the 3D position, gripper value and MSE loss on the orientation.
+
+\textbf{Complete Architecture. }The network consists of a \emph{shared} vision stem processes main egocentric RGB images ($I_{ego} \in\!\mathbb{R}^{H\times W\times 3}$) from both human and robot and produces $L$ tokens. Followed by this are individual \emph{embodiment-specific} proprioceptive stems that map $q^H$ and $q^R$ proprioceptive features to an additional $L$ tokens. To the vision and proprioceptive tokens, left and right wrist RGB images ($I_{wrist}\in\!\mathbb{R}^{H\times W\times 3}$) are mapped to additional tokens by one additional wrist vision stem for single-arm robot data and two additional wrist vision stems for bimanual robot data. $M$ learnable tokens are prepended to the token sequence and passed to the trunk. The OT-joint loss is applied on the first $M$ tokens of the output. The same tokens are decoded by the head into $a_{t:t+k} \in SE(3) + gripper$, where an action for a single arm $\in R^{k \times 7}$ with the orientation expressed as euler angles in the yaw-pitch-roll convention. For bimanual tasks, the action comprises of two such action trajectories concatenated resulting in an output $\in R^{k \times 14}$.
+
+\textbf{Training Details. } We train the real world EgoBridge model on a single L40s gpu for 100000 iterations on the Drawer task, 110000 iterations on the Laundry task, and 120000 iterations on the Scoop Coffee task, which takes about 24 hours. More details are in Table~\ref{tab:training_details_real}.
+\input{tables/training_details_real}
+\subsection{Sim PushT}
+\label{ssec:network_sim}
+\textbf{Data Processing. } We follow the PushT environment setup introduced in the Diffusion Policy benchmark suite~\cite{chi2024diffusionpolicy}. Each demonstration comprises a sequence of RGB observations and associated low-dimensional proprioception, along with corresponding action labels. The RGB observations $I_t \in \mathbb{R}^{96 \times 96 \times 3}$ are normalized using ImageNet statistics. The proprioception consists of 2D end-effector positions $(x, y)$, which are min-max normalized per-dimension using statistics computed over the entire dataset. The action at each timestep is defined as the target 2D position of the end-effector, also normalized with per-dimension min-max normalization. Action chunks of length $k=16$ are extracted from each demonstration trajectory. No observation history is used in the input, i.e., the observation context window is 1.
+
+\textbf{Encoder ($f_\phi$). }We employ the same vision encoder architecture as in the original Diffusion Policy paper~\cite{chi2024diffusionpolicy}, which uses a truncated ResNet-18 to extract spatial feature maps from $96 \times 96 \times 3$ RGB images. The proprioceptive input (normalized $x, y$ position) is concatenated channel-wise to the image feature maps before being passed as the global conditioning to the UNet-based diffusion decoder. This architecture has been shown to effectively fuse visual and proprioceptive features for policy learning in low-dimensional manipulation tasks like PushT. The Joint-OT loss is applied on the image-proprio concatenated feature output.
+
+\textbf{Policy ($\pi_\theta$). }The policy architecture mirrors the conditional diffusion policy design~\cite{chi2024diffusionpolicy}. The output is a denoising network trained to generate a trajectory segment of length $k=16$ for 2D end-effector coordinates in normalized space. During training, the policy receives a noisy version of the ground-truth action chunk, and learns to iteratively denoise the sample using the concatenated latent observations. The diffusion loss is the weighted MSE over all denoising steps in the sampling process. During inference, the policy performs iterative denoising starting from Gaussian noise to generate 2D trajectory samples conditioned on the current observation.
+
+\textbf{Training Details. } We train the simulation EgoBridge model on a single A40 GPU for 130000 iterations, which corresponds to around 2 hours of training time. The hyperparameters and training details are summarized in Table~\ref{tab:training_details_sim}.
+\input{tables/hyperparam_sim}
+
+\section{Baselines}
+\subsection{Real World Experiments}
+\label{appendix:baselines}
+All baselines instantiate the encoder $f_\phi$ and decoder $\pi_\theta$ architecture described in Section~\ref{sec:network-architecture} and Table~\ref{tab:real_world_hyperparams} with modifications to input and output spaces. 
+
+\textbf{Robot-only Behavioral Cloning (Robot-only BC)}.
+\label{appendix:robot_only_bc}
+This baseline is trained only on robot observations. The encoder includes vision stems for egocentric and wrist camera inputs and a proprioceptive stem for joint-space inputs. The resulting tokens and $M$ context tokens are passed to the transformer trunk. The decoder head uses $K$ learnable tokens to produce future actions, where each action is a 7-dimensional Cartesian command: 3D position, 3D orientation, and scalar gripper. The loss is computed using Smooth L1 for position and gripper, and MSE for orientation.
+
+\textbf{Co-train}.
+\label{appendix:co_train}
+Co-train uses both human and robot demonstrations during training and represents an ablated version of the EgoBridge model, where the joint-OT loss ($\mathcal{L}_\text{OT-joint}$) is not applied.
+
+\textbf{EgoMimic~\cite{kareer2024egomimicscalingimitationlearning}}.
+\label{appendix:ego_mimic} EgoMimic follows the Co-train architecture but includes two modifications:
+(1) The egocentric RGB input is masked with an overlay and red line augmentation, following \cite{kareer2024egomimicscalingimitationlearning} before it is input into the encoder, and
+(2) The decoder uses two heads: one for robot joint-space commands $\in R^7$ and another for shared cartesian pose $\in SE(3) + gripper$ for human and robot data. The joint-space predictions are supervised using a Smooth L1 loss on the entire prediction vector, while cartesian pose predictions are supervised by the loss described in Section~\ref{sec:network-architecture}. During training, the appropriate head is selected based on the data source, where robot data provides gradient updates through the joint predictions and cartesian predictions, while the human data provides gradient updates for the model through the cartesian predictions. 
+The identical overlay is applied during evaluation.
+
+\textbf{ATM~\cite{wen2023anypoint}.}  For fair comparisons, we implement ATM with an identical architecture as our method and extend it with an additional head designed to predict future dense 2D motion trajectories in the image plane, as described in the original ATM paper. The goal is to test whether access to pixel-level dynamics improves downstream behavior cloning performance via improved latent structure. Ground‐truth 2D pixel tracks are generated using CoTracker~\cite{karaev2023cotracker} and organized into a temporal stack of length 10, covering 100 future frames.  The action‐track head outputs future 36 keypoints across $6\times6$ grid over the image plane.  Training proceeds in two stages: first, the  the trunk,  stems, and the 2D track head are pre‐trained for 500 epochs to jointly predict human and robot 2D action tracks; second, the trunk and 2D head are frozen, and only the cartesian action head is fine‐tuned on robot data. We opt for stacked, non-autoregressive, predictions of the full temporal keypoint trajectory, diverging from the sequential autoregressive formulation in the original ATM~\cite{wen2023anypoint}, in order to isolate the representational benefits of point-track conditioning on downstream imitation performance.
+
+\textbf{MimicPlay~\cite{wang2023mimicplay}}. MimicPlay is implemented as a hierarchical policy which consists of a "high-level" policy which is co-trained on both human and robot data and a "low-level" policy which is trained only on robot data and is conditioned on the context output of the "high-level" policy.
+
+\textit{High-level policy. } We parameterize the high level policy of MimicPlay with a \emph{shared} vision stem for $I_{ego}$ for both human and robot and a shallow "trunk" which consists where $N_{trunk} = 2$, while the other hyperparameters for the trunk remain the same to match the parameter size of the original high-level in MimicPlay. 2 tokens corresponding to the high level context are prepended to the vision tokens. The first 2 output tokens are the latent context $z_{high}$ that are passed to the low-level policy. A KL-divergence loss is applied between the robot data $z_{high}^R$ and the human data $z_{high}^H$. A Gaussian Mixture Model decoder with identical parameters to the MimicPlay paper, takes $z_high$ and predicts the mixing coefficient, mean, and the variance of GMM. With these predictions, a sequence of 100 3D positions are sampled from the GMM for a given input observation and supervised with the ground-truth actions for the observation with a negative log likelihood loss. The high-level planner is trained until convergence which is around 60000 iterations.
+
+\textit{Low-level policy. } The low level policy is parameterized   the Robot-only BC model. The high-level policy is frozen and the latent output $z_{high}$ is concatenated to the $M$ tokens produced by $f_\phi$ which are then decoded into cartesian actions supervised by $\mathcal{L}_{BC}$ on robot data.
+
+\subsection{Sim PushT}
+In the more controlled Sim PushT environment, we benchmark EgoBridge against standard domain adaptation techniques commonly used in feature-level alignment. All baselines instantiate the same encoder $f_\phi$ and decoder $\pi_\theta$ described in Section~\ref{ssec:network_sim}, with differences only in the training objective and data source used.
+
+\textbf{Maximum Mean Discrepancy~\cite{gretton2008kernelmethodtwosampleproblem}. } 
+We evaluate domain alignment using the MMD loss~\cite{gretton2008kernelmethodtwosampleproblem} as an alternative to the Joint OT loss. This baseline uses the same training configuration as EgoBridge but replaces the Joint-OT objective with the MMD loss applied on the latent embeddings from the shared encoder. The overall training objective is:
+\[
+\mathcal{L} = \mathcal{L}_{\text{BC-cotrain}} + \lambda_{\text{MMD}} \cdot \mathcal{L}_{\text{MMD}}, \quad \text{where} \quad \lambda_{\text{MMD}} = 1.0
+\]
+The MMD loss is computed as:
+\[
+\mathcal{L}_{\text{MMD}} = \frac{1}{n^2} \sum_{i,j} k(z_H^{(i)}, z_H^{(j)}) + \frac{1}{m^2} \sum_{i,j} k(z_R^{(i)}, z_R^{(j)}) - \frac{2}{nm} \sum_{i,j} k(z_H^{(i)}, z_R^{(j)})
+\]
+where $k(\cdot,\cdot)$ is a Gaussian RBF kernel:
+\[
+k(x, y) = \exp\left(-\frac{\|x - y\|_2^2}{2\sigma^2}\right)
+\]
+and $\sigma$ is the kernel bandwidth hyperparameter.
+
+\textbf{Standard OT. } This baseline implements marginal alignment using an unshaped Optimal Transport cost matrix without any DTW-based behavioural pairing. It follows the same formulation as EgoBridge (see Algorithm~\ref{alg:egobridge}) but removes the DTW pairing step (Lines 11–17), using direct squared $\ell_2$ distance $\tilde{C}{ij} = D{ij}$ for all $(i,j)$ in the batch. This serves as an ablation that tests the benefit of behaviourally guided pairings in EgoBridge.
+
+\textbf{Co-train. } Similar to the real-world setting, the co-train baselines ablates the Joint OT loss from the sim EgoBridge architecture to evaluate the baseline performance of training a shared policy on both embodiments.
+
+\textbf{Target-only BC. } This baseline is trained using only robot demonstrations from the triangle pusher in the white background with original T configuration (100 trajectories total). It uses the same architecture as EgoBridge but is never exposed to data from the circle pusher (source domain).
+
+\section{Robot Data}
+\label{ssec:robot}
+\textbf{Bimanual Manipulator. } To effectively utilize egocentric human data for manipulation, the robot hardware platform must resemble human sizes and kinematic workspaces. Drawing inspiration from the ``Eve'' robot platform introduced in EgoMimic \cite{kareer2024egomimicscalingimitationlearning}, we develop a custom mobile manipulator that comprises of two 6-DoF ViperX 300s mounted in an identical inverted configuration on a height-adjustable rig. Similar to Eve, we propose to leverage the Project Aria glasses ~\cite{engel2023projectarianewtool} as the main egocentric perception sensor for the robot and mount it in a way that emulates the hand-eye configuration of a human adult. This effectively mitigates the human-robot camera device gap and reduces the sensor-manipulator kinematic gap. Each arm is equipped with an Intel Realsense D405 on its wrist to facilitate precise near-range manipulation. The raw RGB data from the aria glasses is undistorted to a linear camera model, resized and reshaped to $480 \times 640 \times 3$. Fig.~\ref{fig:sensor_streams} shows an annotated picture of the bimanual manipulator. The bimanual manipulator is teleoperated using a leader-follower system similar to ALOHA ~\cite{zhao2023learning}, where two WidowX 6-DoF arms in an inverted configuration as seen in Fig.~\ref{fig:sensor_streams}
+
+\textbf{Data Processing.} Each robot demonstration comprises synchronized streams of joint-space proprioception, RGB image observations, and action labels recorded at 50Hz. At each timestep $t$, we collect the current joint configuration $\mathbf{q}_t^R \in \mathbb{R}^{d_q}$, where $d_q$ denotes the number of actuated joints for one or two robot arms. RGB images are recorded from two sources: (1) an egocentric camera ($I_{ego,t}^R \in \mathbb{R}^{480 \times 640 \times 3}$) mounted using Project Aria glasses in a head-like configuration, and (2) wrist-mounted RGB cameras ($I_{wrist,t}^R \in \mathbb{R}^{480 \times 640 \times 3}$) placed near the end-effectors. 
+
+The raw action at each timestep is defined as the commanded joint position $\mathbf{a_raw}_t^R \in \mathbb{R}^{d_q}$, representing the control input issued at time $t$. To obtain cartesian actions used for training, we use analytical forward kinematics to compute the $SE(3)$ cartesian pose. The cartesian pose is then projected into the image frame via the Aria glasses extrinsics ($T_{R}^{aria}$) obtained through hand-eye calibration, which represent the transformation between the robot base frame and the Aria glasses camera frame. The ground-truth actions $\mathbf{a}_t^R \in \mathbb{R}^{d_q}$ are obtained through \[
+\mathbf{a}_t^R = \left(T_R^{\text{aria}}\right)^{-1} \cdot \text{FK}(\mathbf{a}_{\text{raw},t}^R)
+\]
+
+\section{Embodied human data}
+\label{ssec:human}
+We use the Project Aria ~\cite{engel2023projectarianewtool} glasses to collect \emph{human embodied experience data}. The glasses are accompanied by the Aria Machine Perception Services (MPS). The raw data from the Aria glasses consist of an RGB camera stream, SLAM cameras, IMU, eye cameras. This raw data is uploaded to a cloud service provided by Project Aria, known as the MPS. The service returns device pose estimated using the SLAM camera, hand tracking relative to the device frame, a semi-dense point-cloud of the environment and eye gaze estimation. This processed data is obtained as CSV files with aligned timestamps. The hand tracking is in the form of 3D positions $p^H \in SE(3) \times SE(3)$ for both hands in device frame, while the head pose $T^{\text{aria}} \in SE(3)$ in world frame. Each hand position $p_t^H$ is in device frame $T_t^{aria}$ for timestep $t$. The raw RGB data is undistorted to a linear camera model and reshaped to $480 \times 640 \times 3$.
+\input{figures/sensor_stream}
+\textbf{Constructing human actions. } One challenge with unifying the reference frames for joint policy learning is that robot actions are typically in a fixed reference frame (usually the base frame), while human hand tracking is in the device frame, which moves. Following the idea of predicting action chunks ~\cite{chi2024diffusionpolicy, zhao2023learning}, we aim to construct action chunks $a^H_{t:t+k}$. Taking the single-arm case without loss of generality, the raw trajectory is $SE(3)$ poses [$p_t^H$, $p_{t+1}^H$, $p_{t+2}^H$, $...$, $p_{t+k}^H$], where each hand position $p_t^H$ is in device frame $T_t^{aria}$. We choose to create \emph{pseudo-reference frames} taking inspiration from ~\cite{kareer2024egomimicscalingimitationlearning}, where we construct an action $a^H_{t:t+k}$ by projecting $k$ future hand positions into the device frame at timestep $t$. This allows the policy to predict trajectories with respect to a stable reference at each timestep. As such, the trajectory is constructed by:
+\[
+a^H_{t:t+k} = \left[ \left(T_t^{\text{aria}}\right)^{-1} T_{t+i}^{\text{aria}} \cdot p_{t+i}^H \right]_{i=1}^{k}
+\]
+\vspace{-10pt}
+\section{Data processing and alignment. } Recent cross-embodiment works ~\cite{kareer2024egomimicscalingimitationlearning, octomodelteam2024octoopensourcegeneralistrobot, black2410pi0} show that individually normalizing proprioception and actions for both embodiments, helps co-training. Similarly, we employ \emph{z-score} normalization by subtracting the per-embodiment dataset mean and dividing by the standard deviation
+\[
+norm(p) = (p - \mu_p) /\sigma_p
+\]
+We normalize actions identically, using per-dimension mean and standard deviation. 
+
+For both human and robot, our action chunk size $k = 100$. Human data sensor streams (RGB, hand tracking and SLAM) are received at 30hz. We construct a human action chunk by taking 10 sample pose values at an interval of 3 frames, and interpolating them to a trajectory of length 100. This corresponds to a trajectory of length 100 to 0.9 seconds in real time. We construct a robot action chunk by concatenating the ground-truth actions of 100 successive timesteps which correspond to 2 seconds in real time. The human and robot data sources are visualized in Fig.~\ref{fig:sensor_streams}.
+
+\section{Additional Task Details}
+\input{figures/success}
+\subsection{Real World Experiments}
+\textbf{Drawer. } For this task, we collect one hour of human data and 30 minutes of robot data comprising 144 demonstrations. The human data was equally distributed across all four quadrants, while the robot demonstrations were equally divided among three quadrants (excluding the top-right), with each receiving 48 robot demonstrations (8 demonstrations per drawer). The main failure modes for this task are the inability to correctly grasp the toy, taking the toy towards the incorrect drawer and being unable to completely push the drawer shut. \\
+\textbf{Scoop Coffee. } The scoop coffee task emphasizes observation generalization with novel objects and scenes. To address this, we gathered 180 minutes of human data, equally split across three scenarios: the base scene, a new target object (grinder), and a new target object (grinder) with a new scene. For robot data, we collected 50 demonstrations with the original target object and scene configuration. The two primary failure modes in this task is an inability to precisely grasp the scoop and imprecise targeting of the target container.\\
+\textbf{Laundry. } The laundry task demands precise bimanual coordination. We collected a similar amount of human data (2 hours) as the scoop task, comprising 700 demonstrations, alongside two hours of robot data (300 demonstrations). Common failure modes involve missing one or both sleeves during any of the three sub-stages, leading to an imprecise or unsuccessful fold. The qualitative task successes are visualized in Fig.~\ref{fig:success} and common failure modes for each task are visualized in Fig.~\ref{fig:fails}, while the data mixture is shown in Table~\ref{tab:data}.
+\input{figures/fails}
+\input{tables/data}
+\subsection{Sim PushT}
+We collect a total of 350 demonstrations across 4 scenarios using the PyMunk simulator environment published with Diffusion Policy~\cite{chi2024diffusionpolicy}. We collect 100 demonstrations each for the circle pusher and triangle pusher in the original T configuration with the white background. In addition, we collect 50 demonstrations each of the circle pusher with original T configuration on purple background, mirrored T on purple background and mirrored T on white background. We apply a friction coefficient multiplier of 0.7 on the triangle pusher to embody a kinematic gap like human and robot.
+
+\section{Supplementary Simulation Results}
+We evaluate 3 settings : In distribution, which corresponds to the triangle pusher with the original T configuration on a white background; Observation Generalization which corresponds to the previous setting with a purple background; Observation and Behaviour Generalization which corresponds to the triangle pusher with a mirrored T on a purple background. For evaluation, we select a total of 100 seeds between 101 and 9999 using a deterministic random sampling with seed 42. The complete results are summarized in Table~\ref{tab:adaptation}. The Mean Reward is calculated using the average max Intersection-over-Union with the goal across 100 seeds and Success Rate (SR) is computed using the number of seeds with a reward of over 0.9.
+\input{tables/adaptation}
+\section{Pseudo-pair Visualisation}
+To show why Dynamic Time Warping (DTW) is an ideal cost function to identify behaviourally similar trajectories to align, we visualize randomly sampled mini-batch pairs from the dataset for each of the tasks and qualitatively compare them with the Mean Square Error (MSE) cost function pairs used for the MSE ablation. A pair, as defined earlier, is the row-wise cost function minimum in the cost matrix computed from a batch of human and robot data. Qualitatively, DTW is  more robust to temporal shifts, viewpoint shifts and is more spatially precise when compared to MSE. Specifically, MSE often pairs the incorrect sub-task in tasks like Laundry, and loses precise spatial location of the target container in tasks like Drawer and Scoop Coffee. The few failure modes of DTW are where the trajectory overlaps a few different stages which leads to temporal misalignments and when locations are spatially apart but visually close due to an extreme viewpoint shift. Despite this, DTW enables pairings that are able to capture very fine-grained changes in trajectory to find the most behaviorally similar between human and robot data. This is visualized in Fig.~\ref{fig:pairing}.
+\input{figures/pairing}
+\input{figures/knn}
+
+\section{Latent Space Visualisation}
+We visualize the learned latent feature outputs of $f_\phi$ for the EgoBridge and Co-train models using T-SNE for the Drawer and Scoop Coffee tasks. To evaluate EgoBridge's ability to achieve joint distribution alignment, we use K-Nearest Neighbors to identify the closest learned human feature representations to a give robot feature representation. We plot the ground truth actions associated with those observations onto the input images and visualize the nearest neighbors. In addition to an overall lower Wasserstein-2 distance, which indicates global alignment, EgoBridge also aligns observations that correspond to similar behaviors in the latent space. This is visualized in Fig~\ref{fig:knn}.
