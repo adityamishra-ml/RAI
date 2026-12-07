@@ -261,7 +261,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="dataset-tex", help="folder produced by prepare_data.py")
     ap.add_argument("--ids", nargs="*", help="only these arxiv ids")
-    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--model", default="gpt-5.6-sol")
     ap.add_argument("--overwrite", action="store_true", help="re-check papers that already have leaks.json")
     ap.add_argument("--workers", type=int, default=8, help="parallel API calls")
     ap.add_argument("--chunk-chars", type=int, default=150_000, help="split longer input.tex into chunks")

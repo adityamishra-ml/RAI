@@ -1,0 +1,732 @@
+% paper_id: 2410.03140
+% compute information is masked as [REDACTED]
+\title{In-context Learning in Presence of Spurious Correlations}
+
+\begin{abstract}
+Recent work has shown that transformers can be trained to perform simple regression tasks in-context.
+
+Moreover, when the meta-training dataset includes instances of only one task, the conventional approach leads to in-weights learning and fails to produce a model that leverages context for predictions.
+
+We show that it is possible to obtain an in-context learner that generalizes to unseen tasks by training on a diverse dataset of synthetic in-context learning instances.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+Large language models, such as GPT-3, have the ability of in-context learning (ICL), wherein they learn to solve a task given a few examples in the context~\citep{brown2020language}.
+The most significant aspect of in-context learning is that the learning occurs during the forward pass on the context and query, without updating network parameters.
+In order to study in-context learning in isolation, a number of studies considered training transformers~\citep{vaswani2017attention} from scratch to solve simple learning tasks in-context.
+In particular, \citet{garg2022can} show empirically that transformers can be trained to perform in-context learning of simple regression functions, such as
+dense or sparse linear functions, two-layer ReLU neural networks, and small decision trees.
+
+What exact algorithm is learned when training transformers on ICL instances is an open problem.
+\citet{akyurek2022learning} and \citet{von2023transformers} show that transformers can implement a single gradient descent step of ordinary least squares and update the closed-form solution of ridge regression when a new example is added.
+Additionally, they provide evidence that transformers trained on ICL instances of linear regression learn algorithms that closely match predictions of the known algorithms, such as gradient descent on the ordinary least squares objective and ridge regression.
+However, there is evidence that the learned algorithm may vary with model scale, depth, and pretraining task diversity~\citep{akyurek2022learning, raventos2024pretraining,goddard2025when}.
+In particular, ~\citet{raventos2024pretraining} demonstrate that in the setting of in-context learning of linear regression tasks with insufficient pretraining task diversity, the learned algorithm behaves like a Bayesian estimator with the pretraining task distribution as the prior, and hence fails to generalize well to unseen tasks.
+\citet{yadlowsky2023pretraining} show that when trained on ICL instances where the regression function belongs to a union of distinct function classes, the learned algorithm fails to generalize beyond the pretraining function classes.
+
+In particular, motivated by results indicating that in-context learning is susceptible to shortcuts and spurious correlations~\citep{tang-etal-2023-large,zhou-etal-2024-navigating-shortcut,song2024shortcut}, we pose the following question:
+\begin{center}
+\emph{Can we obtain an effective classification algorithm that is robust to spurious features by training an in-context learner on a suitable meta-training dataset, rather than designing the learning algorithm manually?}
+\end{center}
+To address this question in isolation, we consider visual classification tasks where some features are \emph{spuriously correlated} with the label.
+
+We consider the conventional approach of obtaining an in-context learner, wherein a transformer is trained on sequences of form $(x_1, y_1, \ldots, x_k, y_k, x_{k+1})$ to predict the label $y_{k+1}$ of the query example $x_{k+1}$.
+
+Namely, we find that in-weights learning can be greatly mitigated by randomly permuting input embedding dimensions for each training sequence.
+To address the issue of spurious features, we propose a novel way of forming ICL instances and a suitable transformer architecture, which work together to simulate distribution shift with respect to spurious features in the context.
+
+\begin{figure}
+\caption{Naive approach}
+\caption{Proposed approach}
+\caption{In-context learning transformer architectures of the naive and proposed approaches. The proposed approach allows arbitrary query tokens after each learning example. Token positions and the attention mask are modified so that these intermediate queries have no effect on other tokens.}
+\end{figure}
+
+We create a dataset of in-context learning instances for various binary classification tasks with varying spurious features.
+We demonstrate the efficacy of the proposed techniques on this dataset too and find that it can be improved further by passing spurious feature annotations as input and injecting occasional queries requesting the label of a preceding context example to promote learning induction heads.
+
+\section{In-context learning based on a single task}\label{sec:single-task}
+
+\begin{figure}
+\caption{\texttt{Waterbirds}}
+\caption{\texttt{Waterbirds-severe}}
+\caption{Worst-group test accuracy on \texttt{Waterbirds} and \texttt{Waterbirds-severe} as a function of context size for the naive and proposed methods with or without permuting input dimensions. Shaded regions show standard deviation across 5 training runs.}
+\end{figure}
+
+We start by considering the common setting of having a single classification task with spurious features.
+For simplicity, we focus on label-balanced binary classification tasks in presence of a single binary spurious feature,
+
+although what follows next applies to label-imbalanced multiclass settings as well.
+Let $\mathcal{D}_\mathrm{train}$ be a set of training examples for the task, where each example is a triplet $(x, s, y)$ of input $x \in \mathbb{R}^d$, spurious feature value $s \in \mathset{0, 1}$, and label $y \in \mathset{0, 1}$.
+Similarly, let $\mathcal{D}_\mathrm{test}$ be a set of test examples.
+Importantly, we do not make any assumptions on the data generating process, except that $x$ has some information about $s$ and $s$ is predictive of $y$ on the training set, but their correlation does not hold on the test set.
+For an example $(x, s, y)$, we define its \emph{group} $g=2y+s$.
+In a binary classification task with a single binary spurious feature, there are four groups.
+Without loss of generality, we assume that for majority of training examples we have $y=s$.
+Hence, we refer to groups 0 and 3 as majority groups, while referring to groups 1 and 2 as minority groups.
+
+Training a transformer to perform linear regression in-context requires millions of ICL training instances, even for small dimensional cases. For example, \citet{garg2022can} use 32 million training instances for 20-dimensional inputs.
+Next, we consider ways of generating so many ICL instances from a single task.
+
+\subsection{A naive approach of constructing ICL instances}\label{subsec:naive}
+The standard approach to constructing an ICL instance is to sample a subset of $n+1$ examples $\mathset{(x_i, s_i, y_i)}_{i=1}^{n+1}$ from $\mathcal{D}_\mathrm{train}$ and form a sequence $S=(x_1, \tilde{y}_1, x_2, \tilde{y}_2, \ldots, x_n, \tilde{y_n}, x_{n+1})$, where $\tilde{y}_i \in \mathbb{R}^d$ is a fixed random representation of either $y_i$ or $g_i$
+(this distinction will be elaborated on later).
+Then one trains a transformer $f_\theta : \cup_k \mathbb{R}^{k \times d} \rightarrow [0,1]$ to predict $y_i$ given $S_{i} \triangleq (x_1, \tilde{y}_1, \ldots, x_{i-1}, \tilde{y}_{i-1}, x_i)$ (see \cref{fig:naive-arch}), optimizing the following loss function:
+\begin{equation}
+    \frac{1}{n+1}\sum_{i=1}^{n+1} \mathrm{CE}(y_i, f_\theta(S_i)),
+    \label{eq:naive-loss}
+\end{equation}
+where $\mathrm{CE}(y, \widehat{y}) = -y \log \widehat{y} - (1-y) \log (1-\widehat{y})$ is the binary cross-entropy loss.
+
+We explore two options of setting $\tilde{y}_i$.
+In the first option, we set $\tilde{y}_i$ to represent $y_i$ with a constant vector or its negation in $\mathbb{R}^d$. In this case we aim to obtain an in-context learner that is robust to spurious features without receiving spurious feature annotations as input.
+ERM is one such learner that minimizes average loss on training examples and does not require spurious feature annotations.
+In the second option, we set $\tilde{y}_i$ to represent $g_i$ as a sum of two constant vectors in $\mathbb{R}^d$, one representing the class and the other representing the spurious feature.
+
+In this case we aim to obtain an in-context learner that does robust classification with respect to a specified spurious feature.
+GroupDRO is one such learner that minimizes worst-group loss, therefore requiring spurious feature annotations at training time.
+
+Unfortunately, the simple approach of \eqref{eq:naive-loss} has several issues.
+First, as the mapping from inputs to labels is the same for all ICL training instances, the model can do in-weights learning, wherein the model encodes this stable mapping in its weights and classifies queries without using context examples.
+In other words, the learned algorithm does no in-context learning and predict $y_i$ based solely on $x_i$, essentially memorizing the task.
+Second, as all $n+1$ examples of a sequence $S$ are sampled from the training set and the spurious correlation holds for all of them, there is nothing preventing usage of spurious features in making predictions.
+To confirm these two issues, we consider the \texttt{Waterbirds} dataset~\citep{Sagawa*2020Distributionally}, which is a landbird versus waterbird image classification task where image background (sea or land) is correlated with the label in the training set (4,795 examples), but not in the validation
+and test sets.
+A robust classifier should predict \texttt{waterbird} or \texttt{landbird} without relying on image background.
+To separate out the representation learning challenge, we represent images with a pretrained and frozen DINOv2 ViT-B/14 distilled~\citep{oquab2023dinov2}.
+This way each image is embedded in $\mathbb{R}^{768}$.
+While using powerful pretrained representations increases overall performance under distribution shifts~\citep{pmlr-v139-radford21a,mehta2022you}, we note that it does not eliminate the problem of spurious correlations.
+Representations obtained via large-scale self-supervised pretraining are likely rich enough to capture information about both the label and spurious feature.
+Furthermore, many works have indicated that the main contribution to the out-of-domain generalization error comes from the classification head (rather than the representation learning module) and called for designing better methods of training the classification head~\citep{galstyan2022failure,menon2021overparameterisation,kirichenko2023last,izmailov2022feature,shi2023robust}.
+
+We train a causal decoder-only GPT-J transformer~\citep{gpt-j} with 80M parameters on 2M in-context learning sequences with $n=512$ and $\tilde{y}_i$ representing labels, constructed from the training set of \texttt{Waterbirds}.
+We use balanced sampling of classes and set the minority group proportion to 10\% within each class.
+We use the ADAM optimizer~\citep{kingma2014adam} ($\beta_1=0.9$ and $\beta_2=0.999$) with 32 batch size and no weight decay.
+The learning rate is selected from $\mathset{3 \cdot 10^{-5}, 6\cdot10^{-5}, 10^{-4}}$ based on average test performance over 5 runs.
+Concretely, we evaluate on 8192  sequences where the context part is $n$ training examples, while the query is a sampled from the test set with equal group distribution. Exact metric definitions and missing details are provided in \cref{app:exp-details}.
+Note that with 512 context length and 10\% minority group ratio within each class, the expected value of the number of context examples from each of the 2 minority groups is about 25.
+For reference, the smallest minority group has only 56 examples in the \texttt{Waterbirds} training set.
+
+\cref{fig:naive-approach} plots worst-group test accuracy as a function of context size $n$.
+We see that the naive approach results in models that ignore context -- worst-group accuracy with 512 context examples is essentially the same as with 2 examples (see the \emph{naive} curve).
+This confirms the in-weights learning issue.
+\cref{fig:maj-acc-wb} also shows that majority-group test accuracy of the naive approach is considerably higher compared to worst-group accuracy, confirming the non-robustness issue.
+
+\subsection{The proposed approach of constructing ICL instances}
+To prevent in-weights learning and induce in-context learning instead, potentially enabling generalization to other tasks, one approach is to increase the number of training tasks/mappings.
+We propose rotating input embeddings in each ICL instance independently as a simple approach of deriving many tasks from a single source task.
+When training with rotated input embeddings, every ICL sequences receives a different permutation and thus represents a different mapping from inputs to labels.
+This naturally encourages in-context learning, where the model uses context examples to infer the mapping on the fly, instead of encoding a single mapping.
+We found that generating random rotation matrices on-the-fly is computationally expensive and slows down training.
+We tried generating and storing 10K rotation matrices, but this resulted in fewer than 50M different training examples that were still possible to memorize to some extent.
+A more effective and efficient alternative is to apply random permutations to image embedding dimensions (for brevity, this technique is denoted by \emph{+P} in figures and tables; please see \cref{fig:permute-illustration} for an illustration of this technique).
+We found this approach to be very effective in inducing in-context learning (see \emph{naive + P} in \cref{fig:naive-approach}).
+We also see that the difference between majority-group and worst-group accuracies decreases, although an approximately 5 p.p. gap remains.
+
+When training an ICL transformer, ideally, we would like to simulate the situation of making a test prediction based on a context of training examples.
+Importantly, we would like to simulate the case where the test distribution has balanced groups (i.e., the spurious correlation does not hold).
+Given access to spurious feature annotations \emph{for the training set}, we can simulate this scenario using only training examples.
+In particular, we can form ICL instances of form $(x_1, \tilde{y}_1, \ldots, x_{n}, \tilde{y}_{n}, x_{n+1})$, where the context examples ($x_1,\ldots, x_{n}$) are sampled in such a way that the spurious feature is correlated with the label, while the query $x_{n+1}$ is sampled to have a uniform group distribution.
+However, if we again optimize the loss of \eqref{eq:naive-loss}, for context lengths less than $n$, the network will be allowed to make predictions using the spurious feature, which is undesirable.
+
+Please refer to \cref{fig:v1-issue} of \cref{app:more-results} for evidence of this.
+To address this, one can compute loss only on the query token, ignoring all intermediate predictions.
+Unfortunately, this approach leads to reduced sample efficiency and slower learning.
+
+Instead, we introduce a notion of \emph{intermediate queries}, which allows us to simulate making predictions on test examples sampled from a balanced group distribution at all context lengths at once.
+Given training examples $\{(x_i, \tilde{y}_i)\}_{i=1}^{n}$, we sample test examples $\{q_i\}_{i=1}^n$ from $\mathcal{D}_\mathrm{train}\setminus \{x_1,\ldots,x_n\}$ with uniform group distribution.
+We name these test examples $\{q_i\}_{i=1}^n$ \emph{intermediate queries}.
+Then, we form a sequence $S=(x_1, \tilde{y}_1, q_1, x_2, \tilde{y}_2, q_2, \ldots, x_n, \tilde{y}_n, q_n)$.
+Our goal is to do a single forward pass on this sequence $S$ and obtain the predictions of form $\hat{y}_i \triangleq f_\theta((x_1, \tilde{y}_1, x_2, \tilde{y}_2, \ldots, x_i, \tilde{y}_i, q_i))$ for all $i \in [n]$.
+To this end we make two modifications, essentially making representations of context tokens $x_1, \tilde{y_1}, \ldots, x_n, \tilde{y}_n$ agnostic to the presence of the intermediate queries $q_1, \ldots, q_n$.
+First, we modify the causal attention matrix to disable attention to query tokens, unless a query token is attending to itself.
+See \cref{fig:attn-mask} for an illustration for $n=3$.
+Formally, if we enumerate tokens from $1$ to $3n$ and define $M_{i, j}$ as the attention mask for
+token $i$ attending to token $j$, then we set
+\begin{equation}
+    M_{i,j} = \begin{cases}
+    0, & i < j, \\
+    0, & i > j \text{\ \ and\ \ } j\equiv 0 \mod 3,\\
+    1, & \text{otherwise.}
+  \end{cases}
+  \label{eq:attn-mask}
+\end{equation}
+
+Second, we use modified token positions for computing positional encodings, in order to discount intermediate query tokens.
+Namely, for the sequence $(x_1, \tilde{y}_1, q_1, x_2, \tilde{y}_2, \ldots, x_n, \tilde{y}_n, q_n)$, position indices are set to $(0, 1, 2, 2, 3, 4, 4, \ldots, 2n-2, 2n-1, 2n)$.
+Formally, enumerating tokens from $1$ to $3n$, the position index of the $i$-th token is set to $2\left\lfloor \frac{i-1}{3} \right\rfloor + (i-1)\mod 3$.
+Please refer to \cref{fig:icl-settings} for an illustration.
+
+Finally, once the predictions on the intermediate queries are obtained, we optimize the average loss on the \emph{query} examples:
+\begin{equation}
+    \frac{1}{n}\sum_{i=1}^{n} \mathrm{CE}(y_{q_i}, \hat{y}_i),
+\end{equation}
+where $y_{q_i}$ is the label of query $q_i$.
+Hereafter, we refer to this approach as simply ``proposed approach''.
+
+\cref{fig:naive-approach} compares the proposed and naive approaches with and without input dimension permutations.
+Without random permutations, the proposed approach marginally outperforms the naive approach.
+However, the same is not true with random permutations.
+We found that image embeddings of DINOv2 have a bias toward representing objects more than backgrounds, alleviating the challenge posed by the spuriously correlated background in \texttt{Waterbirds}.
+In fact, with 512 training examples, the linear probing accuracy of the spurious feature is only $\approx 65$\%, while that of the label is $\approx 95$\%.
+For comparison, with ResNet-50~\citep{he2016deep} embeddings, the linear probing accuracies of the spurious feature and label are $\approx 81$\% and $\approx 85$\% respectively.
+
+For this reason, we create a modified version of Waterbirds by adding a constant vector $\tilde{s}$ or $-\tilde{s}$ to image embeddings based on the spurious feature $s$.
+We scale $\tilde{s}$ to have its norm equal to the average norm of image embeddings and verify that the linear probing accuracy of the spurious feature becomes 100\%.
+On this modified \texttt{Waterbirds} dataset, which we call \texttt{Waterbirds-severe}, we see a large separation between the naive and proposed approaches (see \cref{fig:naive-approach-mod}).
+We also see that without permutations, both the naive and proposed approaches perform identically, indicating no robustness to the spurious correlation.
+This is expected, because in the absence of in-context learning, we can think of the naive and proposed approaches as standard and reweighted empirical risk minimization with a complex classification head, respectively.
+Sample reweighting has been observed to be ineffective in overparameterized settings, as all training examples will be perfectly fitted~\citep{byrd2019effect,menon2021overparameterisation}.
+
+\subsection{Comparison with conventional learning algorithms}
+
+Now that we have established the efficacy of the proposed technique, we compare it to a few established algorithms, such as 1-NN, ERM, and GroupDRO, of which the latter two have been historically hard to outperform~\citep{gulrajani2021in,koh2021wilds}.
+A comparison to more methods designed for robustness to spurious correlations is outside of the goal of this work, namely, studying limits of in-context learning.
+In our comparisons, we follow the evaluation recipe used for the in-context learners.
+We evaluate each baseline on 8192 sequences by training on the context part of the sequence and making a prediction on the single query.
+More information about hyperparameters and model selection is presented
+in \cref{app:exp-details}.
+
+\cref{fig:wb-baseline-comparison,fig:mod-wb-baseline-comparison} compare the proposed and baseline approaches on \texttt{Waterbirds} and \texttt{Waterbirds-severe} respectively.
+On \texttt{Waterbirds}, the proposed method outperforms ERM and GroupDRO on almost all context lengths, but is better than 1-NN only for short context lengths.
+The good performance of 1-NN is due to the bias in DINOv2 representations.
+On \texttt{Waterbirds-severe}, the proposed method outperforms the baselines at all context lengths.
+From these results, we conclude that in-context learners obtained with the proposed approach implement none of these algorithms.
+
+It should be noted that worst-group accuracies of baselines at $n=512$ are actually \emph{higher} than what we get when training on the entire dataset.
+For example, on \texttt{Waterbirds}, 1-NN gets only 90.03\ \% worst-group accuracy, while ERM gets 84.23 $\pm$ 0.17 \% and GroupDRO gets 92.43 $\pm$ 0.24 \%.
+This is due to balanced class sampling and setting the minority ratio to 10\% within each class, which is higher than the minority ratio of $\approx 5\%$ in the original \texttt{Waterbirds} dataset.
+One can think of our resampling as a weaker form of down-sampling which has been found to be helpful in presence of spurious correlations~\citep{nagarajan2021understanding,menon2021overparameterisation,idrissi2022simple}.
+
+Additionally, we verify our findings on one more image classification task~\texttt{CelebA}~\citep{liu2015faceattributes}
+and on a natural language inference task \texttt{MultiNLI}~\citep{N18-1101}.
+\texttt{CelebA} is blond vs non-blond person classification, with sex being a spurious variable.
+Unlike \texttt{Waterbirds}, the spurious feature is asymmetric in \texttt{CelebA}, as blond and non-blond women are equally represented, while blond men are significantly infrequent compared to non-blond men.
+In \texttt{MultiNLI}, given a pair of sentences, a premise and a hypothesis, the task is to determine whether the hypothesis is entailed by, neutral with, or contradicts the premise.
+Prior work has observed that there is a spurious correlation between contradictions and the presence of the negation words \emph{nobody}, \emph{no}, \emph{never}, and \emph{nothing}~\citep{gururangan-etal-2018-annotation}.
+For our experiments, we frame a binary classification task \emph{entails or neutral vs. contradicts}, with a binary spurious feature, which is 1 if and only if the hypothesis has one of the four negation words.
+For both datasets, we verify the two shortcomings of the conventional approach and demonstrate the efficacy of the proposed techniques compared to the baselines.
+The results for \texttt{CelebA} are presented in \cref{tab:celeba-results} and \cref{fig:celeba_256_wga}, while the results for \texttt{MultiNLI} are presented in \cref{tab:multinli-results} and \cref{fig:multinli_256_wga}.
+
+\subsection{Generality of the learned algorithm}
+\begin{figure}
+\caption{\texttt{Waterbirds}}
+\caption{\texttt{Waterbirds-severe}}
+\caption{Worst-group test accuracies on \texttt{Waterbirds} and \texttt{Waterbirds-severe} for the proposed approach and conventional methods such as 1-NN, ERM, and GroupDRO.
+    Majority-group accuracies are reported in \cref{fig:wb-and-mod-wb-maj-acc-baseline-comparison} of \cref{app:more-results}.
+
+    }
+\end{figure}
+
+Since we train in-context learners on ICL instances of a single task, a natural question arises whether the learned algorithm can generalize to unseen tasks.
+Without permuting input dimensions, the model does not learn to do in-context learning.
+Thus, we cannot expect any generality without permuting input dimensions.
+We take the model obtained with the ``Proposed + P'' approach
+
+and probe its in-context learning generality by evaluating on various tasks.
+We start by swapping the labels of two classes in \texttt{Waterbirds} at evaluation and observe $\approx 2$ p.p. overall accuracy drop and $\approx 5$ p.p. worst-group accuracy drop.
+Despite the worsened performance, this indicates that the model treats class labels symbolically, which is remarkable as labels had consistent semantics during training.
+However, when we evaluate on \texttt{Waterbirds-severe}, it gets 100\% accuracy on the majority groups and \emph{0\% accuracy on minority groups}.  Additionally, when we switch the task to predicting the background in the original \texttt{Waterbirds} dataset (now the class becomes a spurious feature), the overall test accuracy drops to 54.4\%, while the worst-group accuracy
+drops to 9.3\%.
+
+It is worth noting that the learned algorithm is not completely useless for other tasks and works well in absence of spurious features, even on unseen tasks.
+For example, evaluating on binary classification tasks derived from the \texttt{CUB-200}~\citep{cub_dataset} dataset, from where the bird images of \texttt{Waterbirds} were taken, we get 99.7\% accuracy at context size 100 (the accuracy is so high because most pairs of classes are easy to distinguish).
+We also test on binary classification tasks derived from classes belonging to \emph{Amphibia} and \emph{Mammalia} supercategories of the \texttt{iNaturalist}~\citep{van2018inaturalist} dataset.
+At context length 512, the overall accuracy is 98.5\%.
+
+\begin{figure}
+\caption{Linear probing accuracy of the background variable at various layers of in-context learner transformers trained on \texttt{Waterbirds}.}
+\end{figure}
+
+These OOD evaluation results indicate that the learned algorithm does something specific to the spurious feature of \texttt{Waterbirds}.
+We hypothesize that it learns to ignore this particular spurious feature.
+To test this, we evaluate on \emph{group-balanced} \texttt{Waterbirds} sequences, with the task set to predicting background, and get 58.5\% overall accuracy and 41.3\% worst-group accuracy.
+Additionally, we do a forward pass on 1024 ICL sequences and collect final query representations at various layers of the transformer.
+We then do a linear probing (512 examples for probe training and 512 for validation) to measure predictability of the background variable.
+We find that the ``Proposed + P'' approach reduces background information effectively as we sweep from input to the final layer, while the ``Naive'' fails to reduce background probing accuracy (see \cref{fig:background-probing}).
+
+One potential way of improving generality and possibly also performance is passing example groups as input, i.e., setting $\tilde{y}_i$ to represent $g_i$.
+We did not observe performance improvements or an increase in generality of the learned algorithm when passing groups as input (see \cref{tab:wb-results,tab:mod-wb-results} of \cref{app:more-results}).
+Thus, we conclude that when all ICL instances are derived from a single task, the learned algorithm is inherently tied to the spurious feature of that task.
+
+\section{In-context learning based on a diverse set of tasks}\label{sec:multiple-tasks}
+In \cref{sec:single-task}, we showed that it is possible to obtain a good in-context learner for a given task, but it fails to generalize to tasks with different spurious features.
+A better in-context learner should detect spurious features from context and make predictions without employing them.
+In this section, we explore the possibility of obtaining such a learner by training on a diverse set of ICL tasks.
+Since there exist few suitable datasets, we synthesize binary classification tasks with a single binary spurious feature, aiming to capture ``structure'' present in existing datasets.
+In short, given a standard binary classification task, say cat vs. dog classification, for a sampled minority of cats we overwrite some of their features with those of random dogs.
+Similarly, we do an analogous operation for a sampled minority of dogs.
+In this way some cats share dog features and vice versa.
+To create a diverse pool of in-context learning instances, we vary the two classes and the subset of grafted features.
+Please refer to \cref{fig:grafting} for an illustration of this grafting operation.
+
+More concretely, we consider the \texttt{iNaturalist} dataset~\citep{van2018inaturalist}, which contains images from 5,089 natural fine-grained categories and filter out categories that have fewer than 500 images.
+For testing purposes, from remaining 239 categories we set apart the ones belonging to \emph{Amphibia} and \emph{Mammalia} supercategories, along with 10\% of random categories.
+We denote the set of these 48 categories as $\mathcal{C}_\mathrm{ood}$, and the set of remaining 191 categories as $\mathcal{C}_\mathrm{id}$, which we use to create ICL instances for training.
+For each category in $\mathcal{C}_\mathrm{id}$, we hold out half of the examples as in-distribution validation set.
+To generate an ICL instance, we randomly sample two distinct classes from $\mathcal{C}_\mathrm{id}$ and sample $n/2$ images from the training split of each class uniformly at random without replacement.
+Please refer to \cref{fig:inat-split} for an illustration of our preprocessing of \texttt{iNaturalist}.
+We then do the grafting operation, setting the minority group ratio within each class to 10\%.
+We select the grafted features randomly, by first picking a subset size $k$ uniformly at random from 0 to 199, and then sampling a random subset of embedding dimensions of size $k$.
+With this we get $n$ examples that form the context part of the instance.
+Abandoning the naive approach and focusing on the proposed one, for each class we sample $n/2$ queries from the remaining examples uniformly at random with replacement and do the grafting operation
+with 50\% minority group ratio.
+
+\begin{figure}
+\caption{Minority-group accuracy on the OOD test set of \texttt{iNaturalist} for the proposed approach with or without permuting input dimensions and promoting induction heads.
+
+        }
+\caption{Minority-group accuracy on the OOD test set of \texttt{iNaturalist} for the best proposed approach with or without passing group information as input.
+
+        }
+\end{figure}
+
+Following the experiments in \cref{sec:single-task}, we train the same transformer with the proposed approach on 4M ICL instances with $n=400$ context examples.
+We use the same optimizer and sweep the learning rate in the same range, selecting the best value based on the average \emph{minority-group accuracy} (defined exactly in \cref{app:more-results}) on instances where both categories belong to $\mathcal{C}_\mathrm{ood}$ and thus were not observed during training.
+The results presented in \cref{fig:inat-swap-v2-erm-permute-induction} indicate a major difference compared to the results in the single-task regime, namely, the proposed approach learns to do in-context learning to some extent without permuting embedding dimensions.
+As expected, we see much better performance with permuted embedding dimensions.
+Notably, comparing majority-group and minority-group accuracies of the proposed approach with permutations (\cref{fig:appendix-inat-swap-v2-erm-permute-induction}), we see almost no sign of reliance on spurious features.
+
+\textbf{Promoting emergence of induction heads.\quad}
+In-context learning ability has been linked to induction heads, which are a specific type of circuit found within large language models that implement the operation of looking back over the sequence for finding previous instances of the current token and copying what comes after that~\citep{olsson2022context}.
+Inspired by this, we propose a data preparation technique that promotes learning of induction heads.
+With probability $p$, we replace each intermediate query independently with a random example from the preceeding part of the context (see \cref{fig:induction-illustration} for an illustration of this technique).
+Note that this type of ``hinting'' is not possible in the naive approach and is enabled by the introduction of intermediate queries.
+In all experiments with this technique enabled, we just set $p=0.25$.
+We observed that training of typical runs escapes the initial loss plateau faster with this technique (in about 3k iterations compared to about 10k iterations).
+Moreover, we see modest performance gains in \texttt{iNaturalist} experiments (see \cref{fig:inat-swap-v2-erm-permute-induction}, where \emph{+I} stands for this technique).
+
+\begin{figure}
+\caption{Minority-group accuracy on the OOD test set of  \texttt{iNaturalist} for the best variant of proposed approach and conventional methods such as 1-NN, ERM, and GroupDRO.
+
+        }
+\caption{Worst-group test accuracy on \texttt{Waterbirds} for the best variant of proposed approach trained on \texttt{iNaturalist} and for methods such as 1-NN, ERM, and GroupDRO.
+
+        }
+\end{figure}
+
+\textbf{Passing example groups as input.\quad}
+In contrast to the findings in the single-task setting of \cref{sec:single-task}, we observed that setting $\tilde{y}_i$ to represent group improves the proposed approach, even in addition of permuting input dimensions and promoting induction heads.
+One case of this is presented in \cref{fig:inat-swap-v2-erm-vs-dro}, while more cases can be found in the complete results presented in \cref{app:more-results}.
+For brevity, we mark passing groups as inputs with \emph{+G} in figures and tables.
+Please see \cref{fig:groups-illustration} for an illustration.
+
+\textbf{Comparison with conventional learning algorithms.\quad}
+Similar to the experiments in \cref{sec:single-task}, we compare the best variant of the proposed approach (G + P + I) to 1-NN, ERM, and GroupDRO.
+The results presented in \cref{fig:inat-swap-baseline-comparison} show that the learned algorithm is on par with or outperforms the baselines starting at context length 32.
+The results at context lengths below 20 are not as informative, since our implementation of the grafting operation implies that no examples are grafted when there are less than 10 examples in a class.
+
+\begin{figure}
+\caption{Worst-group test accuracy on \texttt{Waterbirds-severe} for the best variant of proposed approach trained on \texttt{iNaturalist} and for methods such as 1-NN, ERM, and GroupDRO.
+
+    }
+\end{figure}
+
+\begin{figure}
+\caption{Majority-group and worst-group test accuracies of a proposed model (G + P + I) trained on \texttt{iNaturalist}, but evaluated on a modified variants of \texttt{Waterbirds} where we add a vector representing the spurious feature (background). The x-axis is the relative norm of the added vector compared to the average \texttt{Waterbirds} image embedding norm. Relative norm of 0 corresponds to \texttt{Waterbirds}, while relative norm of 1 corresponds to \texttt{Waterbirds-severe}.
+    Shaded regions show standard deviation across 5 training runs.
+    }
+\end{figure}
+
+\textbf{Generality of the learned algorithm.\quad} To test the generality of the learned algorithm, we report evaluation results on \texttt{Waterbirds} (\cref{fig:inat-swap-wb-eval}) and \texttt{Waterbirds-severe} (\cref{fig:inat-swap-mod-wb-eval}).
+We see that the learned algorithm outperforms baselines on \texttt{Waterbirds} and performs comparably to the model trained on \texttt{Waterbirds} itself.
+However, the learned algorithm fails completely on \texttt{Waterbirds-severe}, while the baselines give meaningful results starting at context length 32.
+We hypothesize that the challenge posed by the spurious features in \texttt{Waterbirds-severe} is significantly more severe compared to that in \texttt{iNaturalist}.
+
+By varying the norm of the added background vector, we interpolate between \texttt{Waterbirds} and \texttt{Waterbirds-severe}, and we see good generalization until the norm of the added vector is $\approx$40\% of the average embedding norm (see \cref{fig:inat-swap-mod-wb-interpolated-eval}).
+It is possible that the learned algorithm specializes to spurious features planted with the grafting operation, but fails to handle a strong, dense, additive spurious feature.
+
+\appendix
+\section{Further experimental details}\label{app:exp-details}
+
+\paragraph{Baselines.} For empirical risk minimization as a baseline, we tune 2 hyperparameters: learning rate (0.01 or 0.001) and number of epochs (100 or 200).
+For GroupDRO we additionally tune its parameter that controls adaptiveness of group weights  (0.01, 0.1, or 1) and we also try an optional strong L2 regularization (1.0 weight decay), as it has been observed to be useful for small datasets~\citep{Sagawa*2020Distributionally}.
+
+\paragraph{Transformer-based methods.} In all transformer-based approaches, we train a causal decoder-only GPT-J transformer with 80M parameters that has 6 transformer layers with 8 multi-head attention, 768 model dimensionality, and 3072 hidden dimensionality.
+When training on $\texttt{iNaturalist}$, we add a layer normalization~\citep{ba2016layer} on transformer input, as we expect input norms to change when we evaluate on  \texttt{Waterbirds}-based datasets.
+The transformer input sequence in the proposed approach consists of 3 types of tokens: context image embeddings, query image embeddings, and label/group annotations.
+While the network can rely on positions and content to distinguish image embeddings from annotations, we found it to be helpful to encode token types explicitly.
+We do this by setting the first 3 dimensions of a token to be a one-hot vector representing token type (context image embedding, query image embedding, or annotation).
+When permuting dimensions, we do the permutation before encoding token types to keep the location of token-type information consistent.
+In our preliminary experiments and development, we used $n=128$ context length.
+Apart from improved performance, we did not observe significant qualitative differences when we switched to larger context lengths for final experiments.
+
+\paragraph{Evaluation and model selection.}
+For all transformer-based approaches and baselines, we do a grid search to find the best combination of hyperparameters.
+In particular, we train each configuration with 5 different random seeds and select the one with the highest average test performance.
+Importantly, for baseline methods model selection is done for each context length independently, while for transformer-based methods model selection is done once with respect to the test performance at maximum context length observed during training.
+All evaluations are done on 8192 sequences, where the first $n$ examples are sampled from the corresponding train set while the query is sampled from the test set with a balanced group distribution.
+Finally, even when training transformers on permuted image embeddings, we do not apply permutations during evaluation.
+In all figures throughout this work, shaded regions show standard deviation across the 5 training runs.
+
+Note that the most principled model selection approach would be selecting models based on a metric calculated on a dataset similar to the training set (e.g., a held-out part of training set), rather than the test set.
+For example, in the case of experiments on \texttt{Waterbirds} or \texttt{Waterbirds-severe}, the principled approach would be to select based on performance on sequences where the context part is sampled from the training set, while the final query is sampled from a held-out validation set with balanced group distribution.
+We tried this way of model selection and did not observe significant changes.
+In the case of experiments on \texttt{iNaturalist}, the principled approach would be to select based on performance on sequences where the context part is sampled from the training set, while the final query is sampled from the hold-out part the training set.
+We observed that this in-distribution metric is always around 99.5\%-100\%, and can be non-informative for model selection.
+This is a typical scenario in OOD generalization (see for example ~\citep{gulrajani2021in} or \citep{wenzel2022assaying}).
+
+\paragraph{Definitions of metrics.} Given a set of predictions on \texttt{Waterbirds} or \texttt{Waterbirds-severe}, worst-group accuracy is defined as the lowest accuracy of predictions among the 4 groups.
+Note that worst-group accuracy is not applicable to \texttt{iNaturalist}, as different ICL sequences correspond to different classification tasks and hence form different groups.
+For this reason, we introduce minority-group and majority-group accuracies.
+Given a triplet $(C, q, \widehat{y})$, where $C$ is a context, $q$ is query, and $\widehat{y}$ is a prediction on $q$, we call $\widehat{y}$ a minority (majority) prediction, if $q$ is among the least (most) represented group(s) of the context $C$.
+Given a list of triplets $(C, q, \widehat{y})$, we define minority (majority) group accuracy as the accuracy among minority (majority) predictions.
+
+\paragraph{Compute resources.}
+We used [REDACTED] with [REDACTED] memory to train transformer-based methods.
+The network we considered is small enough to fit on [REDACTED] with batch size 32 when $n=400$ (iNaturalist experiments) and batch size 24 when $n=512$ (Waterbirds and Waterbirds-severe experiments).
+We did mixed 16-bit training to save compute and did not notice any quality degradation.
+A single training takes [REDACTED] for iNaturalist experiments and [REDACTED] for Waterbirds experiments.
+We used a mix of CPUs and weaker [REDACTED] to train baselines, as they are not computationally as demanding.
+
+\section{Additional illustrations}\label{app:illustrations}
+In this section, we present illustrations of the main techniques and data preparation steps involved in this work.
+
+\begin{figure}
+\caption{The attention mask in the proposed approach with $n=3$ context examples. Green cells indicate allowed attention pairs, i.e., $M_{i,j}=1$.}
+\end{figure}
+\cref{fig:attn-mask} plots the attention mask $M$ of \eqref{eq:attn-mask} in the proposed approach for $n=3$.
+
+\cref{fig:permute-illustration} presents an illustration of the proposed technique of permuting image embedding dimensions (denoted by \emph{+P} throughout the paper).
+\cref{fig:groups-illustration} presents an illustration of the proposed approach with passing example groups as input (denoted by \emph{+G} throughout the paper).
+\cref{fig:induction-illustration} presents an illustration of the proposed approach with promoting emergence of induction heads (denoted by \emph{+I} throughout the paper).
+\cref{fig:inat-split} presents an illustration of our preprocessing of the \texttt{iNaturalist} dataset.
+\cref{fig:grafting} presents an illustration of the grafting operation for creating spurious features.
+
+\begin{figure}
+\caption{An illustration of the proposed technique of permuting image embedding dimensions (denoted by \emph{+P} throughout the paper). Note that in each ICL instance we sample a new permutation, but the same permutation is used to permute dimensions of all image embeddings within one ICL instance. Whenever we use the proposed approach of forming ICL sequences (see \cref{fig:v2-arch}), the dimensions of intermediate queries are also permuted.}
+\end{figure}
+
+\begin{figure}
+\caption{An illustration of the proposed approach with passing example groups as input (denoted by \emph{+G} throughout the paper).}
+\end{figure}
+
+\begin{figure}
+\caption{An illustration of the proposed approach with promoting emergence of induction heads (denoted by \emph{+I} throughout the paper). Intermediate queries that are randomly selected to be one of the previous context examples are shown in green.}
+\end{figure}
+
+\begin{figure}
+\caption{An illustration of our preprocessing of the \texttt{iNaturalist} dataset.}
+\end{figure}
+
+\begin{figure}
+\caption{Before grafting}
+\caption{After grafting}
+\caption{An illustration of the grafting operation for creating spurious features. The figure (a) depicts two classes of examples, each having 5 examples given by 12-dimensional embeddings. In this example, the grafting operation selects 3 embedding dimensions to become spurious features. For this end, these 3 features of examples 2 and 5 of class A are swapped with those of examples 2 and 4 of class B, respectively. Figure (b) depicts the embeddings after the grafting operation.}
+\end{figure}
+
+\section{Additional results}\label{app:more-results}
+In addition to the figures presented in the main text, here we provide the exact experimental results for multiple transformer-based and baseline approaches, some of which were not included in the main text due to space constraints.
+Recall that +P means permuting input dimensions, +I means promoting learning of induction heads, and +G means passing example groups as input to in-context learning transformers.
+
+As RoPE-based transformers are not good at length extrapolation~\citep{press2021train}, we do not attempt evaluating models trained on \texttt{iNaturalist} with context size 400 on 512-long sequences of \texttt{Waterbirds} or \texttt{Waterbirds-severe}.
+
+\begin{figure}
+\caption{\texttt{Waterbirds}}
+\caption{\texttt{Waterbirds-severe}}
+\caption{Majority-group accuracies on \texttt{Waterbirds} and \texttt{Waterbirds-severe} as a function of context size for the naive and proposed approaches with or without permuting input dimensions. Shaded regions show standard deviation across 5 training runs.}
+\end{figure}
+
+\begin{figure}
+\caption{Majority-group and worst-group test accuracies on \texttt{Waterbirds-severe} as a function of context size for the naive approach with a single modification of making the last example (query) \emph{group-balanced}.
+    Shaded regions show standard deviation across 5 training runs.
+    As expected, at intermediate context lengths this method performs similarly to the naive approach, but is much better at the training context length.}
+\end{figure}
+
+\paragraph{Experiments on CelebA.}
+
+As in our \texttt{Waterbirds} experiments, we see that it is essential to permute input embeddings \emph{and} to form ICL sequences in the proposed fashion.
+
+\paragraph{Experiments on MultiNLI.}
+In particular, we consider the \texttt{MultiNLI} dataset~\citep{multinli}, where given a pair of sentences, a premise and a hypothesis, the task is to determine whether the hypothesis is entailed by, neutral with, or contradicts the premise.
+
+However, in contrast to \texttt{Waterbirds} and \texttt{CelebA} experiments, permuting input embeddings has smaller effect on preventing in-weight learning.
+
+\paragraph{Experiments with a larger network.} To verify that our findings generalize to larger models, we repeat CelebA experiments but with a transformer architecture of 12 layers with 12 multi-head attention (instead of 6 layers with 8 multi-head attention).
+Due to memory increase, we decrease the batch size from 24 to 8.
+
+The complete results presented in \cref{tab:celeba-larger-network-results} are qualitatively the same compared to the smaller network case (\cref{tab:celeba-results}), with the difference that the results of transformer-based entries are lower.
+Furthermore, the standard deviation of the $+P$ approaches is significantly higher, indicating difficulties in optimization.
+We hypothesize that this is due to reusing learning rate and training length that were tuned for the smaller network with 3 times larger batch size.
+
+\begin{figure}
+\caption{Majority-group and worst-group test accuracies on \texttt{Waterbirds} as a function of context size for a ``Proposed + P'' run evaluated on ICL sequences with randomly rotated input embeddings.
+    Largely unchanged evaluation results fail to confirm that there is any data leakage when input embeddings are permuted during training.}
+\end{figure}
+
+\paragraph{On data leakage in single task regime.}
+In the single task setting of \cref{sec:single-task}, there is a potential for data leakage, not in the sense that individual examples might be leaked (we always evaluate on unseen examples), but in the sense that the learner effectively observes more data from the single task than its context length at evaluation.
+Indeed, when we do not permute input embeddings, we observe task memorization (i.e., data leakage) and the model does very well at evaluation with even close to empty context.
+To verify that there is no data leakage when we enable permuting input embeddings (+P), we take one of the ``Proposed + P'' runs trained on \texttt{Waterbirds} and evaluate it on ICL sequences where input embeddings of each sequence are rotated with a random \emph{rotation matrix}.
+As the set of permutation matrices is a measure-zero subset of general rotation matrices, we expect that in case of data leakage we would observe degraded performance, as the model would be expecting randomly permuted embeddings of some memorized embedding space.
+In results presented in \cref{fig:wb-data-leakage}, we see that under this new evaluation the results are the same (up to statistical noise), failing to confirm that there is any data leakage when input embeddings are permuted during training.
+
+\paragraph{Experiments with group-balanced contexts.}
+
+Note that in our main \texttt{Waterbirds} experiments with 512 context examples but group-imbalanced contexts, the minority groups are represented with even fewer, 25 examples.
+
+Furthermore, we again see that the proposed technique of permuting embedding dimensions induces strong in-context learning and reaches 90.44 $\pm$ 1.10 worst-group accuracy with 128 group-balanced context examples.
+
+\begin{figure}
+\caption{Majority-group and minority-group accuracies on the OOD test set of  \texttt{iNaturalist} for the proposed approaches with or without permuting input dimensions and promoting induction heads.
+    Shaded regions show standard deviation across 5 training runs.
+    }
+\end{figure}
+
+\begin{table}[!t]
+  \setlength{\tabcolsep}{3.9pt}
+  \caption{Complete results on \texttt{Waterbirds}. Reported numbers are average worst-group test accuracies, along with their standard deviation. The top half of in-context learners were trained on \texttt{Waterbirds} itself, while the ones in the bottom half were training on \texttt{iNaturalist}.
+  }
+  \label{tab:wb-results}
+  \centering
+  \begin{tabular}{lcccccccccc}
+    \toprule
+Method / Context size & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 512\\
+\midrule
+Naive & \begin{tabular}{c} 87.02 \\ {\footnotesize (0.79)} \end{tabular} & \begin{tabular}{c} 84.52 \\ {\footnotesize (1.00)} \end{tabular} & \begin{tabular}{c} 85.14 \\ {\footnotesize (0.42)} \end{tabular} & \begin{tabular}{c} 84.82 \\ {\footnotesize (0.89)} \end{tabular} & \begin{tabular}{c} 83.41 \\ {\footnotesize (0.75)} \end{tabular} & \begin{tabular}{c} 84.45 \\ {\footnotesize (1.04)} \end{tabular} & \begin{tabular}{c} 85.08 \\ {\footnotesize (1.15)} \end{tabular} & \begin{tabular}{c} 84.82 \\ {\footnotesize (1.26)} \end{tabular} \\
+\hline
+Naive + P & \begin{tabular}{c} 70.92 \\ {\footnotesize (1.18)} \end{tabular} & \begin{tabular}{c} 75.32 \\ {\footnotesize (1.11)} \end{tabular} & \begin{tabular}{c} 80.66 \\ {\footnotesize (0.68)} \end{tabular} & \begin{tabular}{c} 83.24 \\ {\footnotesize (0.35)} \end{tabular} & \begin{tabular}{c} 86.87 \\ {\footnotesize (0.62)} \end{tabular} & \begin{tabular}{c} 89.87 \\ {\footnotesize (0.85)} \end{tabular} & \begin{tabular}{c} 91.94 \\ {\footnotesize (0.75)} \end{tabular} & \begin{tabular}{c} 92.60 \\ {\footnotesize (0.59)} \end{tabular} \\
+\hline
+Proposed & \begin{tabular}{c} 87.91 \\ {\footnotesize (1.29)} \end{tabular} & \begin{tabular}{c} 85.63 \\ {\footnotesize (2.20)} \end{tabular} & \begin{tabular}{c} 86.51 \\ {\footnotesize (2.17)} \end{tabular} & \begin{tabular}{c} 85.42 \\ {\footnotesize (1.73)} \end{tabular} & \begin{tabular}{c} 85.12 \\ {\footnotesize (2.34)} \end{tabular} & \begin{tabular}{c} 85.86 \\ {\footnotesize (2.22)} \end{tabular} & \begin{tabular}{c} 86.72 \\ {\footnotesize (1.89)} \end{tabular} & \begin{tabular}{c} 86.89 \\ {\footnotesize (1.82)} \end{tabular} \\
+\hline
+Proposed + I & \begin{tabular}{c} 88.18 \\ {\footnotesize (1.07)} \end{tabular} & \begin{tabular}{c} 85.89 \\ {\footnotesize (1.31)} \end{tabular} & \begin{tabular}{c} 86.68 \\ {\footnotesize (1.02)} \end{tabular} & \begin{tabular}{c} 86.01 \\ {\footnotesize (1.39)} \end{tabular} & \begin{tabular}{c} 84.82 \\ {\footnotesize (1.02)} \end{tabular} & \begin{tabular}{c} 85.92 \\ {\footnotesize (1.23)} \end{tabular} & \begin{tabular}{c} 86.07 \\ {\footnotesize (1.27)} \end{tabular} & \begin{tabular}{c} 86.46 \\ {\footnotesize (1.57)} \end{tabular} \\
+\hline
+Proposed + P & \begin{tabular}{c} 68.44 \\ {\footnotesize (2.40)} \end{tabular} & \begin{tabular}{c} 73.46 \\ {\footnotesize (2.53)} \end{tabular} & \begin{tabular}{c} 80.00 \\ {\footnotesize (2.06)} \end{tabular} & \begin{tabular}{c} 83.71 \\ {\footnotesize (2.15)} \end{tabular} & \begin{tabular}{c} 87.30 \\ {\footnotesize (1.79)} \end{tabular} & \begin{tabular}{c} 90.02 \\ {\footnotesize (1.16)} \end{tabular} & \begin{tabular}{c} 92.11 \\ {\footnotesize (1.65)} \end{tabular} & \begin{tabular}{c} 91.95 \\ {\footnotesize (1.20)} \end{tabular} \\
+\hline
+Proposed + P + I & \begin{tabular}{c} 68.05 \\ {\footnotesize (1.51)} \end{tabular} & \begin{tabular}{c} 72.47 \\ {\footnotesize (1.80)} \end{tabular} & \begin{tabular}{c} 78.97 \\ {\footnotesize (1.12)} \end{tabular} & \begin{tabular}{c} 82.58 \\ {\footnotesize (0.68)} \end{tabular} & \begin{tabular}{c} 86.39 \\ {\footnotesize (0.69)} \end{tabular} & \begin{tabular}{c} 90.00 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 91.78 \\ {\footnotesize (0.56)} \end{tabular} & \begin{tabular}{c} 92.17 \\ {\footnotesize (0.86)} \end{tabular} \\
+\hline
+Proposed + G & \begin{tabular}{c} 88.74 \\ {\footnotesize (1.01)} \end{tabular} & \begin{tabular}{c} 87.00 \\ {\footnotesize (1.60)} \end{tabular} & \begin{tabular}{c} 87.62 \\ {\footnotesize (1.58)} \end{tabular} & \begin{tabular}{c} 86.86 \\ {\footnotesize (1.31)} \end{tabular} & \begin{tabular}{c} 86.18 \\ {\footnotesize (1.33)} \end{tabular} & \begin{tabular}{c} 86.91 \\ {\footnotesize (0.98)} \end{tabular} & \begin{tabular}{c} 87.26 \\ {\footnotesize (1.11)} \end{tabular} & \begin{tabular}{c} 86.95 \\ {\footnotesize (1.21)} \end{tabular} \\
+\hline
+Proposed + G + I & \begin{tabular}{c} 88.89 \\ {\footnotesize (0.53)} \end{tabular} & \begin{tabular}{c} 87.49 \\ {\footnotesize (0.69)} \end{tabular} & \begin{tabular}{c} 87.70 \\ {\footnotesize (0.74)} \end{tabular} & \begin{tabular}{c} 86.90 \\ {\footnotesize (0.95)} \end{tabular} & \begin{tabular}{c} 86.03 \\ {\footnotesize (0.71)} \end{tabular} & \begin{tabular}{c} 86.64 \\ {\footnotesize (0.72)} \end{tabular} & \begin{tabular}{c} 87.29 \\ {\footnotesize (0.77)} \end{tabular} & \begin{tabular}{c} 87.35 \\ {\footnotesize (1.00)} \end{tabular} \\
+\hline
+Proposed + G + P & \begin{tabular}{c} 68.47 \\ {\footnotesize (2.32)} \end{tabular} & \begin{tabular}{c} 73.74 \\ {\footnotesize (2.00)} \end{tabular} & \begin{tabular}{c} 79.21 \\ {\footnotesize (1.68)} \end{tabular} & \begin{tabular}{c} 82.85 \\ {\footnotesize (1.33)} \end{tabular} & \begin{tabular}{c} 86.55 \\ {\footnotesize (1.17)} \end{tabular} & \begin{tabular}{c} 89.98 \\ {\footnotesize (0.72)} \end{tabular} & \begin{tabular}{c} 92.00 \\ {\footnotesize (0.82)} \end{tabular} & \begin{tabular}{c} 93.05 \\ {\footnotesize (0.40)} \end{tabular} \\
+\hline
+Proposed + G + P + I & \begin{tabular}{c} 68.24 \\ {\footnotesize (1.88)} \end{tabular} & \begin{tabular}{c} 73.78 \\ {\footnotesize (1.67)} \end{tabular} & \begin{tabular}{c} 80.23 \\ {\footnotesize (0.94)} \end{tabular} & \begin{tabular}{c} 83.02 \\ {\footnotesize (1.22)} \end{tabular} & \begin{tabular}{c} 86.94 \\ {\footnotesize (1.31)} \end{tabular} & \begin{tabular}{c} 89.89 \\ {\footnotesize (0.91)} \end{tabular} & \begin{tabular}{c} 92.46 \\ {\footnotesize (1.00)} \end{tabular} & \begin{tabular}{c} 92.69 \\ {\footnotesize (1.15)} \end{tabular} \\
+\midrule
+\midrule
+1-NN & \begin{tabular}{c} 65.29 \\ {\footnotesize (1.23)} \end{tabular} & \begin{tabular}{c} 72.53 \\ {\footnotesize (1.11)} \end{tabular} & \begin{tabular}{c} 79.15 \\ {\footnotesize (1.16)} \end{tabular} & \begin{tabular}{c} 82.81 \\ {\footnotesize (0.63)} \end{tabular} & \begin{tabular}{c} 87.49 \\ {\footnotesize (1.18)} \end{tabular} & \begin{tabular}{c} 90.00 \\ {\footnotesize (1.05)} \end{tabular} & \begin{tabular}{c} 91.96 \\ {\footnotesize (0.51)} \end{tabular} & \begin{tabular}{c} 93.40 \\ {\footnotesize (0.27)} \end{tabular} \\
+\hline
+ERM & \begin{tabular}{c} 63.04 \\ {\footnotesize (1.22)} \end{tabular} & \begin{tabular}{c} 70.76 \\ {\footnotesize (1.01)} \end{tabular} & \begin{tabular}{c} 77.32 \\ {\footnotesize (1.16)} \end{tabular} & \begin{tabular}{c} 83.04 \\ {\footnotesize (1.09)} \end{tabular} & \begin{tabular}{c} 85.95 \\ {\footnotesize (1.38)} \end{tabular} & \begin{tabular}{c} 87.20 \\ {\footnotesize (0.77)} \end{tabular} & \begin{tabular}{c} 88.10 \\ {\footnotesize (0.98)} \end{tabular} & \begin{tabular}{c} 88.48 \\ {\footnotesize (0.45)} \end{tabular} \\
+\hline
+GroupDRO & \begin{tabular}{c} 64.61 \\ {\footnotesize (1.79)} \end{tabular} & \begin{tabular}{c} 71.52 \\ {\footnotesize (0.73)} \end{tabular} & \begin{tabular}{c} 77.81 \\ {\footnotesize (1.19)} \end{tabular} & \begin{tabular}{c} 83.45 \\ {\footnotesize (1.57)} \end{tabular} & \begin{tabular}{c} 87.34 \\ {\footnotesize (1.42)} \end{tabular} & \begin{tabular}{c} 88.30 \\ {\footnotesize (0.91)} \end{tabular} & \begin{tabular}{c} 89.79 \\ {\footnotesize (0.81)} \end{tabular} & \begin{tabular}{c} 91.12 \\ {\footnotesize (0.62)} \end{tabular} \\
+\midrule
+\midrule
+Naive & \begin{tabular}{c} 69.77 \\ {\footnotesize (1.37)} \end{tabular} & \begin{tabular}{c} 77.98 \\ {\footnotesize (1.51)} \end{tabular} & \begin{tabular}{c} 79.23 \\ {\footnotesize (0.83)} \end{tabular} & \begin{tabular}{c} 81.20 \\ {\footnotesize (1.35)} \end{tabular} & \begin{tabular}{c} 82.57 \\ {\footnotesize (1.52)} \end{tabular} & \begin{tabular}{c} 83.85 \\ {\footnotesize (1.56)} \end{tabular} & \begin{tabular}{c} 84.21 \\ {\footnotesize (1.19)} \end{tabular} &  -\\
+\hline
+Naive + P & \begin{tabular}{c} 66.47 \\ {\footnotesize (1.17)} \end{tabular} & \begin{tabular}{c} 73.12 \\ {\footnotesize (1.44)} \end{tabular} & \begin{tabular}{c} 77.85 \\ {\footnotesize (1.74)} \end{tabular} & \begin{tabular}{c} 81.76 \\ {\footnotesize (1.49)} \end{tabular} & \begin{tabular}{c} 86.36 \\ {\footnotesize (0.86)} \end{tabular} & \begin{tabular}{c} 88.02 \\ {\footnotesize (1.25)} \end{tabular} & \begin{tabular}{c} 89.68 \\ {\footnotesize (0.77)} \end{tabular} &  -\\
+\hline
+Proposed & \begin{tabular}{c} 69.75 \\ {\footnotesize (5.51)} \end{tabular} & \begin{tabular}{c} 77.51 \\ {\footnotesize (3.01)} \end{tabular} & \begin{tabular}{c} 79.20 \\ {\footnotesize (2.11)} \end{tabular} & \begin{tabular}{c} 81.39 \\ {\footnotesize (1.49)} \end{tabular} & \begin{tabular}{c} 82.04 \\ {\footnotesize (1.29)} \end{tabular} & \begin{tabular}{c} 83.51 \\ {\footnotesize (0.97)} \end{tabular} & \begin{tabular}{c} 84.63 \\ {\footnotesize (0.80)} \end{tabular} &  -\\
+\hline
+Proposed + I & \begin{tabular}{c} 70.73 \\ {\footnotesize (1.42)} \end{tabular} & \begin{tabular}{c} 77.10 \\ {\footnotesize (1.76)} \end{tabular} & \begin{tabular}{c} 78.90 \\ {\footnotesize (1.49)} \end{tabular} & \begin{tabular}{c} 80.86 \\ {\footnotesize (1.74)} \end{tabular} & \begin{tabular}{c} 82.22 \\ {\footnotesize (1.72)} \end{tabular} & \begin{tabular}{c} 84.22 \\ {\footnotesize (1.45)} \end{tabular} & \begin{tabular}{c} 84.69 \\ {\footnotesize (1.47)} \end{tabular} &  -\\
+\hline
+Proposed + P & \begin{tabular}{c} 66.09 \\ {\footnotesize (1.49)} \end{tabular} & \begin{tabular}{c} 73.71 \\ {\footnotesize (1.17)} \end{tabular} & \begin{tabular}{c} 78.33 \\ {\footnotesize (0.69)} \end{tabular} & \begin{tabular}{c} 82.75 \\ {\footnotesize (0.83)} \end{tabular} & \begin{tabular}{c} 86.32 \\ {\footnotesize (0.52)} \end{tabular} & \begin{tabular}{c} 88.85 \\ {\footnotesize (0.72)} \end{tabular} & \begin{tabular}{c} 89.98 \\ {\footnotesize (1.35)} \end{tabular} &  -\\
+\hline
+Proposed + P + I & \begin{tabular}{c} 65.51 \\ {\footnotesize (2.16)} \end{tabular} & \begin{tabular}{c} 70.91 \\ {\footnotesize (2.32)} \end{tabular} & \begin{tabular}{c} 75.94 \\ {\footnotesize (3.04)} \end{tabular} & \begin{tabular}{c} 81.51 \\ {\footnotesize (1.90)} \end{tabular} & \begin{tabular}{c} 86.41 \\ {\footnotesize (1.50)} \end{tabular} & \begin{tabular}{c} 89.39 \\ {\footnotesize (0.98)} \end{tabular} & \begin{tabular}{c} 91.08 \\ {\footnotesize (0.75)} \end{tabular} &  -\\
+\hline
+Proposed + G & \begin{tabular}{c} 70.98 \\ {\footnotesize (2.52)} \end{tabular} & \begin{tabular}{c} 78.41 \\ {\footnotesize (1.25)} \end{tabular} & \begin{tabular}{c} 79.67 \\ {\footnotesize (1.26)} \end{tabular} & \begin{tabular}{c} 81.59 \\ {\footnotesize (1.42)} \end{tabular} & \begin{tabular}{c} 82.42 \\ {\footnotesize (1.28)} \end{tabular} & \begin{tabular}{c} 83.91 \\ {\footnotesize (1.64)} \end{tabular} & \begin{tabular}{c} 84.31 \\ {\footnotesize (1.31)} \end{tabular} &  -\\
+\hline
+Proposed + G + I & \begin{tabular}{c} 71.94 \\ {\footnotesize (2.70)} \end{tabular} & \begin{tabular}{c} 78.56 \\ {\footnotesize (1.65)} \end{tabular} & \begin{tabular}{c} 80.62 \\ {\footnotesize (1.66)} \end{tabular} & \begin{tabular}{c} 82.31 \\ {\footnotesize (1.76)} \end{tabular} & \begin{tabular}{c} 83.52 \\ {\footnotesize (1.57)} \end{tabular} & \begin{tabular}{c} 84.52 \\ {\footnotesize (1.32)} \end{tabular} & \begin{tabular}{c} 85.35 \\ {\footnotesize (1.20)} \end{tabular} &  -\\
+\hline
+Proposed + G + P & \begin{tabular}{c} 67.55 \\ {\footnotesize (0.78)} \end{tabular} & \begin{tabular}{c} 73.79 \\ {\footnotesize (0.33)} \end{tabular} & \begin{tabular}{c} 78.32 \\ {\footnotesize (0.93)} \end{tabular} & \begin{tabular}{c} 82.56 \\ {\footnotesize (1.31)} \end{tabular} & \begin{tabular}{c} 86.01 \\ {\footnotesize (1.09)} \end{tabular} & \begin{tabular}{c} 89.40 \\ {\footnotesize (1.22)} \end{tabular} & \begin{tabular}{c} 90.99 \\ {\footnotesize (1.15)} \end{tabular} &  -\\
+\hline
+Proposed + G + P + I & \begin{tabular}{c} 69.18 \\ {\footnotesize (2.76)} \end{tabular} & \begin{tabular}{c} 74.13 \\ {\footnotesize (2.06)} \end{tabular} & \begin{tabular}{c} 79.18 \\ {\footnotesize (1.81)} \end{tabular} & \begin{tabular}{c} 83.17 \\ {\footnotesize (0.85)} \end{tabular} & \begin{tabular}{c} 87.25 \\ {\footnotesize (0.37)} \end{tabular} & \begin{tabular}{c} 90.67 \\ {\footnotesize (0.80)} \end{tabular} & \begin{tabular}{c} 92.23 \\ {\footnotesize (0.69)} \end{tabular} &  -\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!t]
+  \caption{Complete results on \texttt{Waterbirds-severe}. Reported numbers are average worst-group test accuracies, along with their standard deviation. The top half of in-context learners were trained on \texttt{Waterbirds-severe} itself, while the ones in the bottom half were training on \texttt{iNaturalist}.
+}
+  \label{tab:mod-wb-results}
+  \centering
+  \setlength{\tabcolsep}{3.2pt}
+  \begin{tabular}{lccccccccc}
+    \toprule
+Method / Context size & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 512\\
+\midrule
+Naive & \begin{tabular}{c} 83.04 \\ {\footnotesize (1.92)} \end{tabular} & \begin{tabular}{c} 80.78 \\ {\footnotesize (1.58)} \end{tabular} & \begin{tabular}{c} 80.78 \\ {\footnotesize (1.85)} \end{tabular} & \begin{tabular}{c} 79.43 \\ {\footnotesize (2.77)} \end{tabular} & \begin{tabular}{c} 80.50 \\ {\footnotesize (2.43)} \end{tabular} & \begin{tabular}{c} 80.29 \\ {\footnotesize (2.30)} \end{tabular} & \begin{tabular}{c} 81.67 \\ {\footnotesize (2.25)} \end{tabular} & \begin{tabular}{c} 82.02 \\ {\footnotesize (2.72)} \end{tabular} \\
+\hline
+Naive + P & \begin{tabular}{c} 10.89 \\ {\footnotesize (2.71)} \end{tabular} & \begin{tabular}{c} 28.61 \\ {\footnotesize (4.98)} \end{tabular} & \begin{tabular}{c} 46.23 \\ {\footnotesize (4.17)} \end{tabular} & \begin{tabular}{c} 58.40 \\ {\footnotesize (2.46)} \end{tabular} & \begin{tabular}{c} 67.13 \\ {\footnotesize (2.34)} \end{tabular} & \begin{tabular}{c} 74.28 \\ {\footnotesize (2.25)} \end{tabular} & \begin{tabular}{c} 77.18 \\ {\footnotesize (3.11)} \end{tabular} & \begin{tabular}{c} 77.49 \\ {\footnotesize (4.08)} \end{tabular} \\
+\hline
+Proposed & \begin{tabular}{c} 82.64 \\ {\footnotesize (1.56)} \end{tabular} & \begin{tabular}{c} 81.01 \\ {\footnotesize (2.23)} \end{tabular} & \begin{tabular}{c} 81.90 \\ {\footnotesize (1.80)} \end{tabular} & \begin{tabular}{c} 81.36 \\ {\footnotesize (1.69)} \end{tabular} & \begin{tabular}{c} 81.94 \\ {\footnotesize (1.91)} \end{tabular} & \begin{tabular}{c} 81.70 \\ {\footnotesize (1.62)} \end{tabular} & \begin{tabular}{c} 82.35 \\ {\footnotesize (1.72)} \end{tabular} & \begin{tabular}{c} 82.09 \\ {\footnotesize (2.15)} \end{tabular} \\
+\hline
+Proposed + I & \begin{tabular}{c} 83.23 \\ {\footnotesize (1.30)} \end{tabular} & \begin{tabular}{c} 80.76 \\ {\footnotesize (1.93)} \end{tabular} & \begin{tabular}{c} 81.65 \\ {\footnotesize (2.38)} \end{tabular} & \begin{tabular}{c} 81.46 \\ {\footnotesize (2.11)} \end{tabular} & \begin{tabular}{c} 81.63 \\ {\footnotesize (2.40)} \end{tabular} & \begin{tabular}{c} 81.34 \\ {\footnotesize (2.01)} \end{tabular} & \begin{tabular}{c} 81.46 \\ {\footnotesize (2.32)} \end{tabular} & \begin{tabular}{c} 82.24 \\ {\footnotesize (3.49)} \end{tabular} \\
+\hline
+Proposed + P & \begin{tabular}{c} 61.94 \\ {\footnotesize (8.91)} \end{tabular} & \begin{tabular}{c} 68.23 \\ {\footnotesize (5.53)} \end{tabular} & \begin{tabular}{c} 75.94 \\ {\footnotesize (3.13)} \end{tabular} & \begin{tabular}{c} 81.93 \\ {\footnotesize (1.53)} \end{tabular} & \begin{tabular}{c} 85.76 \\ {\footnotesize (2.03)} \end{tabular} & \begin{tabular}{c} 88.36 \\ {\footnotesize (1.30)} \end{tabular} & \begin{tabular}{c} 90.01 \\ {\footnotesize (1.98)} \end{tabular} & \begin{tabular}{c} 90.20 \\ {\footnotesize (2.65)} \end{tabular} \\
+\hline
+Proposed + P + I & \begin{tabular}{c} 64.01 \\ {\footnotesize (4.05)} \end{tabular} & \begin{tabular}{c} 72.22 \\ {\footnotesize (4.43)} \end{tabular} & \begin{tabular}{c} 78.45 \\ {\footnotesize (2.79)} \end{tabular} & \begin{tabular}{c} 82.00 \\ {\footnotesize (2.20)} \end{tabular} & \begin{tabular}{c} 85.86 \\ {\footnotesize (1.64)} \end{tabular} & \begin{tabular}{c} 88.13 \\ {\footnotesize (1.39)} \end{tabular} & \begin{tabular}{c} 90.09 \\ {\footnotesize (1.73)} \end{tabular} & \begin{tabular}{c} 90.59 \\ {\footnotesize (1.54)} \end{tabular} \\
+\hline
+Proposed + G & \begin{tabular}{c} 82.02 \\ {\footnotesize (3.37)} \end{tabular} & \begin{tabular}{c} 81.15 \\ {\footnotesize (3.56)} \end{tabular} & \begin{tabular}{c} 83.11 \\ {\footnotesize (1.84)} \end{tabular} & \begin{tabular}{c} 81.22 \\ {\footnotesize (2.08)} \end{tabular} & \begin{tabular}{c} 81.30 \\ {\footnotesize (1.72)} \end{tabular} & \begin{tabular}{c} 81.90 \\ {\footnotesize (1.62)} \end{tabular} & \begin{tabular}{c} 82.48 \\ {\footnotesize (1.62)} \end{tabular} & \begin{tabular}{c} 82.44 \\ {\footnotesize (1.34)} \end{tabular} \\
+\hline
+Proposed + G + I & \begin{tabular}{c} 82.61 \\ {\footnotesize (3.42)} \end{tabular} & \begin{tabular}{c} 80.48 \\ {\footnotesize (2.69)} \end{tabular} & \begin{tabular}{c} 81.20 \\ {\footnotesize (3.55)} \end{tabular} & \begin{tabular}{c} 80.13 \\ {\footnotesize (3.18)} \end{tabular} & \begin{tabular}{c} 81.09 \\ {\footnotesize (2.86)} \end{tabular} & \begin{tabular}{c} 80.84 \\ {\footnotesize (2.47)} \end{tabular} & \begin{tabular}{c} 81.61 \\ {\footnotesize (2.36)} \end{tabular} & \begin{tabular}{c} 81.84 \\ {\footnotesize (2.51)} \end{tabular} \\
+\hline
+Proposed + G + P & \begin{tabular}{c} 59.11 \\ {\footnotesize (2.89)} \end{tabular} & \begin{tabular}{c} 64.44 \\ {\footnotesize (5.67)} \end{tabular} & \begin{tabular}{c} 71.30 \\ {\footnotesize (3.74)} \end{tabular} & \begin{tabular}{c} 79.46 \\ {\footnotesize (0.83)} \end{tabular} & \begin{tabular}{c} 85.21 \\ {\footnotesize (1.54)} \end{tabular} & \begin{tabular}{c} 88.60 \\ {\footnotesize (1.36)} \end{tabular} & \begin{tabular}{c} 90.65 \\ {\footnotesize (1.01)} \end{tabular} & \begin{tabular}{c} 91.38 \\ {\footnotesize (1.14)} \end{tabular} \\
+\hline
+Proposed + G + P + I & \begin{tabular}{c} 64.26 \\ {\footnotesize (5.81)} \end{tabular} & \begin{tabular}{c} 70.05 \\ {\footnotesize (4.01)} \end{tabular} & \begin{tabular}{c} 77.76 \\ {\footnotesize (1.77)} \end{tabular} & \begin{tabular}{c} 82.38 \\ {\footnotesize (1.66)} \end{tabular} & \begin{tabular}{c} 86.56 \\ {\footnotesize (0.88)} \end{tabular} & \begin{tabular}{c} 89.09 \\ {\footnotesize (1.02)} \end{tabular} & \begin{tabular}{c} 90.75 \\ {\footnotesize (0.96)} \end{tabular} & \begin{tabular}{c} 90.82 \\ {\footnotesize (0.73)} \end{tabular} \\
+\midrule
+\midrule
+1-NN & \begin{tabular}{c} 5.44 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 4.50 \\ {\footnotesize (0.43)} \end{tabular} & \begin{tabular}{c} 3.49 \\ {\footnotesize (0.21)} \end{tabular} & \begin{tabular}{c} 27.92 \\ {\footnotesize (0.54)} \end{tabular} & \begin{tabular}{c} 45.04 \\ {\footnotesize (0.88)} \end{tabular} & \begin{tabular}{c} 52.58 \\ {\footnotesize (1.39)} \end{tabular} & \begin{tabular}{c} 61.74 \\ {\footnotesize (0.48)} \end{tabular} & \begin{tabular}{c} 71.20 \\ {\footnotesize (0.58)} \end{tabular} \\
+\hline
+ERM & \begin{tabular}{c} 6.81 \\ {\footnotesize (0.44)} \end{tabular} & \begin{tabular}{c} 4.35 \\ {\footnotesize (0.26)} \end{tabular} & \begin{tabular}{c} 1.87 \\ {\footnotesize (0.24)} \end{tabular} & \begin{tabular}{c} 35.30 \\ {\footnotesize (1.55)} \end{tabular} & \begin{tabular}{c} 29.52 \\ {\footnotesize (1.49)} \end{tabular} & \begin{tabular}{c} 45.84 \\ {\footnotesize (1.00)} \end{tabular} & \begin{tabular}{c} 65.35 \\ {\footnotesize (0.53)} \end{tabular} & \begin{tabular}{c} 75.69 \\ {\footnotesize (0.88)} \end{tabular} \\
+\hline
+GroupDRO & \begin{tabular}{c} 7.42 \\ {\footnotesize (0.57)} \end{tabular} & \begin{tabular}{c} 5.26 \\ {\footnotesize (0.35)} \end{tabular} & \begin{tabular}{c} 2.75 \\ {\footnotesize (0.29)} \end{tabular} & \begin{tabular}{c} 17.62 \\ {\footnotesize (0.65)} \end{tabular} & \begin{tabular}{c} 45.47 \\ {\footnotesize (1.18)} \end{tabular} & \begin{tabular}{c} 65.13 \\ {\footnotesize (1.06)} \end{tabular} & \begin{tabular}{c} 78.57 \\ {\footnotesize (0.77)} \end{tabular} & \begin{tabular}{c} 86.89 \\ {\footnotesize (0.57)} \end{tabular} \\
+\midrule
+\midrule
+Naive & \begin{tabular}{c} 48.18 \\ {\footnotesize (3.52)} \end{tabular} & \begin{tabular}{c} 49.39 \\ {\footnotesize (3.28)} \end{tabular} & \begin{tabular}{c} 48.71 \\ {\footnotesize (6.49)} \end{tabular} & \begin{tabular}{c} 52.58 \\ {\footnotesize (4.56)} \end{tabular} & \begin{tabular}{c} 54.10 \\ {\footnotesize (6.04)} \end{tabular} & \begin{tabular}{c} 56.41 \\ {\footnotesize (5.03)} \end{tabular} & \begin{tabular}{c} 56.86 \\ {\footnotesize (4.75)} \end{tabular} &  -\\
+\hline
+Naive + P & \begin{tabular}{c} 0.88 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 0.06 \\ {\footnotesize (0.05)} \end{tabular} & \begin{tabular}{c} 0.00 \\ {\footnotesize (0.00)} \end{tabular} & \begin{tabular}{c} 0.13 \\ {\footnotesize (0.29)} \end{tabular} & \begin{tabular}{c} 0.19 \\ {\footnotesize (0.43)} \end{tabular} & \begin{tabular}{c} 0.13 \\ {\footnotesize (0.29)} \end{tabular} & \begin{tabular}{c} 0.02 \\ {\footnotesize (0.04)} \end{tabular} &  -\\
+\hline
+Proposed & \begin{tabular}{c} 49.04 \\ {\footnotesize (2.76)} \end{tabular} & \begin{tabular}{c} 53.39 \\ {\footnotesize (4.74)} \end{tabular} & \begin{tabular}{c} 54.82 \\ {\footnotesize (8.82)} \end{tabular} & \begin{tabular}{c} 59.44 \\ {\footnotesize (10.75)} \end{tabular} & \begin{tabular}{c} 61.04 \\ {\footnotesize (12.23)} \end{tabular} & \begin{tabular}{c} 62.26 \\ {\footnotesize (12.31)} \end{tabular} & \begin{tabular}{c} 63.77 \\ {\footnotesize (12.38)} \end{tabular} &  -\\
+\hline
+Proposed + I & \begin{tabular}{c} 48.45 \\ {\footnotesize (6.15)} \end{tabular} & \begin{tabular}{c} 52.44 \\ {\footnotesize (11.15)} \end{tabular} & \begin{tabular}{c} 54.74 \\ {\footnotesize (10.69)} \end{tabular} & \begin{tabular}{c} 58.67 \\ {\footnotesize (11.38)} \end{tabular} & \begin{tabular}{c} 60.37 \\ {\footnotesize (9.19)} \end{tabular} & \begin{tabular}{c} 62.42 \\ {\footnotesize (8.69)} \end{tabular} & \begin{tabular}{c} 63.27 \\ {\footnotesize (9.15)} \end{tabular} &  -\\
+\hline
+Proposed + P & \begin{tabular}{c} 1.88 \\ {\footnotesize (0.56)} \end{tabular} & \begin{tabular}{c} 0.27 \\ {\footnotesize (0.21)} \end{tabular} & \begin{tabular}{c} 0.06 \\ {\footnotesize (0.10)} \end{tabular} & \begin{tabular}{c} 0.08 \\ {\footnotesize (0.13)} \end{tabular} & \begin{tabular}{c} 0.30 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 0.15 \\ {\footnotesize (0.28)} \end{tabular} & \begin{tabular}{c} 0.03 \\ {\footnotesize (0.06)} \end{tabular} &  -\\
+\hline
+Proposed + P + I & \begin{tabular}{c} 2.27 \\ {\footnotesize (0.74)} \end{tabular} & \begin{tabular}{c} 0.66 \\ {\footnotesize (0.49)} \end{tabular} & \begin{tabular}{c} 0.15 \\ {\footnotesize (0.14)} \end{tabular} & \begin{tabular}{c} 1.18 \\ {\footnotesize (1.09)} \end{tabular} & \begin{tabular}{c} 2.50 \\ {\footnotesize (2.49)} \end{tabular} & \begin{tabular}{c} 1.14 \\ {\footnotesize (0.88)} \end{tabular} & \begin{tabular}{c} 0.50 \\ {\footnotesize (0.20)} \end{tabular} &  -\\
+\hline
+Proposed + G & \begin{tabular}{c} 50.00 \\ {\footnotesize (5.03)} \end{tabular} & \begin{tabular}{c} 52.31 \\ {\footnotesize (5.05)} \end{tabular} & \begin{tabular}{c} 53.69 \\ {\footnotesize (4.54)} \end{tabular} & \begin{tabular}{c} 57.87 \\ {\footnotesize (3.33)} \end{tabular} & \begin{tabular}{c} 59.11 \\ {\footnotesize (3.16)} \end{tabular} & \begin{tabular}{c} 60.33 \\ {\footnotesize (3.36)} \end{tabular} & \begin{tabular}{c} 62.30 \\ {\footnotesize (3.01)} \end{tabular} &  -\\
+\hline
+Proposed + G + I & \begin{tabular}{c} 51.78 \\ {\footnotesize (5.76)} \end{tabular} & \begin{tabular}{c} 53.87 \\ {\footnotesize (6.15)} \end{tabular} & \begin{tabular}{c} 55.07 \\ {\footnotesize (6.20)} \end{tabular} & \begin{tabular}{c} 60.15 \\ {\footnotesize (7.40)} \end{tabular} & \begin{tabular}{c} 60.73 \\ {\footnotesize (8.02)} \end{tabular} & \begin{tabular}{c} 62.40 \\ {\footnotesize (8.01)} \end{tabular} & \begin{tabular}{c} 61.86 \\ {\footnotesize (7.77)} \end{tabular} &  -\\
+\hline
+Proposed + G + P & \begin{tabular}{c} 1.52 \\ {\footnotesize (0.69)} \end{tabular} & \begin{tabular}{c} 0.16 \\ {\footnotesize (0.13)} \end{tabular} & \begin{tabular}{c} 0.00 \\ {\footnotesize (0.00)} \end{tabular} & \begin{tabular}{c} 0.10 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 0.04 \\ {\footnotesize (0.05)} \end{tabular} & \begin{tabular}{c} 0.03 \\ {\footnotesize (0.05)} \end{tabular} & \begin{tabular}{c} 0.36 \\ {\footnotesize (0.73)} \end{tabular} &  -\\
+\hline
+Proposed + G + P + I & \begin{tabular}{c} 1.59 \\ {\footnotesize (0.17)} \end{tabular} & \begin{tabular}{c} 0.23 \\ {\footnotesize (0.16)} \end{tabular} & \begin{tabular}{c} 0.08 \\ {\footnotesize (0.10)} \end{tabular} & \begin{tabular}{c} 0.50 \\ {\footnotesize (0.69)} \end{tabular} & \begin{tabular}{c} 1.91 \\ {\footnotesize (3.05)} \end{tabular} & \begin{tabular}{c} 2.19 \\ {\footnotesize (3.67)} \end{tabular} & \begin{tabular}{c} 2.34 \\ {\footnotesize (4.00)} \end{tabular} &  -\\
+
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!t]
+  \caption{Complete results on \texttt{iNaturalist}. Reported numbers are average minority-group accuracies on the OOD test set of \texttt{iNaturalist}, along with their standard deviation.}
+  \label{tab:inat-swap-results}
+  \setlength{\tabcolsep}{3.9pt}
+  \centering
+  \begin{tabular}{lcccccccc}
+    \toprule
+Method / Context size & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 400\\
+\midrule
+Naive & \begin{tabular}{c} 91.91 \\ {\footnotesize (0.21)} \end{tabular} & \begin{tabular}{c} 92.81 \\ {\footnotesize (0.47)} \end{tabular} & \begin{tabular}{c} 93.76 \\ {\footnotesize (0.35)} \end{tabular} & \begin{tabular}{c} 94.77 \\ {\footnotesize (0.28)} \end{tabular} & \begin{tabular}{c} 94.85 \\ {\footnotesize (0.44)} \end{tabular} & \begin{tabular}{c} 95.04 \\ {\footnotesize (0.48)} \end{tabular} & \begin{tabular}{c} 94.84 \\ {\footnotesize (0.75)} \end{tabular} & \begin{tabular}{c} 94.53 \\ {\footnotesize (0.38)} \end{tabular} \\
+\hline
+Naive + P & \begin{tabular}{c} 92.19 \\ {\footnotesize (0.34)} \end{tabular} & \begin{tabular}{c} 92.79 \\ {\footnotesize (0.25)} \end{tabular} & \begin{tabular}{c} 94.42 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 96.22 \\ {\footnotesize (0.19)} \end{tabular} & \begin{tabular}{c} 97.29 \\ {\footnotesize (0.16)} \end{tabular} & \begin{tabular}{c} 98.05 \\ {\footnotesize (0.19)} \end{tabular} & \begin{tabular}{c} 98.16 \\ {\footnotesize (0.07)} \end{tabular} & \begin{tabular}{c} 98.18 \\ {\footnotesize (0.16)} \end{tabular} \\
+\hline
+Proposed & \begin{tabular}{c} 91.80 \\ {\footnotesize (0.39)} \end{tabular} & \begin{tabular}{c} 93.20 \\ {\footnotesize (0.29)} \end{tabular} & \begin{tabular}{c} 93.71 \\ {\footnotesize (0.35)} \end{tabular} & \begin{tabular}{c} 94.58 \\ {\footnotesize (0.22)} \end{tabular} & \begin{tabular}{c} 95.01 \\ {\footnotesize (0.42)} \end{tabular} & \begin{tabular}{c} 95.27 \\ {\footnotesize (0.42)} \end{tabular} & \begin{tabular}{c} 95.30 \\ {\footnotesize (0.40)} \end{tabular} & \begin{tabular}{c} 94.89 \\ {\footnotesize (0.27)} \end{tabular} \\
+\hline
+Proposed + I & \begin{tabular}{c} 92.88 \\ {\footnotesize (0.31)} \end{tabular} & \begin{tabular}{c} 93.82 \\ {\footnotesize (0.37)} \end{tabular} & \begin{tabular}{c} 94.61 \\ {\footnotesize (0.56)} \end{tabular} & \begin{tabular}{c} 95.36 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 95.76 \\ {\footnotesize (0.40)} \end{tabular} & \begin{tabular}{c} 95.90 \\ {\footnotesize (0.44)} \end{tabular} & \begin{tabular}{c} 95.94 \\ {\footnotesize (0.18)} \end{tabular} & \begin{tabular}{c} 95.06 \\ {\footnotesize (0.54)} \end{tabular} \\
+\hline
+Proposed + P & \begin{tabular}{c} 92.04 \\ {\footnotesize (0.22)} \end{tabular} & \begin{tabular}{c} 92.90 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 94.80 \\ {\footnotesize (0.32)} \end{tabular} & \begin{tabular}{c} 96.64 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 97.65 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 98.39 \\ {\footnotesize (0.27)} \end{tabular} & \begin{tabular}{c} 98.49 \\ {\footnotesize (0.14)} \end{tabular} & \begin{tabular}{c} 98.55 \\ {\footnotesize (0.23)} \end{tabular} \\
+\hline
+Proposed + P + I & \begin{tabular}{c} 92.15 \\ {\footnotesize (0.28)} \end{tabular} & \begin{tabular}{c} 92.97 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 94.67 \\ {\footnotesize (0.28)} \end{tabular} & \begin{tabular}{c} 96.86 \\ {\footnotesize (0.21)} \end{tabular} & \begin{tabular}{c} 97.80 \\ {\footnotesize (0.29)} \end{tabular} & \begin{tabular}{c} 98.46 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 98.54 \\ {\footnotesize (0.11)} \end{tabular} & \begin{tabular}{c} 98.61 \\ {\footnotesize (0.25)} \end{tabular} \\
+\hline
+Proposed + G & \begin{tabular}{c} 92.48 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 93.27 \\ {\footnotesize (0.72)} \end{tabular} & \begin{tabular}{c} 93.88 \\ {\footnotesize (0.43)} \end{tabular} & \begin{tabular}{c} 94.91 \\ {\footnotesize (0.63)} \end{tabular} & \begin{tabular}{c} 94.99 \\ {\footnotesize (0.38)} \end{tabular} & \begin{tabular}{c} 95.29 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 95.13 \\ {\footnotesize (0.33)} \end{tabular} & \begin{tabular}{c} 94.64 \\ {\footnotesize (0.43)} \end{tabular} \\
+\hline
+Proposed + G + I & \begin{tabular}{c} 92.59 \\ {\footnotesize (0.33)} \end{tabular} & \begin{tabular}{c} 93.80 \\ {\footnotesize (0.23)} \end{tabular} & \begin{tabular}{c} 94.18 \\ {\footnotesize (0.38)} \end{tabular} & \begin{tabular}{c} 95.50 \\ {\footnotesize (0.33)} \end{tabular} & \begin{tabular}{c} 95.82 \\ {\footnotesize (0.41)} \end{tabular} & \begin{tabular}{c} 95.83 \\ {\footnotesize (0.34)} \end{tabular} & \begin{tabular}{c} 95.82 \\ {\footnotesize (0.55)} \end{tabular} & \begin{tabular}{c} 95.28 \\ {\footnotesize (0.60)} \end{tabular} \\
+\hline
+Proposed + G + P & \begin{tabular}{c} 91.90 \\ {\footnotesize (0.17)} \end{tabular} & \begin{tabular}{c} 92.84 \\ {\footnotesize (0.19)} \end{tabular} & \begin{tabular}{c} 94.69 \\ {\footnotesize (0.15)} \end{tabular} & \begin{tabular}{c} 97.28 \\ {\footnotesize (0.31)} \end{tabular} & \begin{tabular}{c} 98.29 \\ {\footnotesize (0.13)} \end{tabular} & \begin{tabular}{c} 98.70 \\ {\footnotesize (0.19)} \end{tabular} & \begin{tabular}{c} 98.85 \\ {\footnotesize (0.19)} \end{tabular} & \begin{tabular}{c} 99.00 \\ {\footnotesize (0.11)} \end{tabular} \\
+\hline
+Proposed + G + P + I & \begin{tabular}{c} 92.28 \\ {\footnotesize (0.10)} \end{tabular} & \begin{tabular}{c} 93.25 \\ {\footnotesize (0.09)} \end{tabular} & \begin{tabular}{c} 94.93 \\ {\footnotesize (0.22)} \end{tabular} & \begin{tabular}{c} 97.73 \\ {\footnotesize (0.07)} \end{tabular} & \begin{tabular}{c} 98.44 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 98.99 \\ {\footnotesize (0.09)} \end{tabular} & \begin{tabular}{c} 99.04 \\ {\footnotesize (0.14)} \end{tabular} & \begin{tabular}{c} 99.06 \\ {\footnotesize (0.07)} \end{tabular} \\
+\midrule
+\midrule
+1-NN & \begin{tabular}{c} 92.08 \\ {\footnotesize (0.64)} \end{tabular} & \begin{tabular}{c} 94.56 \\ {\footnotesize (0.39)} \end{tabular} & \begin{tabular}{c} 95.84 \\ {\footnotesize (0.16)} \end{tabular} & \begin{tabular}{c} 97.17 \\ {\footnotesize (0.23)} \end{tabular} & \begin{tabular}{c} 97.84 \\ {\footnotesize (0.12)} \end{tabular} & \begin{tabular}{c} 98.49 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 98.55 \\ {\footnotesize (0.23)} \end{tabular} & \begin{tabular}{c} 98.80 \\ {\footnotesize (0.21)} \end{tabular} \\
+\hline
+ERM & \begin{tabular}{c} 89.67 \\ {\footnotesize (0.43)} \end{tabular} & \begin{tabular}{c} 92.98 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 94.65 \\ {\footnotesize (0.17)} \end{tabular} & \begin{tabular}{c} 96.17 \\ {\footnotesize (0.24)} \end{tabular} & \begin{tabular}{c} 96.88 \\ {\footnotesize (0.23)} \end{tabular} & \begin{tabular}{c} 97.70 \\ {\footnotesize (0.21)} \end{tabular} & \begin{tabular}{c} 98.15 \\ {\footnotesize (0.17)} \end{tabular} & \begin{tabular}{c} 98.43 \\ {\footnotesize (0.11)} \end{tabular} \\
+\hline
+GroupDRO & \begin{tabular}{c} 91.20 \\ {\footnotesize (0.55)} \end{tabular} & \begin{tabular}{c} 93.79 \\ {\footnotesize (0.39)} \end{tabular} & \begin{tabular}{c} 95.33 \\ {\footnotesize (0.18)} \end{tabular} & \begin{tabular}{c} 97.39 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 97.85 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 98.46 \\ {\footnotesize (0.13)} \end{tabular} & \begin{tabular}{c} 98.91 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 99.01 \\ {\footnotesize (0.18)} \end{tabular} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}
+  \setlength{\tabcolsep}{3.9pt}
+  \caption{Complete results on \texttt{CelebA}. Reported numbers are average worst-group test accuracies, along with their standard deviation. All in-context learners were trained on \texttt{CelebA} itself.
+  }
+  \label{tab:celeba-results}
+  \centering
+  \begin{tabular}{lcccccccccc}
+    \toprule
+Method / Context size & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 512\\
+\midrule
+Naive & \begin{tabular}{c} 24.88 \\ {\footnotesize (2.03)} \end{tabular} & \begin{tabular}{c} 24.56 \\ {\footnotesize (2.26)} \end{tabular} & \begin{tabular}{c} 25.80 \\ {\footnotesize (1.98)} \end{tabular} & \begin{tabular}{c} 25.14 \\ {\footnotesize (2.11)} \end{tabular} & \begin{tabular}{c} 23.85 \\ {\footnotesize (1.91)} \end{tabular} & \begin{tabular}{c} 25.62 \\ {\footnotesize (1.63)} \end{tabular} & \begin{tabular}{c} 25.84 \\ {\footnotesize (2.10)} \end{tabular} & \begin{tabular}{c} 26.20 \\ {\footnotesize (1.42)} \end{tabular} \\
+\hline
+Naive + P & \begin{tabular}{c} 20.72 \\ {\footnotesize (2.21)} \end{tabular} & \begin{tabular}{c} 17.27 \\ {\footnotesize (2.38)} \end{tabular} & \begin{tabular}{c} 12.43 \\ {\footnotesize (2.04)} \end{tabular} & \begin{tabular}{c} 14.85 \\ {\footnotesize (2.33)} \end{tabular} & \begin{tabular}{c} 13.56 \\ {\footnotesize (1.60)} \end{tabular} & \begin{tabular}{c} 16.17 \\ {\footnotesize (2.83)} \end{tabular} & \begin{tabular}{c} 20.16 \\ {\footnotesize (4.14)} \end{tabular} & \begin{tabular}{c} 26.03 \\ {\footnotesize (5.13)} \end{tabular} \\
+\hline
+Proposed & \begin{tabular}{c} 25.83 \\ {\footnotesize (1.77)} \end{tabular} & \begin{tabular}{c} 25.42 \\ {\footnotesize (1.66)} \end{tabular} & \begin{tabular}{c} 26.85 \\ {\footnotesize (1.52)} \end{tabular} & \begin{tabular}{c} 25.80 \\ {\footnotesize (1.60)} \end{tabular} & \begin{tabular}{c} 25.18 \\ {\footnotesize (1.06)} \end{tabular} & \begin{tabular}{c} 26.65 \\ {\footnotesize (2.11)} \end{tabular} & \begin{tabular}{c} 26.89 \\ {\footnotesize (1.41)} \end{tabular} & \begin{tabular}{c} 27.53 \\ {\footnotesize (1.31)} \end{tabular} \\
+\hline
+
+Proposed + P & \begin{tabular}{c} 26.90 \\ {\footnotesize (4.56)} \end{tabular} & \begin{tabular}{c} 26.54 \\ {\footnotesize (1.46)} \end{tabular} & \begin{tabular}{c} 27.00 \\ {\footnotesize (2.72)} \end{tabular} & \begin{tabular}{c} 37.30 \\ {\footnotesize (1.55)} \end{tabular} & \begin{tabular}{c} 47.29 \\ {\footnotesize (2.67)} \end{tabular} & \begin{tabular}{c} 54.66 \\ {\footnotesize (2.67)} \end{tabular} & \begin{tabular}{c} 60.48 \\ {\footnotesize (2.55)} \end{tabular} & \begin{tabular}{c} 68.45 \\ {\footnotesize (1.99)} \end{tabular} \\
+\hline
+
+Proposed + G & \begin{tabular}{c} 23.87 \\ {\footnotesize (1.50)} \end{tabular} & \begin{tabular}{c} 24.67 \\ {\footnotesize (1.51)} \end{tabular} & \begin{tabular}{c} 25.60 \\ {\footnotesize (1.30)} \end{tabular} & \begin{tabular}{c} 24.95 \\ {\footnotesize (1.12)} \end{tabular} & \begin{tabular}{c} 24.42 \\ {\footnotesize (1.17)} \end{tabular} & \begin{tabular}{c} 25.77 \\ {\footnotesize (1.24)} \end{tabular} & \begin{tabular}{c} 25.70 \\ {\footnotesize (0.81)} \end{tabular} & \begin{tabular}{c} 26.55 \\ {\footnotesize (1.39)} \end{tabular} \\
+\hline
+
+Proposed + G + P & \begin{tabular}{c} 26.71 \\ {\footnotesize (3.57)} \end{tabular} & \begin{tabular}{c} 32.06 \\ {\footnotesize (4.62)} \end{tabular} & \begin{tabular}{c} 39.21 \\ {\footnotesize (6.06)} \end{tabular} & \begin{tabular}{c} 46.13 \\ {\footnotesize (5.38)} \end{tabular} & \begin{tabular}{c} 53.41 \\ {\footnotesize (3.73)} \end{tabular} & \begin{tabular}{c} 59.37 \\ {\footnotesize (3.07)} \end{tabular} & \begin{tabular}{c} 64.39 \\ {\footnotesize (1.84)} \end{tabular} & \begin{tabular}{c} 69.58 \\ {\footnotesize (1.72)} \end{tabular} \\
+\hline
+
+1-NN & \begin{tabular}{c} 35.87 \\ {\footnotesize (1.48)} \end{tabular} & \begin{tabular}{c} 37.63 \\ {\footnotesize (0.86)} \end{tabular} & \begin{tabular}{c} 36.08 \\ {\footnotesize (1.13)} \end{tabular} & \begin{tabular}{c} 37.86 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 38.28 \\ {\footnotesize (0.80)} \end{tabular} & \begin{tabular}{c} 36.40 \\ {\footnotesize (0.32)} \end{tabular} & \begin{tabular}{c} 36.90 \\ {\footnotesize (0.99)} \end{tabular} & \begin{tabular}{c} 37.81 \\ {\footnotesize (0.36)} \end{tabular} \\
+\hline
+ERM & \begin{tabular}{c} 30.70 \\ {\footnotesize (1.05)} \end{tabular} & \begin{tabular}{c} 28.93 \\ {\footnotesize (0.64)} \end{tabular} & \begin{tabular}{c} 26.37 \\ {\footnotesize (0.66)} \end{tabular} & \begin{tabular}{c} 30.75 \\ {\footnotesize (0.40)} \end{tabular} & \begin{tabular}{c} 34.29 \\ {\footnotesize (0.93)} \end{tabular} & \begin{tabular}{c} 38.64 \\ {\footnotesize (1.29)} \end{tabular} & \begin{tabular}{c} 45.18 \\ {\footnotesize (1.39)} \end{tabular} & \begin{tabular}{c} 49.92 \\ {\footnotesize (1.28)} \end{tabular} \\
+\hline
+GroupDRO & \begin{tabular}{c} 35.32 \\ {\footnotesize (0.88)} \end{tabular} & \begin{tabular}{c} 34.64 \\ {\footnotesize (0.99)} \end{tabular} & \begin{tabular}{c} 30.24 \\ {\footnotesize (1.01)} \end{tabular} & \begin{tabular}{c} 37.49 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 47.11 \\ {\footnotesize (0.59)} \end{tabular} & \begin{tabular}{c} 54.56 \\ {\footnotesize (0.66)} \end{tabular} & \begin{tabular}{c} 56.11 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 61.47 \\ {\footnotesize (0.93)} \end{tabular} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}
+  \setlength{\tabcolsep}{3.9pt}
+  \caption{Complete results on \texttt{CelebA}, but with larger network of 120m parameters, consisting of 12 layers (instead of 6 layers) with 12 multi-head attention (instead of 8 heads). Reported numbers are average worst-group test accuracies, along with their standard deviation. All in-context learners were trained on \texttt{CelebA} itself.
+  }
+  \label{tab:celeba-larger-network-results}
+  \centering
+  \begin{tabular}{lcccccccccc}
+    \toprule
+Method / Context size & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 512\\
+\midrule
+Naive & \begin{tabular}{c} 24.43 \\ {\footnotesize (0.57)} \end{tabular} & \begin{tabular}{c} 21.79 \\ {\footnotesize (0.86)} \end{tabular} & \begin{tabular}{c} 23.68 \\ {\footnotesize (0.58)} \end{tabular} & \begin{tabular}{c} 23.02 \\ {\footnotesize (0.49)} \end{tabular} & \begin{tabular}{c} 23.99 \\ {\footnotesize (0.84)} \end{tabular} & \begin{tabular}{c} 23.18 \\ {\footnotesize (1.04)} \end{tabular} & \begin{tabular}{c} 22.62 \\ {\footnotesize (0.83)} \end{tabular} & \begin{tabular}{c} 20.22 \\ {\footnotesize (1.00)} \end{tabular} \\
+\hline
+Naive + P & \begin{tabular}{c} 21.34 \\ {\footnotesize (1.40)} \end{tabular} & \begin{tabular}{c} 14.64 \\ {\footnotesize (0.66)} \end{tabular} & \begin{tabular}{c} 12.56 \\ {\footnotesize (0.74)} \end{tabular} & \begin{tabular}{c} 13.35 \\ {\footnotesize (1.54)} \end{tabular} & \begin{tabular}{c} 13.76 \\ {\footnotesize (2.58)} \end{tabular} & \begin{tabular}{c} 15.73 \\ {\footnotesize (2.41)} \end{tabular} & \begin{tabular}{c} 17.69 \\ {\footnotesize (3.27)} \end{tabular} & \begin{tabular}{c} 21.67 \\ {\footnotesize (4.55)} \end{tabular} \\
+\hline
+Proposed & \begin{tabular}{c} 22.90 \\ {\footnotesize (2.30)} \end{tabular} & \begin{tabular}{c} 20.86 \\ {\footnotesize (2.40)} \end{tabular} & \begin{tabular}{c} 23.11 \\ {\footnotesize (2.66)} \end{tabular} & \begin{tabular}{c} 21.93 \\ {\footnotesize (2.50)} \end{tabular} & \begin{tabular}{c} 23.35 \\ {\footnotesize (2.80)} \end{tabular} & \begin{tabular}{c} 21.82 \\ {\footnotesize (3.11)} \end{tabular} & \begin{tabular}{c} 21.75 \\ {\footnotesize (2.32)} \end{tabular} & \begin{tabular}{c} 19.54 \\ {\footnotesize (2.06)} \end{tabular} \\
+\hline
+Proposed + P & \begin{tabular}{c} 35.13 \\ {\footnotesize (5.19)} \end{tabular} & \begin{tabular}{c} 31.54 \\ {\footnotesize (1.73)} \end{tabular} & \begin{tabular}{c} 30.89 \\ {\footnotesize (4.40)} \end{tabular} & \begin{tabular}{c} 35.19 \\ {\footnotesize (5.28)} \end{tabular} & \begin{tabular}{c} 41.63 \\ {\footnotesize (6.74)} \end{tabular} & \begin{tabular}{c} 47.81 \\ {\footnotesize (9.40)} \end{tabular} & \begin{tabular}{c} 51.60 \\ {\footnotesize (11.00)} \end{tabular} & \begin{tabular}{c} 55.53 \\ {\footnotesize (11.70)} \end{tabular} \\
+\hline
+Proposed + G & \begin{tabular}{c} 23.08 \\ {\footnotesize (2.47)} \end{tabular} & \begin{tabular}{c} 20.89 \\ {\footnotesize (2.66)} \end{tabular} & \begin{tabular}{c} 22.74 \\ {\footnotesize (2.54)} \end{tabular} & \begin{tabular}{c} 21.73 \\ {\footnotesize (3.23)} \end{tabular} & \begin{tabular}{c} 22.70 \\ {\footnotesize (3.25)} \end{tabular} & \begin{tabular}{c} 21.24 \\ {\footnotesize (3.45)} \end{tabular} & \begin{tabular}{c} 21.50 \\ {\footnotesize (2.61)} \end{tabular} & \begin{tabular}{c} 18.90 \\ {\footnotesize (2.01)} \end{tabular} \\
+\hline
+Proposed + G + P & \begin{tabular}{c} 31.44 \\ {\footnotesize (4.27)} \end{tabular} & \begin{tabular}{c} 32.09 \\ {\footnotesize (5.24)} \end{tabular} & \begin{tabular}{c} 36.54 \\ {\footnotesize (1.90)} \end{tabular} & \begin{tabular}{c} 43.67 \\ {\footnotesize (2.72)} \end{tabular} & \begin{tabular}{c} 49.62 \\ {\footnotesize (2.93)} \end{tabular} & \begin{tabular}{c} 54.77 \\ {\footnotesize (4.24)} \end{tabular} & \begin{tabular}{c} 58.75 \\ {\footnotesize (5.94)} \end{tabular} & \begin{tabular}{c} 61.74 \\ {\footnotesize (6.10)} \end{tabular} \\
+\hline
+1-NN & \begin{tabular}{c} 35.87 \\ {\footnotesize (1.48)} \end{tabular} & \begin{tabular}{c} 37.63 \\ {\footnotesize (0.86)} \end{tabular} & \begin{tabular}{c} 36.08 \\ {\footnotesize (1.13)} \end{tabular} & \begin{tabular}{c} 37.86 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 38.28 \\ {\footnotesize (0.80)} \end{tabular} & \begin{tabular}{c} 36.40 \\ {\footnotesize (0.32)} \end{tabular} & \begin{tabular}{c} 36.90 \\ {\footnotesize (0.99)} \end{tabular} & \begin{tabular}{c} 37.81 \\ {\footnotesize (0.36)} \end{tabular} \\
+\hline
+ERM & \begin{tabular}{c} 30.70 \\ {\footnotesize (1.05)} \end{tabular} & \begin{tabular}{c} 28.93 \\ {\footnotesize (0.64)} \end{tabular} & \begin{tabular}{c} 26.37 \\ {\footnotesize (0.66)} \end{tabular} & \begin{tabular}{c} 30.75 \\ {\footnotesize (0.40)} \end{tabular} & \begin{tabular}{c} 34.29 \\ {\footnotesize (0.93)} \end{tabular} & \begin{tabular}{c} 38.64 \\ {\footnotesize (1.29)} \end{tabular} & \begin{tabular}{c} 45.18 \\ {\footnotesize (1.39)} \end{tabular} & \begin{tabular}{c} 49.92 \\ {\footnotesize (1.28)} \end{tabular} \\
+\hline
+GroupDRO & \begin{tabular}{c} 35.32 \\ {\footnotesize (0.88)} \end{tabular} & \begin{tabular}{c} 34.64 \\ {\footnotesize (0.99)} \end{tabular} & \begin{tabular}{c} 30.24 \\ {\footnotesize (1.01)} \end{tabular} & \begin{tabular}{c} 37.49 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 47.11 \\ {\footnotesize (0.59)} \end{tabular} & \begin{tabular}{c} 54.56 \\ {\footnotesize (0.66)} \end{tabular} & \begin{tabular}{c} 56.11 \\ {\footnotesize (0.60)} \end{tabular} & \begin{tabular}{c} 61.47 \\ {\footnotesize (0.93)} \end{tabular} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}
+  \setlength{\tabcolsep}{3.9pt}
+  \caption{Complete results on \texttt{MultiNLI}. Reported numbers are average worst-group test accuracies, along with their standard deviation. All in-context learners were trained on \texttt{MultiNLI} itself.
+  }
+  \label{tab:multinli-results}
+  \centering
+  \begin{tabular}{lccccccccccc}
+    \toprule
+Method / Context size & 2 & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 512\\
+\midrule
+Naive & \begin{tabular}{c} 84.15 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 84.58 \\ {\footnotesize (0.37)} \end{tabular} & \begin{tabular}{c} 84.74 \\ {\footnotesize (0.37)} \end{tabular} & \begin{tabular}{c} 84.13 \\ {\footnotesize (0.45)} \end{tabular} & \begin{tabular}{c} 83.92 \\ {\footnotesize (0.25)} \end{tabular} & \begin{tabular}{c} 85.20 \\ {\footnotesize (0.24)} \end{tabular} & \begin{tabular}{c} 84.38 \\ {\footnotesize (0.32)} \end{tabular} & \begin{tabular}{c} 84.30 \\ {\footnotesize (0.33)} \end{tabular} & \begin{tabular}{c} 84.05 \\ {\footnotesize (0.39)} \end{tabular} \\
+\hline
+Naive + P & \begin{tabular}{c} 85.30 \\ {\footnotesize (1.58)} \end{tabular} & \begin{tabular}{c} 87.29 \\ {\footnotesize (0.95)} \end{tabular} & \begin{tabular}{c} 87.43 \\ {\footnotesize (1.05)} \end{tabular} & \begin{tabular}{c} 87.56 \\ {\footnotesize (0.77)} \end{tabular} & \begin{tabular}{c} 87.50 \\ {\footnotesize (0.57)} \end{tabular} & \begin{tabular}{c} 88.05 \\ {\footnotesize (0.38)} \end{tabular} & \begin{tabular}{c} 87.35 \\ {\footnotesize (0.27)} \end{tabular} & \begin{tabular}{c} 87.99 \\ {\footnotesize (0.20)} \end{tabular} & \begin{tabular}{c} 87.54 \\ {\footnotesize (0.34)} \end{tabular} \\
+\hline
+Proposed & \begin{tabular}{c} 86.62 \\ {\footnotesize (0.65)} \end{tabular} & \begin{tabular}{c} 86.02 \\ {\footnotesize (0.33)} \end{tabular} & \begin{tabular}{c} 87.45 \\ {\footnotesize (0.58)} \end{tabular} & \begin{tabular}{c} 87.54 \\ {\footnotesize (0.42)} \end{tabular} & \begin{tabular}{c} 86.99 \\ {\footnotesize (0.26)} \end{tabular} & \begin{tabular}{c} 86.51 \\ {\footnotesize (0.27)} \end{tabular} & \begin{tabular}{c} 86.11 \\ {\footnotesize (0.29)} \end{tabular} & \begin{tabular}{c} 87.35 \\ {\footnotesize (0.19)} \end{tabular} & \begin{tabular}{c} 86.89 \\ {\footnotesize (0.30)} \end{tabular} \\
+\hline
+Proposed + P & \begin{tabular}{c} 85.84 \\ {\footnotesize (1.12)} \end{tabular} & \begin{tabular}{c} 87.22 \\ {\footnotesize (0.55)} \end{tabular} & \begin{tabular}{c} 87.43 \\ {\footnotesize (0.48)} \end{tabular} & \begin{tabular}{c} 87.75 \\ {\footnotesize (0.24)} \end{tabular} & \begin{tabular}{c} 87.70 \\ {\footnotesize (0.43)} \end{tabular} & \begin{tabular}{c} 87.86 \\ {\footnotesize (0.62)} \end{tabular} & \begin{tabular}{c} 87.31 \\ {\footnotesize (0.53)} \end{tabular} & \begin{tabular}{c} 87.56 \\ {\footnotesize (0.46)} \end{tabular} & \begin{tabular}{c} 87.73 \\ {\footnotesize (0.30)} \end{tabular} \\
+\hline
+Proposed + G & \begin{tabular}{c} 87.15 \\ {\footnotesize (0.82)} \end{tabular} & \begin{tabular}{c} 86.23 \\ {\footnotesize (0.65)} \end{tabular} & \begin{tabular}{c} 87.23 \\ {\footnotesize (0.42)} \end{tabular} & \begin{tabular}{c} 87.37 \\ {\footnotesize (0.35)} \end{tabular} & \begin{tabular}{c} 87.02 \\ {\footnotesize (0.27)} \end{tabular} & \begin{tabular}{c} 86.51 \\ {\footnotesize (0.58)} \end{tabular} & \begin{tabular}{c} 86.47 \\ {\footnotesize (0.49)} \end{tabular} & \begin{tabular}{c} 87.69 \\ {\footnotesize (0.51)} \end{tabular} & \begin{tabular}{c} 87.50 \\ {\footnotesize (0.55)} \end{tabular} \\
+\hline
+Proposed + G + P & \begin{tabular}{c} 85.41 \\ {\footnotesize (1.38)} \end{tabular} & \begin{tabular}{c} 87.32 \\ {\footnotesize (0.76)} \end{tabular} & \begin{tabular}{c} 87.57 \\ {\footnotesize (0.34)} \end{tabular} & \begin{tabular}{c} 87.81 \\ {\footnotesize (0.56)} \end{tabular} & \begin{tabular}{c} 87.74 \\ {\footnotesize (0.50)} \end{tabular} & \begin{tabular}{c} 87.97 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 87.56 \\ {\footnotesize (0.27)} \end{tabular} & \begin{tabular}{c} 87.78 \\ {\footnotesize (0.31)} \end{tabular} & \begin{tabular}{c} 87.68 \\ {\footnotesize (0.12)} \end{tabular} \\
+\hline
+1-NN & \begin{tabular}{c} 64.49 \\ {\footnotesize (0.90)} \end{tabular} & \begin{tabular}{c} 82.41 \\ {\footnotesize (0.81)} \end{tabular} & \begin{tabular}{c} 85.84 \\ {\footnotesize (0.84)} \end{tabular} & \begin{tabular}{c} 86.39 \\ {\footnotesize (0.76)} \end{tabular} & \begin{tabular}{c} 86.01 \\ {\footnotesize (0.40)} \end{tabular} & \begin{tabular}{c} 86.04 \\ {\footnotesize (0.93)} \end{tabular} & \begin{tabular}{c} 86.44 \\ {\footnotesize (0.81)} \end{tabular} & \begin{tabular}{c} 85.90 \\ {\footnotesize (0.43)} \end{tabular} & \begin{tabular}{c} 86.53 \\ {\footnotesize (0.29)} \end{tabular} \\
+\hline
+ERM & \begin{tabular}{c} 76.40 \\ {\footnotesize (0.65)} \end{tabular} & \begin{tabular}{c} 81.71 \\ {\footnotesize (0.58)} \end{tabular} & \begin{tabular}{c} 85.10 \\ {\footnotesize (1.13)} \end{tabular} & \begin{tabular}{c} 86.82 \\ {\footnotesize (0.54)} \end{tabular} & \begin{tabular}{c} 86.76 \\ {\footnotesize (0.54)} \end{tabular} & \begin{tabular}{c} 87.30 \\ {\footnotesize (0.78)} \end{tabular} & \begin{tabular}{c} 87.04 \\ {\footnotesize (0.55)} \end{tabular} & \begin{tabular}{c} 87.10 \\ {\footnotesize (0.48)} \end{tabular} & \begin{tabular}{c} 87.55 \\ {\footnotesize (0.41)} \end{tabular} \\
+\hline
+GroupDRO & \begin{tabular}{c} 76.54 \\ {\footnotesize (0.42)} \end{tabular} & \begin{tabular}{c} 81.56 \\ {\footnotesize (0.75)} \end{tabular} & \begin{tabular}{c} 85.45 \\ {\footnotesize (1.10)} \end{tabular} & \begin{tabular}{c} 86.75 \\ {\footnotesize (0.47)} \end{tabular} & \begin{tabular}{c} 86.55 \\ {\footnotesize (0.30)} \end{tabular} & \begin{tabular}{c} 87.16 \\ {\footnotesize (0.55)} \end{tabular} & \begin{tabular}{c} 87.14 \\ {\footnotesize (0.37)} \end{tabular} & \begin{tabular}{c} 87.10 \\ {\footnotesize (0.14)} \end{tabular} & \begin{tabular}{c} 87.23 \\ {\footnotesize (0.49)} \end{tabular} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
