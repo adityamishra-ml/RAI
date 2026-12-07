@@ -590,7 +590,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
 def main():
     ap = argparse.ArgumentParser(description="LLM-assisted, quote-verified compute.json extraction.")
     ap.add_argument("dataset", help="dataset directory: <arxiv_id>/input.tex per paper, output.csv in its root")
-    ap.add_argument("--csv", default=None, help="training-time CSV (default: <dataset>/output.csv)")
+    ap.add_argument("--csv", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex/output.csv", help="training-time CSV (default: <dataset>/output.csv)")
     ap.add_argument("--orig-dir", default="/home/aditya.m11/tcs/p1_rai/code/arxiv_papers", help="unredacted papers: <dir>/<id>.tex or <dir>/<id>/*.tex")
     ap.add_argument("--model", default=MODEL, help="primary extractor (check the exact model id)")
     ap.add_argument("--model2", default=MODEL2, help="optional second extractor for cross-checking")
