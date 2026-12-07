@@ -41,7 +41,9 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perturb import GPU_RE, canon_gpu, variants                      # noqa: E402
@@ -590,7 +592,7 @@ def build_entry(row, pid, red, orig, ex, ex2, args, truncated):
 def main():
     ap = argparse.ArgumentParser(description="LLM-assisted, quote-verified compute.json extraction.")
     ap.add_argument("dataset", help="dataset directory: <arxiv_id>/input.tex per paper, output.csv in its root")
-    ap.add_argument("--csv", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex/output.csv", help="training-time CSV (default: <dataset>/output.csv)")
+    ap.add_argument("--csv", default=None, help="training-time CSV (default: <dataset>/output.csv)")
     ap.add_argument("--orig-dir", default="/home/aditya.m11/tcs/p1_rai/code/arxiv_papers", help="unredacted papers: <dir>/<id>.tex or <dir>/<id>/*.tex")
     ap.add_argument("--model", default=MODEL, help="primary extractor (check the exact model id)")
     ap.add_argument("--model2", default=MODEL2, help="optional second extractor for cross-checking")
@@ -605,6 +607,8 @@ def main():
     ap.add_argument("--force", action="store_true", help="also overwrite entries marked 'reviewed'")
     ap.add_argument("--out-name", default="compute.json", help="file name per paper (e.g. compute_llm.json to compare)")
     ap.add_argument("--gt", default=None, help="also write one combined json for perturb.py --gt")
+    ap.add_argument("--n-workers", type=int, default=8,
+                    help="papers processed in parallel (threads, API calls overlap); 1 = sequential as before")
     args = ap.parse_args()
     if args.model2 and args.model2 == args.model:
         sys.exit(f"--model2 equals --model ({args.model}): the cross-check would compare the model with itself. "
@@ -619,14 +623,16 @@ def main():
     only = {s.strip() for s in args.only.split(",") if s.strip()}
 
     _client = []
+    _client_lock = threading.Lock()          # workers share one client; create it only once
 
     def get_client():
-        if not _client:
-            if not API_KEY:
-                raise RuntimeError("no API key: set GPT_API_KEY or AZURE_API_KEY in the environment")
-            from openai import AzureOpenAI
-            _client.append(AzureOpenAI(api_key=API_KEY, azure_endpoint=BASE_URL, api_version=API_VERSION))
-        return _client[0]
+        with _client_lock:
+            if not _client:
+                if not API_KEY:
+                    raise RuntimeError("no API key: set GPT_API_KEY or AZURE_API_KEY in the environment")
+                from openai import AzureOpenAI
+                _client.append(AzureOpenAI(api_key=API_KEY, azure_endpoint=BASE_URL, api_version=API_VERSION))
+            return _client[0]
 
     rows = read_csv(csv_path)
     no_id = [r.get("title", "?")[:60] for r in rows if not r.get("arxiv_id", "").strip()]
@@ -659,6 +665,8 @@ def main():
             print(f"  [{n_seen[0]}/{total}] {pid}: {msg}   (elapsed {el / 60:.1f} min, ~{left / 60:.1f} min left)",
                   flush=True)
 
+    # ---- which papers to process (same --only / --limit / folder rules as before), in CSV order ----
+    jobs = []                                    # (position, row, pid)
     for row in rows:
         pid = row.get("arxiv_id", "").strip()
         if not pid or (only and pid not in only):
@@ -671,6 +679,11 @@ def main():
             step(pid, "no folder")
             continue
         done += 1
+        jobs.append((len(jobs), row, pid))
+
+    def process_one(row, pid):
+        """One paper (the former loop body). Touches no shared state; the main thread records the result."""
+        pdir = os.path.join(root, pid)
         out = os.path.join(pdir, args.out_name)
         old = {}
         if os.path.isfile(out):
@@ -680,14 +693,13 @@ def main():
             except ValueError:
                 pass
         if (old.get("status") == "reviewed" or old.get("manual")) and not args.force:   # never overwrite a human decision
-            gt[pid] = old
-            stats["reviewed (kept)"] = stats.get("reviewed (kept)", 0) + 1
-            step(pid, "reviewed (kept)")
-            continue
+            return {"kind": "kept", "entry": old}
 
+        cached = False
         if too_old(pid, args.cutoff):
             entry = {"paper_id": pid, "title": row.get("title", ""), "status": "excluded",
                      "review_reasons": [f"arXiv id {pid} is older than the cutoff {args.cutoff}"]}
+            usage = []
         else:
             red_p = os.path.join(pdir, "input.tex")
             red = read_text(red_p) if os.path.isfile(red_p) else ""
@@ -699,35 +711,71 @@ def main():
                               "redacted: compute details are masked as [REDACTED]")
             if args.dry_run:
                 n_tok = (len(SYSTEM) + len(user)) // 4
-                tokens["input"] += n_tok * (2 if args.model2 else 1)
-                log(f"  {pid}: ~{n_tok:,} input tokens ({'unredacted' if orig else 'REDACTED only'})")
-                step(pid, "dry run")
-                continue
+                return {"kind": "dry", "n_tok": n_tok,
+                        "log": f"  {pid}: ~{n_tok:,} input tokens ({'unredacted' if orig else 'REDACTED only'})"}
             try:
                 ex, u, cached = extract(get_client, args.model, user, pdir, args)
                 ex2 = None
                 if args.model2:
                     ex2, u2, _ = extract(get_client, args.model2, user, pdir, args)
                     u = [u, u2]
-                for uu in (u if isinstance(u, list) else [u]):
-                    if uu and not cached:
-                        tokens["input"] += uu.get("input_tokens", 0)
-                        tokens["output"] += uu.get("output_tokens", 0)
+                usage = [uu for uu in (u if isinstance(u, list) else [u]) if uu and not cached]
                 entry = build_entry(row, pid, red, orig, ex, ex2, args, truncated)
                 if pid in dup:
                     entry["status"] = "review"
                     entry.setdefault("review_reasons", []).insert(
                         0, f"arxiv_id {pid} appears in {id_count[pid]} CSV rows (different papers?) -- fix the CSV")
             except Exception as e:
-                log(f"  {pid}: FAILED ({e})")
-                stats["failed"] = stats.get("failed", 0) + 1
-                step(pid, "FAILED")
-                continue
+                return {"kind": "failed", "log": f"  {pid}: FAILED ({e})"}
         with open(out, "w", encoding="utf-8") as f:
             json.dump(entry, f, indent=1, ensure_ascii=False)
-        gt[pid] = entry
-        stats[entry["status"]] = stats.get(entry["status"], 0) + 1
-        step(pid, entry["status"] + ("" if entry["status"] == "excluded" else " (cached)" if cached else " (API)"))
+        return {"kind": "entry", "entry": entry, "usage": usage,
+                "msg": entry["status"] + ("" if entry["status"] == "excluded" else " (cached)" if cached else " (API)")}
+
+    results = {}
+
+    def record(i, pid, res):
+        """Main thread only: logs, progress, stats and token counts."""
+        results[i] = (pid, res)
+        if res.get("log"):
+            log(res["log"])
+        if res["kind"] == "kept":
+            stats["reviewed (kept)"] = stats.get("reviewed (kept)", 0) + 1
+            step(pid, "reviewed (kept)")
+        elif res["kind"] == "dry":
+            tokens["input"] += res["n_tok"] * (2 if args.model2 else 1)
+            step(pid, "dry run")
+        elif res["kind"] == "failed":
+            stats["failed"] = stats.get("failed", 0) + 1
+            step(pid, "FAILED")
+        else:
+            for uu in res["usage"]:
+                tokens["input"] += uu.get("input_tokens", 0)
+                tokens["output"] += uu.get("output_tokens", 0)
+            stats[res["entry"]["status"]] = stats.get(res["entry"]["status"], 0) + 1
+            step(pid, res["msg"])
+
+    if args.n_workers <= 1:
+        for i, row, pid in jobs:
+            record(i, pid, process_one(row, pid))
+    else:
+        # rows sharing an arxiv_id write the same folder: they stay together, in CSV order, in one worker
+        groups = {}
+        for job in jobs:
+            groups.setdefault(job[2], []).append(job)
+
+        def process_group(items):
+            return [(i, pid, process_one(row, pid)) for i, row, pid in items]
+
+        with ThreadPoolExecutor(max_workers=args.n_workers) as pool:
+            for fut in as_completed([pool.submit(process_group, items) for items in groups.values()]):
+                for i, pid, res in fut.result():
+                    record(i, pid, res)
+
+    for i in sorted(results):                    # gt in CSV order, exactly as the sequential loop built it
+        pid, res = results[i]
+        if res["kind"] in ("kept", "entry"):
+            gt[pid] = res["entry"]
 
     if bar:
         bar.close()
