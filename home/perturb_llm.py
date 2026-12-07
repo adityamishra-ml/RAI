@@ -59,10 +59,11 @@ norm, numbers, has_num = GTX.norm, GTX.numbers, GTX.has_num
 try:
     API_KEY, BASE_URL, API_VERSION, DEFAULT_MODEL = GTX.API_KEY, GTX.BASE_URL, GTX.API_VERSION, GTX.MODEL
 except AttributeError:
-    API_KEY = os.environ.get("GPT_API_KEY") or os.environ.get("AZURE_API_KEY") or ""
-    BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", ""))
+    API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
+    BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
     API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
-    DEFAULT_MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
+    MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
+
 
 PROMPT_VERSION = "1"      # the knob prompt text is part of the cache key itself
 USABLE = P.USABLE
