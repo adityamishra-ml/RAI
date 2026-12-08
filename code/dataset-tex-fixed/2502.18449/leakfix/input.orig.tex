@@ -1,0 +1,473 @@
+% paper_id: 2502.18449
+% compute information is masked as [REDACTED]
+\title{{SWE-RL}\xspace: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution}
+
+\begin{abstract}
+While DeepSeek\xspace-R1 and other follow-up work primarily focus on applying RL to competitive coding and math problems,
+this paper introduces {SWE-RL}\xspace, the first approach to scale RL-based LLM reasoning for real-world software engineering.
+
+Trained on top of Llama\xspace~3, our resulting reasoning model, \ours[70], achieves a \textbf{41.0\xspace{\%}} solve rate on SWE-bench~Verified\xspace---a human-verified collection of real-world GitHub issues.
+To our knowledge, this is the best performance reported for medium-sized (<100B) LLMs to date, even comparable to leading proprietary LLMs like GPT\xspace{-4o}.
+
+For example, it shows improved results on five out-of-domain tasks, namely, function coding, library use, code reasoning, mathematics, and general language understanding, whereas a supervised-finetuning baseline even leads to performance degradation on average.
+
+\end{abstract}
+
+\begin{figure}
+\caption{\textbf{Overview of {SWE-RL}\xspace.}
+We create a seed RL dataset from GitHub PRs, including issue descriptions, code context, and oracle patches. A policy LLM generates code edits via reasoning. Rewards are based on the similarity to oracle patches, with penalties for formatting errors. We optimize the policy using GRPO\xspace.
+}
+\end{figure}
+
+\section{Introduction}
+\label{section:intro}
+
+The application of large language models (LLMs) to software engineering (SE) tasks has received significant attention, with researchers exploring their potential to automate various complex SE tasks,
+such as library-level and complex code generation~\citep{bigcodebench,commit0},
+real-world bug/issue resolution~\citep{alpharepair, swebench,swebenchm},
+and software testing~\citep{titanfuzz, testgeneval}.
+Among these tasks, SWE-bench\xspace~\citep{swebench}---a benchmark for solving real-world software issues---has emerged as a focal point of research efforts, and researchers have proposed various agentic~\citep{sweagent,openhands,aider} and pipeline-based~\citep{agentless,moatless,autocoderover} methods to push LLMs' real-world issue solving capability.
+However, most current techniques rely on powerful proprietary LLMs like GPT\xspace{-4o}~\citep{gpt4o} or Claude-3.5-Sonnet\xspace~\citep{claude35}, where advancements are driven more by enhanced prompting strategies than by improvements in the underlying LLM.
+
+While in coding, existing RL research typically utilizes execution feedback~\citep{deepseekr1,rlef} as the reward signal and is limited to competitive programming tasks~\citep{codecontests,lcb}, where code is self-contained and easily executable.
+
+Meanwhile, previous research~\citep{swegpt,swegym,swefixer} relied on proprietary teacher models and focused primarily on supervised fine-tuning (SFT), which, as we show in the paper, is less effective and less generalizable.
+
+As shown in \Cref{fig:overview}, we begin by curating a comprehensive dataset of GitHub\xspace pull requests (PRs), which is then transformed into the seed dataset for RL.
+
+Applying {SWE-RL}\xspace to Llama\xspace-3.3-70B-Instruct~\citep{llama31}, our model \ours[70] solves \textbf{41.0\xspace{\%}} of the issues in SWE-bench~Verified\xspace~\citep{swebverified}, a human-verified subset of SWE-bench\xspace, with {Agentless~Mini}\xspace, our pipeline-based scaffold built upon Agentless\xspace~\citep{agentless}, featuring simplifications to match our RL process and enhancements for scaling.
+This performance is comparable to leading proprietary LLMs like GPT\xspace{-4o}~\citep{gpt4o} and state-of-the-art among medium-sized LLMs with less than 100B total parameters.
+Our ablation studies demonstrate that \ours[70] significantly outperforms its Llama\xspace baseline. Additionally, we developed a competitive supervised fine-tuning (SFT) model from Llama\xspace-3.3-70B-Instruct using synthetic data generated in the Magicoder\xspace~\citep{magicoder} style to enhance the chain-of-thought~\citep{cot} process, employing the same seed as {SWE-RL}\xspace.
+
+In these OOD tasks, \ours[70] even outperforms Llama\xspace-3.3-70B-Instruct, whereas the SFT model results in decreased performance.
+
+\begin{itemize}
+
+\item We develop \ours[70], trained with {SWE-RL}\xspace on Llama\xspace-3.3-70B-Instruct. It achieves \textbf{41.0\xspace{\%}} on SWE-bench~Verified\xspace, the best performance among medium-sized language models (<100B) and even comparable to leading proprietary models like GPT\xspace{-4o}.
+
+\end{itemize}
+
+\section{{SWE-RL}\xspace}
+\label{section:approach}
+
+To prepare the initial dataset for RL, we extract 273k high-quality PR seeds from the raw PR dataset we collected from GitHub.
+These seeds are selected based on specific heuristics. For example, a PR instance should include at least one linked issue, the issue should describe a bug-fixing request, and the code changes should involve programming files.
+For each seed, we extract the issue descriptions and code context, including all changed files and some relevant but unchanged files.
+These are converted to input prompts for the policy LLM.
+We also take the oracle patch from each seed, which will be used for reward calculation.
+More details are explained in \Cref{sec:apd:raw-data}.
+
+\subsection{Reward modeling}
+\begin{figure}
+\caption{\textbf{Prompt template used to train \ours with {SWE-RL}\xspace.}
+Given an issue description and the corresponding code context, the policy LLM needs to generate search/replace edits~\citep{agentless} to fix this issue through reasoning.
+This is the only subtask we incorporate in the RL training.
+During inference, the LLM can generalize to tasks outside the training domain (e.g, file-level localization and test generation).
+For conciseness, we exclude certain prompt details, with the complete prompt template available in \Cref{sec:apd:fullprompt}.}
+\end{figure}
+
+{
+
+We bootstrap the policy LLM with the prompt template shown in \Cref{fig:prompt}.
+Assuming that the LLM has generated a rollout $o$ given an issue and its code context,
+the reward function is defined as follows:
+\begin{equation}
+\mathcal R(o) = \begin{cases}
+    -1, & \text{if}\ o\ \text{has wrong format},\\
+    \mathit{compare}(\mathsf{patch_{pred}}, \mathsf{patch_{gt}}), & \text{otherwise}.
+\end{cases}
+\label{eq:reward}
+\end{equation}
+Here, $\mathsf{patch_{pred}}$ is the patch extracted from the LLM generation $o$ if it is correctly formatted, and $\mathsf{patch_{gt}}$ means the oracle patch for this issue.
+
+In the implementation, we use Python's \texttt{difflib.SequenceMatcher} as the $\mathit{compare}$ function, which returns a floating point between 0 and 1 indicating the sequence similarity, and adopt Group Relative Policy Optimization\xspace (GRPO\xspace)~\citep{deepseekmath} for policy optimization.
+
+Given a seed RL dataset $\mathcal D_\mathsf{seed}$ where each item contains
+(1) $\mathsf{issue}$, the issue description,
+(2) $\mathsf{ctx}$, the code context required to solve this issue, including both files to repair and relevant files not intended for editing,
+and (3) $\mathsf{patch_{gt}}$, which is the oracle patch.
+The input prompt for each data item is formed by instantiating the prompt template in \Cref{fig:prompt} with the issue description and code context, which we denote as $q = \mathsf{form\mbox{-}prompt}(\mathsf{issue}, \mathsf{ctx})$.
+The policy LLM $\mathit{\pi_{\theta}}$ tries to solve the issue by generating code changes through reasoning, and produces multiple outputs $o_i$ for each input prompt $q$ given the group size $G$.
+Then, the policy LLM aims to maximize the following GRPO\xspace objective:
+\begin{equation}
+\small
+\label{eq:grpo}
+\begin{gathered}
+\mathcal J(\theta) =
+    {\mathbb E}\left[
+         \frac1G\sum_{i=1}^G\left(
+             \min\left(\frac {\mathit{\pi_{\theta}}(o_i \mid q)} {\mathit{\pi_{\theta_{\mathrm{old}}}}(o_i \mid q)} A_i, \mathrm{clip}\left(\frac {\mathit{\pi_{\theta}}(o_i \mid q)} {\mathit{\pi_{\theta_{\mathrm{old}}}}(o_i \mid q)}, 1-\epsilon, 1 + \epsilon\right)A_i\right)
+             - \betaD_{\mathrm{KL}}(\mathit{\pi_{\theta}}\,\|\,\mathit{\pi_{\mathrm{ref}}})
+         \right)
+    \right],\\
+    \text{where }(\mathsf{issue}, \mathsf{ctx}, \mathsf{patch_{gt}})\sim\mathcal D_\mathsf{seed}\text{, }
+    q = \mathsf{form\mbox{-}prompt}(\mathsf{issue}, \mathsf{ctx})
+    \text{, and }\{o_i\}_{i=1}^G \sim \mathit{\pi_{\theta_{\mathrm{old}}}}(\cdot \mid q).
+\end{gathered}
+\end{equation}
+$\epsilon$ and $\beta$ are hyperparameters, and $\mathit{\pi_{\theta_{\mathrm{old}}}}$ and $\mathit{\pi_{\mathrm{ref}}}$ are the old and reference policy.
+The rewards $r_i = \mathcal{R}(o_i)$ and advantages $A_i = \frac{r_i - \operatorname{mean}(r_1, \ldots, r_G)}{\operatorname{std}(r_1, \ldots, r_G)}$ are calculated using the normalized rewards within each group following GRPO\xspace. $D_{\mathrm{KL}}$ denotes the estimated KL-divergence~\citep{klapprox}.
+
+Our training approach conditions the model on the complete context of each file, implicitly forcing it to identify detailed fault locations before generating repair edits. This process inherently teaches the model both bug diagnosis and repair generation.
+However, during the evaluation on SWE-bench\xspace, {Agentless~Mini}\xspace requires capabilities beyond generating repair edits, such as file-level fault localization, reproduction test generation, and regression test selection.
+Remarkably, even without explicit training on these subtasks, \ours can generalize to them through the RL process.
+
+\subsection{Aha moments and generalized reasoning capabilities}
+\begin{figure}
+\caption{\textbf{Reasoning skills emerged from \ours[70] following the application of {SWE-RL}\xspace.}
+RL helps the model develop reasoning skills like self-reflection, exploring alternatives, and divide-and-conquer strategies, for both in-domain (e.g., issue-solving) and out-of-domain tasks (e.g., function implementation and mathematics).
+}
+\end{figure}
+
+\textbf{``Aha moments'' on software engineering.}
+With the application of {SWE-RL}\xspace, we observe ``aha moments''~\citep{deepseekr1} where \ours exhibits emergent reasoning skills.
+To our knowledge, this is the first study demonstrating the existence of such aha moments in the realm of real-world software engineering tasks, confirming the findings of DeepSeek\xspace-R1~\citep{deepseekr1}, which mainly focuses on competition coding and math.
+As shown in \Cref{fig:case}, through RL, \ours[70] can allocate more thinking time to reflect on its initial assumptions during the issue-solving process.
+This behavior emerges naturally from the model's interaction with RL, rather than being explicitly programmed.
+
+\textbf{General reasoning capabilities.}
+Surprisingly, we have identified additional aha moments where \ours acquires general reasoning abilities that are transferrable to various out-of-domain tasks, such as function-level code generation and mathematics, although RL is applied exclusively to software issue solving.
+\Cref{fig:case} demonstrates that \ours is capable of reasoning through self-reflection, exploring alternative approaches, and solving complex problems by breaking them down into smaller subtasks.
+In \Cref{subsec:generalizability}, we demonstrate that \ours improves over even more out-of-domain tasks, including library use, code reasoning, and general language understanding.
+
+\section{Evaluation}
+\label{section:evaluation}
+
+\subsection{Experimental setup}
+\label{subsec:setup}
+
+\textbf{Training configs.}
+\ours[70] is trained on top of Llama\xspace-3.3-70B-Instruct~\citep{llama31} using {SWE-RL}\xspace for 1,600 steps with a 16k context window.
+We use a global batch size of 512, sampling 16 rollouts from each of the 32 problems in every batch.
+For every global step, a single optimization step is performed using Adam~\citep{adam}.
+We train our models on [REDACTED]; a training run takes approximately 32 wall-time hours.
+
+\textbf{Scaffolding.}
+We have developed {Agentless~Mini}\xspace on top of Agentless\xspace~\citep{agentless} as the underlying scaffold.
+Different from Agentless\xspace's multi-step localization, {Agentless~Mini}\xspace focuses solely on file-level localization, delegating detailed reasoning to the repair step by providing the entire file contents in the input.
+This enables \ours to do more reasoning during {SWE-RL}\xspace and simplifies the RL process to focus on only one issue-solving task.
+Despite this simplification, \ours can still seamlessly complete other pipeline steps, benefiting from out-of-domain generalization through RL.
+Furthermore, while Agentless\xspace only employs one reproduction test per issue for reranking, {Agentless~Mini}\xspace can use multiple reproduction tests, which has proven effective in our scaling analysis (\Cref{subsec:scaling}).
+More details about {Agentless~Mini}\xspace can be found in \Cref{sec:apd:agentlessmini}.
+
+\textbf{Evaluation setup.}
+We conduct evaluation on SWE-bench~Verified\xspace~\citep{swebverified}, a subset of SWE-bench\xspace with 500 human-verified problems that can more reliably evaluate AI models' capability in solving real-world software issues.
+In the main evaluation (\Cref{subsec:maineval}), we generate 500 patches for each problem using a 1.0 temperature, and use the top 30 reproduction tests for execution and reranking.
+Ultimately, only the highest-ranked patch for each issue will be submitted for SWE-bench\xspace evaluation to calculate the pass@1 score.
+
+\textbf{SFT baseline.}
+To understand the advantages of {SWE-RL}\xspace, we also trained an SFT baseline, named \oursft[70], for experiments in \Cref{subsec:ablate-baseline}, \Cref{subsec:scaling}, and \Cref{subsec:generalizability}.
+It is trained on top of Llama\xspace-3.3-70B-Instruct~\citep{llama31} using a mixture of
+synthetic code editing data, Llama\xspace~3~\citep{llama31} coding SFT data, and Llama\xspace~3 general SFT data.
+The synthetic data is generated using an approach inspired by Magicoder\xspace~\citep{magicoder}, where high-quality PR data serves as the seeds for creating chain-of-thoughts and subsequent editing, as well as serving as the oracle for filtering. Llama\xspace-3.3-70B-Instruct is employed for this generation process.
+In contrast to our RL model, which only requires a seed PR dataset to trigger the RL loop, the SFT baseline needs synthetic data generation for chain-of-thoughts and additional data mix to ensure the dataset diversity and model generalizability.
+More details are explained in \Cref{sec:apd:posttraining}.
+
+\subsection{Main results}
+
+Additionally, all other open-source baselines we compare, such as Lingma-SWE-GPT\xspace~\citep{swegpt}, SWE-Gym\xspace~\citep{swegym}, and SWE-Fixer\xspace~\citep{swefixer}, include distilled outputs from GPT\xspace{-4o} or Claude-3.5-Sonnet\xspace in the training data.
+
+\ours also sets a new record for Llama\xspace-based methods on SWE-bench\xspace.
+
+\subsection{Baseline comparison}
+\label{subsec:ablate-baseline}
+
+\begin{table}[htb!]
+\caption{Baseline comparison on SWE-bench~Verified\xspace.
+In this experiment, we compare the repair-only performance of baseline LLMs by providing oracle localized files in the input context, without doing test generation and execution.
+We use greedy decoding by default, but for Llama\xspace-3.3-70B-Instruct, we include a 20-sample majority voting result at a temperature of 0.6 to improve formatting accuracy.
+}
+\centering
+\begin{booktabs}{
+    colspec={llrr},
+}
+\toprule
+Model & Setting & Correct format & Repair performance (oracle) \\
+\midrule
+Llama\xspace-3.3-70B-Instruct & Greedy decoding & 12.2\% & 5.4 \\
+Llama\xspace-3.3-70B-Instruct & Majority voting & 44.6\% & 16.6 \\
+{\oursft[70]} & Greedy decoding & \textbf{96.2\%} & 29.6 \\
+\textbf{\ours[70]} & \textbf{Greedy decoding} & 95.6\% & \textbf{34.8} \\
+\bottomrule
+\end{booktabs}
+\label{tab:ablate-baseline}
+\end{table}
+
+To understand how much {SWE-RL}\xspace improves LLMs in solving sofware issues, we compare \ours with the corresponding Llama\xspace-3 and SFT baseline in \Cref{tab:ablate-baseline}, using {Agentless~Mini}\xspace as the underlying scaffold.
+In this experiment, we also evaluate on SWE-bench~Verified\xspace but focus on the models' repair ability.
+To achieve this, we provide oracle files in the context and let the model generate a single repair edit using greedy decoding, without incorporating additional pipeline steps such as localization and test generation.
+The table reveals that the base Llama\xspace-3.3 model struggles to produce correctly formatted code edits, even when using a 20-sample majority voting approach, where outputs with incorrect formats are pre-filtered.
+With SFT, most code edits generated by the language model are correctly formatted, and the repair performance shows significant improvement.
+However, \ours[70] demonstrates even greater enhancement in repair capabilities, although its format accuracy is slightly lower than that of the SFT version.
+This indicates that {SWE-RL}\xspace aids the LLM in better reasoning about issue solving and code editing.
+
+\subsection{Scaling analysis with more samples}
+\label{subsec:scaling}
+{Agentless~Mini}\xspace supports scaling both the number of repair samples and the number of generated reproduction tests.
+The difference in the number of samples may affect the reranking accuracy.
+In this section, we evaluate how the final pass@1 performance on SWE-bench~Verified\xspace scales with the two factors.
+
+\begin{figure}
+\caption{\textbf{Scaling analysis with more repair samples and more reproduction tests.}
+The figure on the left illustrates the resolve rate on SWE-bench~Verified\xspace in relation to the number of repair samples, while maintaining a constant 30 test samples.
+Conversely, the figure on the right depicts the resolution rate as it varies with the number of reproduction test samples, with a fixed 500 repair samples.
+}
+\end{figure}
+
+\Cref{fig:scaling} shows that increasing both the number of repair samples and test samples enhances performance on SWE-bench\xspace.
+Notably, for repair samples, there is a significant score increase from 33.6 to 40.0 when the sample size is expanded from 20 to 160. However, beyond 160 samples, the improvement trend begins to plateau, with scores only rising slightly from 40.0 to 41.0 as the sample size increases to 320 and 500.
+Although the impact of adding more reproduction test samples is less obvious,
+there is still a gradual score improvement from 38.8 to 41.0 as the number of test samples increases up to 20.
+There is no difference between 20 and 30 test samples, suggesting a performance saturation point has been reached.
+
+\subsection{Generalizability of RL}
+\label{subsec:generalizability}
+
+\begin{table}[htb!]
+\centering
+\caption{\textbf{Generalizability of \ours[70] beyond SWE-bench\xspace.}
+This table compares Llama\xspace-3.3-70B-Instruct, the SFT variant, and the RL model on five out-of-domain tasks, highlighting RL improvements and SFT declines.
+All experiments are done in a consistent setting using zero-shot greedy decoding.
+We report the macro average over category accuracy for MMLU\xspace and pass@1 for the others.
+In MATH\xspace, we use simple-evals\xspace's ``\texttt{Answer: ...}'' prompt format~\citep{simpleeval}. However, only the RL model consistently follows the format requirements, so we also report MATH\xspace~(lenient) to relax the constraint to include ``\texttt{\textbackslash boxed{...}}''.
+}
+\small
+\begin{booktabs}{
+    colspec={>{}lrrr},
+    rows = {font=\linespread{1.0}},
+}
+\toprule
+\SetRow{valign=b, abovesep=1pt}
+{\footnotesize Category}\\\textbf{Benchmark} & {Llama\xspace-3.3-70B-Instruct} & \oursft[70] & \textbf{\ours[70]} \\
+\midrule
+\SetRow{valign=b, abovesep=1pt}
+{\footnotesize Function coding}\\\textbf{HumanEval\xspace{+}} & 76.2 & 73.2 & \textbf{79.9} \\
+\midrule
+\SetRow{valign=b, abovesep=1pt}
+{\footnotesize Library use}\\\textbf{BigCodeBench\xspace-Hard (I)} & \textbf{28.4} & 25.7 & \textbf{28.4} \\
+\textbf{BigCodeBench\xspace-Hard (C)} & \textbf{29.1} & 24.3 & \textbf{29.1} \\
+\midrule
+\SetRow{valign=b, abovesep=1pt}
+{\footnotesize Code reasoning}\\\textbf{CRUXEval\xspace-I} & 60.5 & 68.4 & \textbf{71.6} \\
+\textbf{CRUXEval\xspace-O}  & 61.9 & 75.1 & \textbf{75.5} \\
+\midrule
+\SetRow{valign=b, abovesep=1pt}
+{\footnotesize Math}\\\textbf{MATH\xspace~(strict)} & 63.2 & 54.0 & \textbf{73.7}  \\
+\textbf{MATH\xspace~(lenient)} & 70.9 & 71.7 & \textbf{73.7} \\
+\midrule
+\SetRow{valign=b, abovesep=1pt}
+{\footnotesize General}\\\textbf{MMLU\xspace} & 86.49 & 85.26 & \textbf{86.82} \\
+\bottomrule
+\end{booktabs}
+\label{tab:generalizability}
+\end{table}
+
+\ours is only trained with {SWE-RL}\xspace on issue-solving data.
+This raises a natural question whether such domain-specific training harms the performance on other tasks.
+To address this, we conduct an experiment in \Cref{tab:generalizability}, evaluating the LLMs on five out-of-domain benchmarks, i.e.,
+HumanEval\xspace{+}~\citep{codex,liu2023code} for function-level code generation,
+BigCodeBench\xspace~\citep{bigcodebench} for practical code generation with library use,
+CRUXEval\xspace~\citep{cruxeval} for code execution reasoning,
+MATH\xspace~\citep{mathbench} for mathematical reasoning,
+and MMLU\xspace~\citep{mmlu} for general language understanding.
+We also include the SFT baseline, which is finetuned on the same Llama\xspace-3.3-70B-Instruct model using issue-solving data, combined with general coding and dialog data.
+
+From the table, it is evident that \ours[70], trained with RL, outperforms both its base model and the SFT baseline.
+There are notable improvements in CRUXEval\xspace and MATH\xspace, where significant reasoning efforts are required to arrive at the final answer. Through {SWE-RL}\xspace, the model enhances its reasoning skills and dedicates more thinking effort to solving problems compared to other baselines.
+Although trained on a single task, {SWE-RL}\xspace enables the model to generalize its reasoning capabilities across various domains. In contrast, the SFT version, on average, underperforms relative to the original model.
+
+Overall, our results suggest for the first time that reinforcement learning on real-world software data like PRs enables the model to acquire generalized reasoning skills, whereas supervised finetuning steers the language model towards a specific task distribution, leading to performance declines on tasks with lower emphasis, even when a meticulously curated data mix is used.
+
+\paragraph{Statistical significance analysis.}
+While small absolute gains (1-2 percentage points) on HumanEval\xspace or CRUXEval\xspace are, by themselves, unlikely to be statistically significant, we evaluate across multiple benchmarks and aggregate evidence, observing improvements that consistently favor RL. With Eval~Arena~\citep{evalarena}, we indicate that improvements of $>0.8$ percentage points on MMLU, 3 points on CRUXEval\xspace, and $>3$ points on the full MATH\xspace dataset are significant on their own; taken together, these results achieve significance at the $0.05$ level.
+
+\subsection{Reward ablation}
+\label{subsec:reward-ablation}
+
+According to \Cref{eq:reward}, the reward design of {SWE-RL}\xspace allows different instantiations of the $\mathit{compare}$ function.
+Throughout the paper, we adopt the sequence similarity between the predicted and the oracle patch, which is a continuous value from 0 to 1.
+We denote this type of reward as continuous.
+It is natural to compare this continuous reward with a discrete reward, where the
+$\mathit{compare}$ function outputs 1 if the predicted and oracle patches exactly match each other, and 0 otherwise.
+We trained a variant of \ours with the discrete reward function, using the same training setup as in the continuous reward case.
+
+\begin{figure}
+\caption{\textbf{Ablation on {SWE-RL}\xspace's reward functions and their training dynamics.}
+We compare {SWE-RL}\xspace using the default continuous reward function against a discrete reward. Repair (oracle) evaluates the repair-only performance using greedy decoding, with oracle files in the input context.
+}
+\end{figure}
+
+As shown in \Cref{fig:reward-ablation}, while the discrete and continuous reward functions lead to similar format accuracy, the continuous reward is more effective in enhancing the repair performance.
+From the training dynamics, we can see that discrete rewards grow slower than continuous rewards. Additionally, the average discrete reward remains approximately zero upon the completion of training, meaning it struggles to obtain patches exactly matching the oracles.
+This is because real-world patches are highly diverse and often cannot be easily matched. The continuous reward function better captures partial correctness and incremental improvements, allowing the model to learn more nuanced and effective repair strategies.
+
+\appendix
+\section{Raw pull request data curation}
+\label{sec:apd:raw-data}
+
+\begin{figure}
+\caption{\textbf{Overview of {SWE-RL}\xspace's raw pull request data curation process.}
+The collected git clones and GitHub\xspace events are transformed into self-contained PR instances via decontamination, aggregation, relevant files prediction, and filtering.}
+\end{figure}
+
+\Cref{fig:data} provides a high-level overview of our process for curating the raw PR dataset for \ours.
+In the following paragraphs, we detail each step of the curation process.
+During data processing, we exclude all the repositories used by SWE-bench\xspace~\citep{swebench} to prevent data contamination.
+
+\textbf{GitHub events and clones.}
+The goal of this stage is to recover all pull request details that human developers can inspect on GitHub\xspace. To achieve this, we need two sources of information: (1) all events that occur within a PR and (2) the source code of a repo before the changes introduced by the PR are merged.
+We derive all GitHub\xspace~\citep{github} events from GHArchive\xspace~\citep{gharchive}, which contains all activity events data from GitHub\xspace. Our collection includes all GitHub\xspace events from Jan 1, 2015 to Aug 31, 2024.
+
+To obtain source code, since pull requests often occur at different commit stages of a repository, we opt to use \texttt{git clone} to retrieve the entire repository with its commit history, rather than relying on the GitHub\xspace API~\citep{ghapi} to download specific code snapshots.
+Eventually, we successfully cloned and processed 4.6M repositories.
+
+\textbf{PR data aggregation.}
+The collected events and git clones are disparate entities that require further processing before they can be used for training.
+At this stage, we focus on each PR individually and aggregate all pertinent information associated with it. This includes mentioned issues, user discussions, review comments, initial code contents, and subsequent commits and code changes.
+
+First, we keep only merged PRs and gather all related conversational events for each PR, sorting them in chronological order. Next, using the \texttt{base\_commit} and \texttt{head\_commit} hashes of a PR, we retrieve the contents of all modified files indicated by its patch at the merge base of the two commits.
+The reason is that many PRs aim to merge back into the main branch, which may have undergone changes since the PR was created. By considering the merge base as the actual starting point for a developer working on the PR, we can more accurately understand the context of the changes.
+We save all intermediate commits and code changes made between the merge base and the head commit. Additionally, we extract the complete patch representing cumulative changes from start to finish.
+Finally, we scan each aggregated PR to identify patterns that resemble issues, and associate the matched issues with the corresponding PR. In the end, we have 24M aggregated PR instances.
+
+\textbf{Relevant files prediction.}
+Currently, each pull request includes only the code files that have been modified. In our earlier experiments, we noticed that this approach let LLMs learn a bias: the model consistently generated edits for every code file presented and was unable to handle noisy files presented in the context. This issue was also mentioned in the finetuning experiment discussed in the SWE-bench\xspace paper~\citep{swebench}.
+To mitigate this problem, we prompt Llama\xspace-3.1-70B-Instruct~\citep{llama31} to generate a list of relevant but unmodified files given each PR description and the changed files, and include the contents of these files in our final dataset.
+
+\textbf{Data filtering.}
+GitHub\xspace PRs can be quite noisy, so we implemented various filtering strategies to eliminate potentially harmful PRs. In designing these filtering rules, our goal is to maximize the recall of high-quality PRs while permitting a certain level of noise.
+First, we remove the bot-generated PRs whose title, description, or username contains keywords ``[bot]'', ``dependabot'', ``renovate'', ``bump'', or ``automerge''.
+Also, we remove PRs with empty changes or with extremely large number of changes (e.g., in some PRs, the developer uploaded a directory of data files by mistake).
+Additionally, we implemented a more fine-grained set of filters used in CodeLlama\xspace~\citep{codellama} to examine each code change hunk. We then removed any PRs where these filters flagged all code changes. For example, this can exclude PRs with only lock file changes or version updates.
+Finally, this gives us around 11M unique PR instances.
+Before applying reinforcement learning, we select 273k high-quality PRs from these raw PRs, as discussed in \Cref{section:approach}.
+
+\section{{Agentless~Mini}\xspace}
+\label{sec:apd:agentlessmini}
+
+\begin{figure}
+\caption{\textbf{The {Agentless~Mini}\xspace scaffold.} The design emphasizes easy decomposition, parallelization, and scalability.}
+\end{figure}
+
+In addition to a model proficient in code editing, effectively tackling software engineering tasks, such as those found in SWE-bench\xspace~\citep{swebench}, also requires a robust scaffold.
+Agentless\xspace~\citep{agentless} is one of the state-of-the-art scaffolds for SWE-bench\xspace at the time of writing.
+Building upon Agentless\xspace with various simplifications and enhancements, we developed {Agentless~Mini}\xspace, a framework that prioritizes straightforward component decomposition, parallelization, and scalability.
+With {Agentless~Mini}\xspace, each step's inference or execution compute can be independently scaled to enhance SWE-bench\xspace performance.
+In \Cref{fig:agentless-mini}, we present a detailed illustration of {Agentless~Mini}\xspace's working principles. The following paragraphs will elaborate on each step and highlight the differences from Agentless\xspace.
+
+\textbf{Localization and repair.}
+For localization, we employ a prompting-based approach that enables the model to predict relevant file paths based on a given issue and the repository's structure.
+Unlike Agentless\xspace, which involves two additional detailed steps to identify related elements and files, as well as a separate embedding model, {Agentless~Mini}\xspace simplifies the process. It generates multiple samples of potentially problematic files from the model and consolidates them into unique sets for repair.
+
+During the repair phase, the LLM is conditioned on the full content of the files to predict search/replace edits. We generate multiple repair samples from different location sets, ensuring a comprehensive exploration of the patch search space.
+
+\textbf{Reproduction tests generation and selection.}
+Agentless\xspace samples reproduction tests for patch selection. Initially, multiple reproduction tests are generated based on an issue description, and one majority sample is selected after filtering. These tests must have distinct logic to output \texttt{"Issue reproduced"} and \texttt{"Issue resolved"} when the issue is reproduced or resolved, respectively. They are filtered based on whether they correctly output \texttt{"Issue reproduced"} when executed in the original codebase.
+{Agentless~Mini}\xspace enhances this pipeline with two key improvements. First, instead of relying solely on the issue description, the model retrieves a relevant test file to guide test generation.
+Additionally, rather than selecting just one majority sample, {Agentless~Mini}\xspace allows for the selection of multiple top test samples based on voting results. In our evaluation, using more test samples has proven beneficial for reranking (\Cref{subsec:scaling}).
+
+\textbf{Regression tests selection.}
+We select regression tests in the same manner as Agentless\xspace. Initially, we gather all passing tests for each issue by executing the code before any modifications. This step does not require model inference and needs to be performed only once.
+Subsequently, an additional, optional inference step is conducted to filter out passing tests that are supposed to fail after the issue is fixed.
+The rest of the tests will be marked as regression tests.
+
+\textbf{Reranking.}
+{Agentless~Mini}\xspace utilizes both regression and reproduction tests for reranking.
+For each issue, every applied patch is executed against the regression tests. The patches that result in the minimum number of existing test failures are selected.
+For each issue, we choose the top-$N$ reproduction tests and run each patch against these tests. If the execution outputs \texttt{"Issue resolved"}, we mark the patch passing this test.
+We then adopt the dual execution agreement objective from CodeT\xspace~\citep{codet}.
+Specifically, patches $\mathcal P$ that pass the same set of reproduction tests $\mathcal T$ are denoted as a consensus group. Each consensus group is scored using the formula
+$|\mathcal P|\times|\mathcal T|^2$.
+With this objective, consensus groups with patches passing more tests receive higher scores. Additionally, groups where more patches pass the tests are scored higher, although passing more tests is prioritized over having more patches.
+Finally, we identify the consensus group with the highest score and select the best patch from this group using majority voting.
+
+\section{Synthesizing supervised-finetuning data}
+\label{sec:apd:posttraining}
+
+\begin{figure}
+\caption{\textbf{Synthetic data pipeline for constructing SFT data.}
+We start by collecting high-quality seed PRs using heuristics, then generate synthetic localization and code-editing samples, and finally use the ground-truth edited files and patches to filter out incorrect samples.}
+\end{figure}
+
+\Cref{fig:posttraining} shows our method of generating synthetic supervised-finetuning (SFT) data.
+The data generation pipeline is inspired by Magicoder\xspace~\citep{magicoder}, where the OSS-Instruct\xspace technique generates high-quality code instruction data from open-source seed snippets.
+We apply a similar methodology to generate both fault localization and code editing data using high-quality PR seeds.
+
+\textbf{Collecting high-quality seed PRs.}
+To begin with, we extract high-quality PR seeds from the raw dataset we collected, as detailed in \Cref{sec:apd:raw-data}.
+These seeds are chosen based on specific heuristics. For example, a PR instance should include at least one linked issue, the issue should describe a bug fix request, and the code changes should involve programming files.
+
+\textbf{Localization and editing data synthesis.}
+We adopt Llama\xspace-3.3-70B-Instruct~\citep{llama31} for data synthesis.
+For localization data, we prompt the model with the issue description, repository structure, and the paths of edited and relevant files as hints. We then ask the model to identify the relevant files for modification or review by generating a thought process, followed by a prioritized list of file paths.
+During filtering, we ensure that the model's response includes all files that are genuinely edited in the PR, and these files should be prioritized in the ranking.
+
+Similarly, in terms of code editing, we synthesize code edits for a given issue, in search/replace format~\citep{agentless}, by providing the ground-truth PR and patch as guidance to Llama\xspace-3.3-70B-Instruct.
+During the filtering process, we ensure that all search/replace blocks adhere to the correct format and that all search paths and blocks can be accurately matched within the input files' context.
+
+\textbf{SFT baseline.}
+As discussed in \Cref{subsec:setup}, we meticulously constructed \oursft[70] as a strong SFT baseline.
+This SFT baseline is trained on a 16k context window for 2B tokens,
+where the training data consists of a mix of the aforementioned synthetic localization and editing data, as well as coding and general SFT datasets from Llama\xspace~3~\citep{llama31}.
+
+\section{Complete prompt}
+\label{sec:apd:fullprompt}
+
+The following is a complete version of \Cref{fig:prompt}:
+
+{
+
+\begin{lstlisting}[style=codeblock]
+PROMPT_TEMPLATE = """<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+A user will ask you to solve a task. You should first draft your thinking process (inner monologue). Then, generate the solution.
+
+Your response format must follow the template below:
+<think>
+Your thoughts or/and draft, like working through an exercise on scratch paper. Be as casual and as long as you want until you are confident to generate a correct solution.
+</think>
+<solution>
+Final solution presented to the user.
+</solution><|eot_id|><|start_header_id|>user<|end_header_id|>
+
+We are currently solving the following issue within our repository. Here is the issue text:
+--- BEGIN ISSUE ---
+{problem_statement}
+--- END ISSUE ---
+
+Below are some code segments, each from a relevant file. One or more of these files may contain bugs.
+
+--- BEGIN FILE ---
+```
+{content}
+```
+--- END FILE ---
+
+Please first localize the bug based on the issue statement, and then generate *SEARCH/REPLACE* edits to fix the issue.
+
+Every *SEARCH/REPLACE* edit must use this format:
+1. The file path
+2. The start of search block: <<<<<<< SEARCH
+3. A contiguous chunk of lines to search for in the existing source code
+4. The dividing line: =======
+5. The lines to replace into the source code
+6. The end of the replace block: >>>>>>> REPLACE
+
+Here is an example:
+
+```python
+### mathweb/flask/app.py
+<<<<<<< SEARCH
+from flask import Flask
+=======
+import math
+from flask import Flask
+>>>>>>> REPLACE
+```
+
+Please note that the *SEARCH/REPLACE* edit REQUIRES PROPER INDENTATION. If you would like to add the line '        print(x)', you must fully write that out, with all those spaces before the code!
+Wrap each *SEARCH/REPLACE* edit in a code block as shown in the example above. If you have multiple *SEARCH/REPLACE* edits, use a separate code block for each one.<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+
+"""
+\end{lstlisting}
+}

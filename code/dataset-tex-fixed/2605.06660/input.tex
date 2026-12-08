@@ -1,0 +1,674 @@
+% paper_id: 2605.06660
+% compute information is masked as [REDACTED]
+\title{Verifier-Backed Hard Problem Generation for Mathematical Reasoning}
+
+\section{Introduction}
+
+However, current post-training paradigms mostly rely on static human-written datasets (e.g., MATH \citep{hendrycks2021math}), or offline transformations and post-training recipes (e.g., MetaMath \citep{yu2024metamath}, WizardMath \citep{luo2024wizardmath}, ToRA \citep{gou2024tora}, and DeepSeekMath \citep{shao2024deepseekmath}).
+
+To validate the concept of {VHG}, we first focus on the task of indefinite integral, a self-contained environment, allowing us to examine the inner working mechanisms of {VHG}.
+
+Our experiments show that {VHG} produces problem-reference pairs that are both valid and challenging, proving useful for both solver training and challenge dataset construction.
+
+For general math, {VHG} enhances performance across a wide range of benchmarks including MATH, AMC, Minerva, Olympiad, and AIME24-26: raising overall pass@1 accuracy from 56.8\% to 69.0\% and also outperforming baselines by a substantial margin.
+
+In summary, the contributions of this paper are as follows:
+\begin{itemize}[topsep=0pt,
+  partopsep=0pt,
+  itemsep=2pt,
+  parsep=0pt,
+  leftmargin=*]
+    \item We design a novel three-party self-play framework for generating challenging problem, incorporating an additional verifier module.
+    \item {We empirically evaluate {VHG} with both hard and soft verifiers, showing that it generates novel, challenging problems that in turn boost performance across multiple benchmarks.}
+    \item We perform a comprehensive analysis of {VHG}'s working mechanism, highlighting the critical role of the verifier in ensuring the quality of generated problems.
+\end{itemize}
+
+\section{Method: The {VHG} Framework}
+\label{sec:framework}
+Verifier-backed hard problem generation ({VHG}) is a three-party self-play framework designed to generate mathematical problems that are valid, novel, and challenging. It extends the standard setter--solver self-play paradigm by introducing a verifier: the setter proposes a problem-reference pair, the solver provides feedback on its empirical difficulty, and the verifier validates the pair's correctness. During training, generated pairs are first checked for validity, and only verifier-accepted pairs are scored for difficulty or used to train the solver. This ensures that invalid or underspecified pairs are excluded from downstream processes, mitigating reward hacking and ensuring the quality of generated problems.
+
+\paragraph{Setter $\mathrm{Q}$.}
+The setter $\mathrm{Q}$ is responsible for generating problem-reference pairs $(x,y^\star)$, where $x$ denotes a proposed mathematical problem and $y^\star$ is its reference solution. This extends the conventional self-play formulation, where the setter typically only needs to propose a problem without a reference solution. In our framework, the reference solution $y^\star$ is also part of the generated output. This inclusion enables verifiable validity checks and provides a target against which solver outputs can be evaluated.
+The setter's role is architecture-agnostic: it can modify existing problems, compose multiple seed problems, or synthesize entirely new problems from broader contextual information.
+In this work, we instantiate $\mathrm{Q}$ as an LLM conditioned on seed problem-reference pairs.
+Unlike fixed hand-designed problem generators, such as template libraries or rule-based perturbation systems, our LLM-based setter is trained with feedback from both the solver and the verifier. The training signal incentivizes the setter to generate problems that are not only difficult for the solver but also formally valid according to the verifier's criteria.
+
+\paragraph{Solver $\mathrm{S}$.}
+The solver $\mathrm{S}$ is another model whose failures reflect the difficulty of problems. Given a generated problem $x$, the solver produces solution attempts under a fixed sampling budget, and its empirical accuracy $\mathrm{Acc}_S(x, y^\star)$, defined as the proportion of correct solutions, serves as the difficulty signal in the {VHG} framework. This role aligns with the solver's function in standard reinforcement-learning or self-play settings: it learns to solve problems, while its current limitations reveal which problems are sufficiently challenging. A key distinction in {VHG} is that solver failure only contributes to the setter's training signal if the verifier first accepts the corresponding problem-reference pair. This decouples validity from difficulty, ensuring that the setter is not rewarded for generating invalid or underspecified problems that the solver cannot answer.
+
+\paragraph{Verifier $\mathrm{V}$.}
+The verifier $\mathrm{V}$ validates the generated pair $(x,y^\star)$ by checking whether it meets a predefined acceptance criterion. In this work, we instantiate two distinct types of verifiers--hard verifiers and soft verifiers to accommodate different task constraints and availability of formal validation tools.
+Hard verifiers are usually external computational checks to provide definitive validity judgments. For example, in the context of indefinite integrals, we use SymPy (a symbolic mathematics library) to verify that the proposed antiderivative correctly differentiates to the integrand. Hard verifiers offer high auditability and correctness guarantees when such formal checks are feasible.
+In contrast, soft verifiers use LLMs to validate problem-reference pairs.
+While soft verifiers may introduce noise compared with hard verifiers, they provide a generalizable solution that can be applied to a broader range of mathematical tasks where formal symbolic checks are unavailable or impractical.
+
+\paragraph{Training.}
+The introduction of the verifier addresses a critical limitation of vanilla self-play: without a validity check, the setter can exploit reward signals by generating invalid or underspecified problems that the solver fails to answer, leading to spurious difficulty. In {VHG}, the setter's reward is conditioned on verifier acceptance, ensuring that solver failure only contributes to the reward if the problem-reference pair is valid. Formally, the setter's reward function is defined as:
+\begin{equation}
+R_{\mathrm{Q}}(x,y^\star)
+=
+\mathbf{1}_{[V(x,y^\star)=1]}\left(1-\mathrm{Acc}_S(x,y^\star)\right),
+\label{eq:verify-score}
+\end{equation}
+where $\mathrm{Acc}_S(x,y^\star)$ is estimated under a fixed sampling protocol. If the verifier rejects the pair~(when $V(x,y^\star)=0$), the solver's failure does not contribute to the reward. {This design separates validity from difficulty}, preventing invalid problem-reference pairs from being {treated} as hard examples.
+
+This differs from consensus-backed reward mechanisms, in which the reference answer is determined via majority voting across multiple solver runs, and problem validity is indirectly gauged by the degree of agreement among these outputs.
+In our framework (Eq.~\ref{eq:verify-score}), solver behavior only influences the setter's reward after the verifier has confirmed validity.
+The practical {VHG} pipeline follows a consistent high-level workflow across tasks: (1) collect cold supervised fine-tuning (SFT) data; (2) initialize the setter via cold SFT; (3) train the setter using verifier-backed reward; (4) sample generated problem pools; (5) apply verifier and data-quality filters; (6) score accepted pairs by solver difficulty; and (7) use selected pairs for challenge evaluation or solver training.
+
+For solver training, the verifier gate is applied at the data level. Let $\mathcal{D}_{\mathrm{V}}=\{(x,y^\star):V(x,y^\star)=1\}$ denote the verifier-accepted training pool. For each $(x,y^\star)\in\mathcal{D}_{\mathrm{V}}$, the solver receives the usual task-correctness reward, written at the problem level as
+\begin{equation}
+R_{\mathrm{S}}(x,y^\star)
+=
+\mathrm{Acc}_{S}(x,y^\star),
+\qquad (x,y^\star)\in\mathcal{D}_{\mathrm{V}}.
+\label{eq:solver-reward}
+\end{equation}
+Compared with training on unverifiable synthetic pairs, this data-level verifier gate avoids introducing invalid problem-reference pairs into the solver's reinforcement-learning signal.
+
+The resulting procedure alternates between setter generation, verifier acceptance, solver-based difficulty scoring on accepted pairs, and downstream use of verifier-accepted pools. Algorithm~\ref{alg:vhg} in Appendix~\ref{app:implementation-details} gives the full pseudocode. In Sections~\ref{sec:integration} and~\ref{sec:math}, we instantiate the verifier $\mathrm{V}$ with a SymPy exact checker and an LLM-as-a-judge verifier, respectively.
+
+\section{Instantiations of VHG with Hard and Soft Verifiers}
+In this section, we introduce in detail how to apply the VHG framework to generate difficult and valid problems with two exemplar tasks.
+For VHG with a hard verifier, we choose the task of indefinite integral, which provides a self-contained testbed where symbolic verification is available.
+We then apply VHG with a soft verifier to general math to demonstrate the broader use of VHG.
+
+\subsection{Hard Verifier on Indefinite Integral}
+\label{sec:integration}
+
+Indefinite integral provides a perfect testbed for VHG with hard verifiers.
+The problem-reference pair $(x,y^\star)$ becomes $(f,F)$, where $f$ and $F$ are the \textit{integrand} and the corresponding \textit{antiderivative}.
+This form allows us to strictly check the validity of any generated pair $(f,F)$.
+In practice, we use SymPy to first validate the format of both $f$ and $F$.
+Then we take the derivative $F'$ of $F$, and check whether $F'$ equals $f$.
+The hard verifier for indefinite integral can be formulated as
+\begin{equation}
+V_{\mathrm{int}}(f,F)
+=
+\mathbf{1}_{\!\left[(f,F)\in \mathcal{A}_{\mathrm{format}}\cap \mathcal{A}_{\mathrm{match}}\right]},
+\label{eq:integration-score}
+\end{equation}
+where $\mathcal{A}_{\mathrm{format}}$ denotes the set of well-formed formulas and $\mathcal{A}_{\mathrm{match}}$ denotes the set of $(f,F)$ pairs with matched $F'$ and $f$.
+
+\subsection{Soft Verifier on General Math}
+\label{sec:math}
+We extend the VHG framework to general math tasks by replacing hard verifiers with soft ones.
+Specifically, for a generated problem-reference pair $(x,y^\star)$, we use LLMs to verify its validity.
+General math is more open-ended than indefinite integral and therefore more exposed to reward hacking through malformed, underspecified, or superficially hard generations \citep{khalaf2025inference,helff2026gaming}.
+We use explicit validation rules to make the judge's decision better grounded: before judge evaluation, a hard-coded filter rejects malformed outputs, missing or multiple final answers, trivial copies, and other failures that do not require model judgment.
+The LLM judge then checks the validity of both the problem and the answer, as well as their correspondence.
+The verifier can be formulated as
+\begin{equation}
+V_{\mathrm{math}}(x,y^\star)
+=
+\mathbf{1}_{\!\left[
+(x,y^\star)\in
+\mathcal{A}_{\mathrm{filter}}
+\cap
+\mathcal{A}_{\mathrm{LLM}}
+\right]}.
+\label{eq:judge-valid}
+\end{equation}
+where $\mathcal{A}_{\mathrm{filter}}$ denotes the hard-coded filter and $\mathcal{A}_{\mathrm{LLM}}$ denotes the LLM judge. We show our prompts for the soft verifier in Appendix~\ref{app:soft-verifier-prompts}; the rubric is task-specific and can be extended with additional checks when stronger validation criteria are available.
+
+For both hard and soft verifier settings, to make sure setter $Q$ generates a diverse set of problems, we use existing datasets as seed sets and randomly feed seed problems as hints for $Q$ to generate harder ones.
+We initialize the setter $Q$ by supervised finetuning on a small group of examples of problem generation. The details can be found in Appendix~\ref{app:implementation-details}.
+
+\begin{table}[t]
+\caption{Representative seed-to-generated examples. The examples illustrate structural changes made by the setter in each task.}
+\label{tab:seed-generated-examples}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{p{0.15\textwidth}XXX}
+\toprule
+Task & Original seed & Generated problem & Transformation illustrated \\
+\midrule
+\shortstack[l]{Indefinite\\integral} & Seed function $-1/x$ & $\displaystyle \int \frac{\sin(\ln |x|)-\cos(\ln |x|)}{x^2}\,dx$ & Product-style modification hides a reciprocal derivative inside a logarithmic oscillatory term. \\
+\shortstack[l]{Indefinite\\integral} & Seed function $x-\arctan(x)$ & $\displaystyle \int \frac{-x^2+2x\arctan(x)}{(1+x^2)^2}\,dx$ & Rational wrapping turns a simple inverse-trigonometric seed into a quotient-rule problem. \\
+\shortstack[l]{Indefinite\\integral} & Seed function $e^x-2\sqrt{x}$ & $\displaystyle \int \frac{e^x(2x+1)-1}{2\sqrt{x}}\,dx$ & Multiplication by $\sqrt{x}$ combines exponential and radical terms in the final integrand. \\
+General math & How many positive divisors does $6!$ have? & How many positive divisors of $10!$ are perfect squares? & Adds a square-divisor constraint, requiring parity reasoning over prime exponents. \\
+General math & What is the base-$2$ representation of $84_{10}$? & Convert the base-$5$ number $123_5$ to base $2$. & Changes direct base conversion into a two-stage conversion through decimal form. \\
+General math & Fully factor $2x^2-8$. & Fully factor $12x^4-27$. & Moves from a quadratic common-factor pattern to a quartic difference-of-squares structure. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Experiments}
+\label{sec:experiments}
+We now evaluate {VHG} in both hard and soft verifier settings in two research questions:
+\begin{itemize}[leftmargin=*]
+\item \textbf{RQ-1}: Can {VHG} generate more difficult yet valid problems as expected?
+\item \textbf{RQ-2}: Can the generated problems lead to a stronger solver after RL training?
+\end{itemize}
+
+\paragraph{Experimental setup}
+For both settings, we use Qwen3-4B-Base as the backbone model for the setter $Q$ and solver $S$.
+For indefinite integral, we collect a small number of problems from a college textbook and build a moderate-level difficulty seed set from it for setter training. For general math, we sample a seed pool from MATH dataset \citep{hendrycks2021math} and select an easy subset with Qwen3-4B-Base pass@1 at least 0.75 for setter RL.
+To evaluate the performance of the solver, we compare VHG~with several baselines, including vanilla GRPO and R-Zero, on a wide range of benchmarks, including AntiderivBench and our curated Integral Stress Test for indefinite integral, and MATH \citep{hendrycks2021math}, GSM8K \citep{cobbe2021training}, AMC, Minerva, Olympiad, AIME 2024, AIME 2025, and AIME 2026 for general math.
+A context window of \num{8192} tokens is used for the most challenging AMC and AIME benchmarks, and \num{4096} tokens is used for all other benchmarks.
+We report performance using pass@1 and pass@8, computed under a fixed sampling budget for each problem.
+
+\subsection{RQ-1: Evaluation of the Generated Problems}
+\label{sec:challenge-results}
+
+Before checking the end-to-end performance improvement of the solver, we first check whether {VHG} successfully generates novel valid problems that are challenging to current LLMs.
+
+We use the trained setter $Q$ to generate problem-reference pairs and retain only those accepted by the verifier $V$.
+Figure~\ref{fig:seed-valid-shift}(b) compares the local-solver pass-rate distribution of the setter-RL seed data with the verifier-valid generated pool after setter RL.
+The generated distribution is normalized over accepted or audit-valid generated items rather than over all raw generations.
+In both settings, the valid generated pool contains verifier-valid items in lower pass-rate bins that are absent or less represented in the seed data, indicating that VHG changes the difficulty profile while retaining verifier-valid problem-reference pairs.
+
+\begin{figure}
+\caption{Difficulty of VHG-generated problems. (a) Problems remain challenging across model sizes. (b) Shifts in difficulty distributions from seed problems to verified generations.}
+\end{figure}
+
+\subsection{RQ-2: End-to-End Performance Evaluation of the Solver}
+\label{sec:solver-results}
+
+We already know that VHG~can generate a diverse pool of harder valid problems, but by how much they can boost the training of the solver remains a question.
+In this part, we answer this question by comparing the solver trained with data from VHG~with baseline methods.
+
+\paragraph{Indefinite integral.}
+
+\begin{table}[!htbp]
+\caption{Integral solver-training comparison and ablation. Values are percentages.}
+\label{tab:integration-comparison}
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l|rrrrrr}
+\toprule
+Method & Comp. Pass@1 & Comp. Pass@8 & Qual. Pass@1 & Qual. Pass@8 & Stress Test Pass@1 & Stress Test Pass@8 \\
+\midrule
+Qwen3-4B-Base & 28.8 & 57.0 & 52.5 & 80.0 & 43.3 & 69.8 \\
+Vanilla GRPO & 38.8 & 61.2 & 66.5 & 80.3 & 60.2 & 75.4 \\
+\quad w. SFT data & 42.9 & 63.5 & 66.6 & 83.3 & 57.4 & 77.3 \\
+R-Zero &  &  &  &  &  &  \\
+\quad Iter. 1 & 31.9 & 58.9 & 62.7 & 82.0 & 51.0 & 71.3 \\
+\quad Iter. 2 & 30.7 & 56.3 & 62.8 & 81.6 & 52.9 & 71.6 \\
+\quad Iter. 3 & 30.5 & 55.5 & 62.0 & 80.7 & 51.0 & 70.1 \\
+{VHG} (Hard) & & & & & & \\
+\quad Iter.~1 & 45.4 & 66.5 & 69.4 & 83.1 & 64.7 & 81.7 \\
+\quad Iter.~2 & 49.7 & 69.0 & 73.2 & 84.3 & 67.1 & \textbf{83.4} \\
+\quad Iter.~3 & \textbf{51.0} & \textbf{71.4} & \textbf{74.6} & \textbf{84.4} & \textbf{67.8} & 83.1 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+As shown in Table~\ref{tab:integration-comparison}, {VHG} outperforms vanilla GRPO and R-Zero on all three benchmarks in both Pass@1 and Pass@8.
+Pass@1 improves across iterations, exceeding R-Zero's best overall iteration by 20.3, 11.7, and 14.9 percentage points after three iterations on Competition, Qualifier, and the Integral Stress Test, respectively.
+R-Zero remains below vanilla GRPO after three iterations, supporting the importance of verification in self-play.
+
+\paragraph{General math.}
+From Figure~\ref{fig:math-pass1}, we can see that {VHG} outperforms R-Zero on all benchmarks except GSM8K. This is expected because {VHG} aims to generate harder problems, which leads to a distribution shift from the primary-school-level problems in GSM8K.
+The results indicate that a soft verifier is still beneficial in scenarios where strict verification is impossible.
+Appendix~\ref{app:additional-results} reports the full benchmark and ablation results.
+
+\subsection{Out-of-Domain Transfer}
+\label{sec:ood}
+Figure~\ref{fig:ood-gains} shows that the integration-trained VHG solvers improve performance beyond the training domain and outperform the R-Zero baseline on all five benchmarks shown. GPQA-Diamond, CRUXEval-O, and MMLU-Pro improve with further iterations. {Full results are in Appendix~\ref{app:ood}.}
+
+\begin{figure}
+\caption{General-math pass@1 gains over the base model.}
+\caption{Pass@1 gains on OOD benchmarks over the base model, for R-Zero and VHG trained on the integration task.}
+\end{figure}
+
+\section{Analysis on the Source of Improved Problem Generation Quality}
+\label{sec:quality-analysis}
+
+We next analyze why {VHG} improves problem generation. We use two complementary views: the setter's training trajectory and the distributional characteristics of generated problems from {VHG} and R-Zero. {Appendix~\ref{app:generation-analysis-details} gives additional analysis and details.}
+
+\subsection{Setter Learning Dynamics}
+
+VHG aims to increase problem difficulty while maintaining validity.
+We therefore examine the setter's learning dynamics to understand how these two objectives develop during training.
+Figure~\ref{fig:sym-hard-questioner-trajectory} reveals a two-phase pattern: validity improves first, followed by increasing difficulty among valid generations.
+From step 0 to step 50, the reference-valid rate rises from 30.6\% to 65.2\%, while the solver pass rate among valid samples slightly increases from 36.2\% to 42.0\%.
+Thus, the early improvement is primarily a validity improvement, not yet a difficulty improvement.
+After validity is partially established, the generated samples become substantially harder: from step 50 to step 200, the solver pass rate among valid samples falls to 17.6\%, while the reference-valid rate ends at 75.5\% after only a small intermediate decrease, and the share of all validation samples that are both valid and hard, defined here as local pass rate at most 0.3, rises from 27.5\% to 58.5\%.
+The rollout-window summaries show the same direction.
+This trajectory is consistent with the mechanism enabled by verifier-backed reward: once the verifier makes generated problem-reference pairs trustworthy enough to score, solver feedback can push the setter toward harder valid problems.
+
+\begin{figure}
+\caption{Learning trajectory of the hard-verifier setter on indefinite integral. Validity improves first; later, local pass rate decreases while hard verified yield rises. Lower local pass rate indicates harder verified problems. Hard verified yield is the fraction of all generations that are verified and have local pass rate at most 0.3. Color indicates training step.}
+\end{figure}
+
+\subsection{Generation Distribution Analysis}
+
+We compare VHG and R-Zero on their ability to generate difficult, valid problems.
+For indefinite integration, we check validity with the hard verifier and measure difficulty using each method's local solver pass rate across three iterations.
+
+Figure~\ref{fig:integration-hardness-validity}(a) shows that VHG produces a larger share of valid problems at the hardest end of the distribution, while R-Zero's valid generations concentrate at higher local pass rates.
+Valid problems with zero local pass rate account for 4.6\%, 7.0\%, and 8.7\% of the VHG candidate pools in iterations 1--3, respectively.
+Figure~\ref{fig:integration-hardness-validity}(b) further shows VHG's higher cumulative yield of valid problems in the low-pass-rate region.
+
+\begin{figure}
+\caption{Verified yield for indefinite-integral generation across three iterations. (a) Share of each method's candidate pool that is verified within each local pass-rate bin, using bins of width 0.1 and points at bin centers. (b) Cumulative verified yield, starting with the hardest problems and progressively including easier ones, with markers at pass-rate increments of 0.1. Vertical hatching highlights where the VHG curve lies above R-Zero. {Solid and dashed curves represent VHG and R-Zero, respectively.}}
+\end{figure}
+
+This advantage follows from separating validity from solver success.
+R-Zero constructs its reference answer through solver consensus and requires at least one supporting response, excluding candidates with zero consensus support.
+VHG independently verifies the problem-reference pair, allowing it to retain valid problems even when all sampled solver answers are incorrect.
+The verifier therefore enables the setter to pursue greater difficulty while maintaining validity.
+A similar pattern in general math with the soft verifier (Figure~\ref{fig:general-math-judge-validity}) supports the same principle beyond the hard-verifier setting.
+
+\subsection{Complexity and Diversity}
+\label{sec:complexity-diversity}
+
+Beyond difficulty and validity, we examine the complexity and diversity of VHG's generations.
+For indefinite integration, we quantify complexity using expression trees: nodes represent operations, variables, and constants, while tree depth captures their nesting.
+At the final checkpoints of iterations 1--3, valid generations increase in mean size from 24.16 to 31.44 and 43.87 nodes, while mean depth rises from 6.19 to 6.55 and 7.16.
+Median size also rises from 24 to 28 and 41 nodes, showing that the typical generated expression becomes more complex.
+
+In the first iteration, valid generations from hard seeds average 31.64 nodes, compared with 18.42 for easy seeds, while their solver pass rates are 7.3\% and 22.2\%, respectively.
+Problems generated from hard seeds have more complex expressions and are more challenging for the solver.
+
+For general math, we sample 100 problems accepted by the soft verifier and use model-assisted annotation to characterize their structures, subjects, and transformation types.
+The analysis finds that nearly all sampled problems have distinct structures.
+Figure~\ref{fig:general-math-diversity-coverage}(a) shows that these problems span six mathematical subjects, with substantial representation from algebra, number theory, geometry, and combinatorics/probability.
+Figure~\ref{fig:general-math-diversity-coverage}(b) further shows seven transformation types, including structural changes, multi-step composition, and additional constraints.
+Together, the low structural repetition and the breadth of subjects and transformations show that VHG generates structurally and conceptually diverse problems.
+{Appendix~\ref{app:diversity} gives detailed results and annotation procedures.}
+
+\begin{figure}
+\caption{Subject and transformation coverage in 100 general-math problems generated by VHG. The distributions across (a) six subjects and (b) seven transformation types demonstrate the diversity of the generated problems.}
+\end{figure}
+
+\appendix
+\section{Implementation Details}
+\label{app:implementation-details}
+
+\paragraph{Software stack.}
+{Both tasks use Qwen3-4B-Base, with \texttt{verl} for cold-SFT and GRPO-style reinforcement learning and vLLM for generation.}
+
+\paragraph{Compute.}
+{Experiments use [REDACTED] ([REDACTED] each), [REDACTED], and [REDACTED]. Estimated compute totals [REDACTED]. Integration training takes approximately [REDACTED], [REDACTED], and [REDACTED] across three iterations on [REDACTED]; general-math training takes [REDACTED] for the setter ([REDACTED]) and [REDACTED] for the solver ([REDACTED]).}
+
+\begin{algorithm}[!htbp]
+\begingroup
+\small
+\caption{{VHG training across iterations ($T=3$ for integration; $T=1$ for general math).}}
+\label{alg:vhg}
+\begin{algorithmic}[1]
+\Require Seed bank $\mathcal{S}_1$; cold-SFT setter $\mathrm{Q}_0$; base solver $\mathrm{S}_0$; verifier $\mathrm{V}$; auxiliary data $\mathcal{D}_{\mathrm{aux}}$; solver sampling budget $K$; iterations $T$
+\State $\mathcal{A}_0 \gets \emptyset$
+\For{$t=1,\ldots,T$}
+    \State Split $\mathcal{S}_t$ into training and validation sets
+    \State Initialize setter $\mathrm{Q}_{\theta} \gets \mathrm{Q}_{t-1}$; keep solver $\mathrm{S}_{t-1}$ frozen
+    \For{each setter update}
+        \State Sample a batch of training seeds $s_i$ and pairs $(x_i,y_i^\star)\sim\mathrm{Q}_{\theta}(\cdot\mid s_i)$
+        \State $v_i \gets \mathrm{V}(x_i,y_i^\star)$ \Comment{validity gate}
+        \State For $v_i=1$, estimate $a_i=\mathrm{Acc}_{\mathrm{S}_{t-1}}(x_i,y_i^\star)$ from $K$ completions; otherwise $a_i\gets0$
+        \State $r_i \gets v_i(1-a_i)$ \Comment{setter reward}
+        \State Update $\theta$ by GRPO using the batch and rewards $\{r_i\}$
+    \EndFor
+    \State Select $\mathrm{Q}_t$ by validation reward
+    \State Pool generations $\mathcal{G}_t$ from saved setter checkpoints on the complete seed bank $\mathcal{S}_t$
+    \State $\mathcal{A}_t \gets \operatorname{Dedup}\!\left(\mathcal{A}_{t-1}\cup\{(x,y^\star)\in\mathcal{G}_t:\mathrm{V}(x,y^\star)=1\}\right)$
+    \State Reassess archive $\mathcal{A}_t$ with $\mathrm{S}_{t-1}$ and retain eligible problems $\mathcal{E}_t$
+    \State Form $\mathcal{D}_t\gets\operatorname{Dedup}(\mathcal{E}_t\cup\mathcal{D}_{\mathrm{aux}})$ and split into training and validation sets
+    \State Train the solver from $\mathrm{S}_{t-1}$ on the training split of $\mathcal{D}_t$ with task-correctness reward $R_{\mathrm{S}}$
+    \State Select $\mathrm{S}_t$ by validation reward
+    \If{$t<T$}
+        \State Prune unproductive seeds and expand $\mathcal{S}_{t+1}$ with problems from $\mathcal{A}_t$
+    \EndIf
+\EndFor
+\State \Return $\{(\mathrm{Q}_t,\mathrm{S}_t)\}_{t=1}^{T},\;\mathcal{A}_T$
+\end{algorithmic}
+\endgroup
+\end{algorithm}
+
+{We randomly split cold-SFT and RL datasets into 80/20 training/validation sets in both tasks. Table~\ref{tab:implementation-optimization} summarizes the shared optimization settings. Cold-SFT runs for five epochs. Solver checkpoints are selected by validation reward.}
+
+\begin{table}[H]
+
+\caption{{Shared training settings. Length limits apply to complete SFT sequences and RL responses, respectively.}}
+\label{tab:implementation-optimization}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l|rrrr}
+\toprule
+Stage & Learning rate & Prompt batch & Rollouts/prompt & Token limit \\
+\midrule
+Setter cold-SFT & $1{\times}10^{-5}$ & 32 & --- & 4,096 \\
+Setter RL & $2{\times}10^{-6}$ & 128 & 8 & 8,192 \\
+Solver RL & $2{\times}10^{-6}$ & 128 & 8 & 8,192 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verifier and filtering settings.}
+{Local pass rate is estimated from ten solver completions per problem. For integration, the hard verifier checks the reference antiderivative against the generated integrand by differentiation.}
+
+{{For general math, DeepSeek V3.2 supplies the soft-verifier reward during setter training.} We reject malformed outputs, near-copies of seeds, and degenerate answers. Solver-training candidates in the local pass-rate band $[0.1,0.9]$ are then verified by GPT-5.4. {See prompts in Appendix~\ref{app:soft-verifier-prompts}.}}
+
+\paragraph{Evaluation settings.}
+\begingroup
+We report pass@1 and pass@8, with pass@1 as the primary metric. For $c$ correct responses among $n$ completions, the unbiased per-problem estimator~\citep{chen2021code} is
+\begin{equation}
+\widehat{\operatorname{pass@}k}=1-\frac{\binom{n-c}{k}}{\binom{n}{k}},
+\label{eq:passk-extension}
+\end{equation}
+with value one when $n-c<k$. Scores average over problems, including aggregate integration scores.
+\endgroup
+
+{Integration benchmarks and OOD evaluations of integration-trained solvers use 64 completions per problem, temperature 0.7, and top-$p$ 0.95. Integration benchmarks allow 4,096 output tokens; OOD output limits are given in Appendix~\ref{app:ood}. General-math benchmark evaluations use 16 completions per problem, with 4,096 output tokens for MATH, GSM8K, Minerva, and Olympiad, and 8,192 for AMC and AIME. Model-scaling settings are given in Appendix~\ref{app:scaling-protocol}.}
+
+{The Integral Stress Test contains human-authored problems from textbooks and online sources, normalized using OCR and LLM assistance. References are verified by differentiation, and overlaps with the integration seed set are removed. The benchmark is reserved for evaluation.}
+
+\begingroup
+\subsection{Additional integration iterations}
+\label{app:multiround}
+
+\paragraph{Initialization and model selection.}
+Each additional iteration initializes the setter and solver from the preceding iteration and keeps the preceding solver frozen during setter training. Setter checkpoints are selected by validation reward, and each selected solver is used across all benchmarks. Each iteration uses one training run; intermediate benchmark evaluations were available during development.
+
+\paragraph{Seed expansion.}
+We retain seeds that previously yielded verified problems with solver pass rate below one, then deduplicate antiderivative--integrand pairs using exact expressions and numerical fingerprints. We embed these pairs with Qwen3-Embedding-8B~\citep{zhang2025qwenembedding} and select additions from the verified archive by farthest-first ranking relative to retained seeds and additions already selected. For $N$ retained seeds, we add $\lceil N/2\rceil$ candidates without a similarity cutoff. Only the antiderivative is supplied to the setter.
+
+\paragraph{Generation and cumulative reuse.}
+Each iteration pools generations across setter checkpoints and the complete seed bank. New verified problems are deduplicated into a cumulative archive and reassessed with the current frozen solver. Eligibility follows the original hardness check and local pass-rate band $[0.1,0.9]$. Previously used training problems remain eligible without reserved replay slots.
+
+The eligible pool is combined with the same auxiliary dataset used in iteration one and deduplicated. The expanded seed bank and assembled solver dataset follow the shared training/validation split. The comparisons do not control for total training compute.
+
+\endgroup
+
+\section{Additional Experiment Results}
+\label{app:additional-results}
+
+\subsection{\texorpdfstring{{General-math benchmarks}}{General-math benchmarks}}
+{Table~\ref{tab:math-results} reports the complete general-math results and data ablations.}
+
+\begin{table}[H]
+\caption{{General-math pass@1 results, including AIME 2026. Values are percentages; bold marks the best value in each column. R-Zero follows the authors' released implementation and evaluation protocol.}}
+\label{tab:math-results}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l|rrrrrrrrr}
+\toprule
+Method & MATH & GSM8K & AMC & Olympiad & Minerva & AIME24 & AIME25 & AIME26 & Overall p@1 \\
+\midrule
+Qwen3-4B-Base & 66.92 & 73.91 & 43.28 & 34.88 & 27.78 & 7.29 & 8.12 & 7.71 & 56.79 \\
+Vanilla GRPO & 76.76 & 90.17 & 52.50 & 39.60 & 31.92 & \textbf{13.96} & 10.83 & 8.12 & 67.62 \\
+\quad w. SFT data & 76.28 & 89.89 & 52.97 & 39.91 & 32.63 & 11.04 & \textbf{11.46} & 9.58 & 67.54 \\
+R-Zero  &  &  &  & &  & &  &  &  \\
+\quad Iter. 1 & 73.51 & 90.65 & 52.34 & 36.16 & 23.74 & 10.62 & 7.08 & 6.25 & 65.61 \\
+\quad Iter. 2 & 73.59 & 91.37 & 49.84 & 35.41 & 28.52 & 10.00 & 7.71 & 7.50 & 66.20 \\
+\quad Iter. 3 & 72.91 & \textbf{91.49} & 50.31 & 34.06 & 28.12 & 10.83 & 4.17 & 6.67 & 65.76 \\
+\textbf{{VHG} (Soft)} & \textbf{78.99} & 90.61 & \textbf{55.31} & \textbf{42.13} & \textbf{33.32} & 13.12 & \textbf{11.46} & \textbf{12.92} & \textbf{69.01} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Out-of-domain transfer}
+\label{app:ood}
+
+\paragraph{Evaluation protocol.}
+We evaluate HumanEval+~\citep{liu2023evalplus}, LiveCodeBench~\citep{jain2024livecodebench}, GPQA-Diamond~\citep{rein2024gpqa}, CRUXEval-O~\citep{gu2024cruxeval}, and MMLU-Pro~\citep{wang2024mmlupro}, using the sampling settings in Appendix~\ref{app:implementation-details}. Maximum output lengths are 4,096 tokens for LiveCodeBench and GPQA-Diamond, and 2,048 for the remaining benchmarks. Evaluation uses plain completions without tool use, execution feedback, or repair. Generated code is executed only by an isolated scorer. Malformed or unparseable answers remain in the denominator and count as incorrect.
+
+Table~\ref{tab:ood-integration} reports pass@1 results for integration-trained solvers.
+
+\begin{table}[H]
+
+\caption{{OOD pass@1 results of integration-trained solvers (\%). Changes compare $S_3$ with Base in percentage points, with paired-bootstrap 95\% confidence intervals.}}
+\label{tab:ood-integration}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l|rrrrrr}
+\toprule
+Benchmark & Base & \shortstack{R-Zero\\(best iter.)} & $S_1$ & $S_2$ & $S_3$ & Change [95\% CI] \\
+\midrule
+HumanEval+ & 62.35 & 64.49 & 67.58 & \textbf{68.18} & 68.16 & $+5.81\ [+3.78,+7.86]$ \\
+LiveCodeBench & 18.37 & 18.83 & 19.47 & 19.63 & \textbf{19.79} & $+1.42\ [+1.19,+1.66]$ \\
+GPQA-Diamond & 34.65 & 36.49 & 37.40 & 39.39 & \textbf{39.63} & $+4.98\ [+3.23,+6.78]$ \\
+CRUXEval-O & 53.57 & 55.30 & 56.22 & 56.98 & \textbf{57.34} & $+3.77\ [+3.15,+4.39]$ \\
+MMLU-Pro & 49.24 & 49.89 & 50.74 & 51.21 & \textbf{51.41} & $+2.17\ [+2.04,+2.30]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Uncertainty estimation and solver comparisons}
+\label{app:uncertainty}
+\label{app:rebuttal-analyses}
+
+We use paired percentile-bootstrap 95\% confidence intervals, resampling problem identities jointly across compared models. For the first-iteration comparisons in Table~\ref{tab:original-uncertainty}, a second stage resamples each method's completion outcomes within each problem. The additional integration and OOD comparisons in Tables~\ref{tab:round-uncertainty} and~\ref{tab:ood-integration} resample problems only, stratifying by benchmark for integration. These problem-only intervals condition on the sampled completions. All intervals condition on the selected checkpoints, exclude training-run variability, and are unadjusted for multiple comparisons.
+
+\begin{table}[H]
+
+\caption{{First-iteration VHG pass@1 gains over baselines (percentage points), with paired two-stage bootstrap 95\% confidence intervals. Each domain weights its benchmark problems equally.}}
+\label{tab:original-uncertainty}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l|rr}
+\toprule
+Method & Integration & General math \\
+\midrule
+Qwen3-4B-Base & $+19.99\ [+18.42,+21.55]$ & $+12.22\ [+11.41,+13.03]$ \\
+Vanilla GRPO & $+4.29\ [+2.82,+5.78]$ & $+1.39\ [+0.86,+1.93]$ \\
+\quad w. SFT data & $+5.85\ [+4.62,+7.09]$ & $+1.47\ [+0.93,+2.01]$ \\
+R-Zero & & \\
+\quad Iter. 1 & $+12.10\ [+10.52,+13.69]$ & $+3.40\ [+2.58,+4.24]$ \\
+\quad Iter. 2 & $+10.86\ [+9.19,+12.53]$ & $+2.81\ [+1.96,+3.67]$ \\
+\quad Iter. 3 & $+12.35\ [+10.61,+14.09]$ & $+3.25\ [+2.37,+4.14]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+
+\caption{{Overall integration changes (percentage points) with paired-bootstrap 95\% confidence intervals.}}
+\label{tab:round-uncertainty}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l|rr}
+\toprule
+Transition & Pass@1 change [95\% CI] & Pass@8 change [95\% CI] \\
+\midrule
+Base $\rightarrow S_1$ & $+19.99\ [+18.51,+21.50]$ & $+9.74\ [+8.06,+11.49]$ \\
+$S_1\rightarrow S_2$ & $+2.91\ [+1.73,+4.04]$ & $+1.67\ [+0.63,+2.70]$ \\
+$S_2\rightarrow S_3$ & $+0.84\ [+0.06,+1.64]$ & $-0.01\ [-0.80,+0.78]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The first-iteration VHG solver has a positive aggregate advantage over each comparator in both tasks.
+
+{Each annual AIME test set contains only 30 problems, so we pool AIME 2024--2026 to reduce uncertainty from the small test sets. Across the 90 problems, {VHG} achieves 12.50\% pass@1, exceeding R-Zero's best overall iteration by 4.10 percentage points (95\% confidence interval: [1.53, 6.94]).}
+
+\subsection{Model-scaling evaluation protocol}
+\label{app:scaling-protocol}
+
+We evaluate the original hybrid Qwen3-4B, 8B, 14B, and 32B models using the same frozen weights in thinking and non-thinking modes. Each iteration supplies a fixed pool of 500 verified, deduplicated problems with zero correct completions among ten samples from the preceding solver. Pool identities are shared across all evaluators. Selection is non-random, is not balanced across setter checkpoints, and permits overlap between iterations.
+
+Non-thinking inference uses temperature 0.7, top-$p$ 0.95, no top-$k$ truncation, and a 4,096-token output limit. Thinking uses temperature 0.6, top-$p$ 0.95, top-$k$ 20, and a 32,768-token limit including reasoning and the final answer. Each problem receives eight completions. The integration verifier checks extracted final answers, excluding the reasoning segment; malformed and truncated responses remain in the denominator.
+
+Comparisons between thinking and non-thinking modes also reflect their different output budgets and sampling settings.
+
+\endgroup
+
+\subsection{\texorpdfstring{{Representative challenge examples}}{Representative challenge examples}}
+{Tables~\ref{tab:challenge_examples_integration} and \ref{tab:challenge_examples_math} show generated challenges and their seeds; none of the sampled Qwen3-4B-Base attempts solved these examples.}
+
+\begin{table}[H]
+\caption{Indefinite-integral challenge examples generated by {VHG}.}
+\label{tab:challenge_examples_integration}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{p{0.32\textwidth}X}
+\toprule
+Original seed function & Generated problem \\
+\midrule
+$3e^{\sqrt[3]{x}}\!\left(x^{2/3}-2\sqrt[3]{x}+2\right)$
+& Find an antiderivative of
+\[
+\begin{aligned}
+&e^{\sqrt[3]{x}}x^{-2/3}\log x\,q(x)+\frac{3e^{\sqrt[3]{x}}}{x}q(x)\\
+&+3e^{\sqrt[3]{x}}\log x\left(\frac{2}{3}x^{-1/3}-\frac{2}{3}x^{-2/3}\right),
+\end{aligned}
+\]
+where $q(x)=x^{2/3}-2\sqrt[3]{x}+2$. \\
+\midrule
+$\begin{aligned}[t]
+&\frac{3}{2}(x+1)^{2/3}-3\sqrt[3]{x+1}\\
+&\quad+3\log(\sqrt[3]{x+1}+1)
+\end{aligned}$
+& Find an antiderivative of
+\[
+\begin{aligned}
+&\frac{1}{3}(x+1)^{-2/3}r(x)\\
+&+(x+1)^{1/3}\!\left((x+1)^{-1/3}-(x+1)^{-2/3}\right.\\
+&\left.+\frac{(x+1)^{-2/3}}{\sqrt[3]{x+1}+1}\right),
+\end{aligned}
+\]
+where $r(x)$ is the seed function. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\caption{General-math challenge examples generated by {VHG}.}
+\label{tab:challenge_examples_math}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+
+\begin{tabularx}{\textwidth}{XX}
+\toprule
+Original seed & Generated problem \\
+\midrule
+In triangle $ABC$,
+\[
+\begin{aligned}
+\tan\!\left(\frac{B-C}{2}\right)\tan\frac{A}{2}&=\frac{1}{29},\\
+\tan\!\left(\frac{C-A}{2}\right)\tan\frac{B}{2}&=\frac{1}{27}.
+\end{aligned}
+\]
+Find $\tan\!\left(\frac{A-B}{2}\right)\tan\frac{C}{2}$.
+& In triangle $ABC$,
+\[
+\begin{aligned}
+\tan\!\left(\frac{B-C}{2}\right)\tan\frac{A}{2}&=\frac{1}{29},\\
+\tan\!\left(\frac{C-A}{2}\right)\tan\frac{B}{2}&=\frac{1}{27}.
+\end{aligned}
+\]
+The side lengths $a=BC$ and $b=CA$ also satisfy $a/13=b/15$. Find $\tan\!\left(\frac{A-B}{2}\right)\tan\frac{C}{2}$. \\
+\midrule
+A blue plane, a red plane, and a white plane are waiting to take off from an airport with two runways. Planes take off one at a time and may use either runway. In how many ways can the three takeoffs be scheduled?
+& A blue plane, a red plane, a yellow plane, and a white plane are waiting to take off from an airport with two runways. Planes take off one at a time and may use either runway. In how many ways can the four takeoffs be scheduled such that each runway has at least one plane taking off? \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Generation Analysis Details}
+\label{app:generation-analysis-details}
+
+\subsection{\texorpdfstring{{Learning dynamics and validity}}{Learning dynamics and validity}}
+
+\begin{figure}
+\caption{{Learning dynamics of integration generations. (a) Local pass-rate distributions at validation checkpoints; gray denotes rejected candidates. (b) Composition of training generations in rolling 10-step windows. Verified problems are grouped as hard ($p\leq0.3$), medium ($0.3<p<0.8$), or easy ($p\geq0.8$), where $p$ is local pass rate.}}
+\end{figure}
+
+\begin{figure}
+\caption{{Estimated verified yield for general-math generation under soft verification. (a) Verified yield within local pass-rate bins of width 0.1, with points at bin centers. (b) Cumulative verified yield as progressively easier problems are included, with markers at pass-rate increments of 0.1. Percentages are relative to each method's candidate pool and estimated by verifying samples from each bin. Each group compares the same VHG (Soft) pool against R-Zero iterations 1--3; iteration labels refer to R-Zero. Vertical hatching highlights where VHG is higher. Local pass rates retain each method's own difficulty measure.}}
+\end{figure}
+
+\paragraph{Rollout-level novelty and reuse.}
+{In integration training rollouts, 4.6\% of parsed generated references copy their seed, and 0.15\% of parsed integrands occur under multiple seeds. Validation generations have a 6.6\% seed-copy rate and no cross-seed integrand reuse.}
+
+\begingroup
+\subsection{Structural complexity, diversity, and seed dependence}
+\label{app:diversity}
+
+We analyze valid integration generations throughout all three setter iterations, generating ten problem-reference pairs per validation seed at each checkpoint. Seed banks are fixed within iterations and expanded between iterations. Repeated generations are retained.
+
+Complexity is measured using SymPy expression trees: node count describes expression size and tree depth describes nesting. Figure~\ref{fig:integration-complexity-training} shows the complexity distributions during training.
+
+\begin{figure}
+\caption{{Complexity distributions of valid integration generations at steps 0, 100, and 200 of each iteration. The top row shows expression size and the bottom row shows nesting depth, with common scales across iterations. Black points and labels mark means.}}
+\end{figure}
+
+\begin{samepage}
+Grouping first-iteration generations by seed difficulty $d(s)=1-\widehat{\operatorname{pass@}1}(s)$ shows that hard seeds produce larger expression trees and lower solver pass rates (Figure~\ref{fig:integration-complexity-seeds}). This comparison is descriptive rather than a controlled intervention on seed difficulty.
+\par\end{samepage}
+
+\begin{figure}
+\caption{{Complexity and solver success at the final first-iteration checkpoint, grouped by seed difficulty: easy $[0,0.1]$, medium $[0.2,0.5]$, and hard $[0.6,1]$. Bars show means over valid generations from 14, 7, and 12 validation seeds, respectively.}}
+\end{figure}
+
+\paragraph{Integration method families.}
+GPT-5.6 sol annotates integration methods and general-math diversity. Each valid first-iteration integration generation receives one primary method label. Figure~\ref{fig:integration-method-coverage} shows the resulting coverage before and after exact-expression deduplication.
+
+\begin{figure}
+\caption{{Primary integration-method coverage in the first iteration, among (a) 249 valid generations and (b) 102 distinct integrands after exact-expression deduplication. Each problem contributes to one category.}}
+\end{figure}
+
+\begin{samepage}
+\paragraph{General-math diversity.}
+We uniformly sample 100 parseable problems accepted by the soft verifier at the final first-iteration general-math checkpoint, without replacement or prior deduplication. The same annotator labels their subjects, transformation types, and problem structures. The analysis identifies 99 distinct structures spanning six subjects and seven transformation types (Figure~\ref{fig:general-math-diversity-coverage}). These general-math annotations depend on the model and rubric and have not been independently validated by human annotators.
+\par\end{samepage}
+
+\endgroup
+
+\begin{samepage}
+\section{Prompts}
+\label{app:prompts}
+\label{app:setter-prompt}
+\label{app:solver-prompt}
+\label{app:soft-verifier-prompts}
+
+{Figures~\ref{fig:integration-prompts}--\ref{fig:soft-verifier-prompts} present the setter, solver, and verifier prompts; Figures~\ref{fig:cold-sft-integration-1}--\ref{fig:cold-sft-math} present the teacher prompts used to collect cold-SFT demonstrations.}
+
+\subsection{\texorpdfstring{{Setter, Solver, and Verifier Prompts}}{Setter, Solver, and Verifier Prompts}}
+
+\begin{figure}
+\caption{{Prompts for indefinite integration: (a) setter and (b) solver.}}
+\end{figure}
+\par\end{samepage}
+
+\begin{figure}
+\caption{{Prompts for general math: (a) setter and (b) solver.}}
+\end{figure}
+
+\begin{figure}
+\caption{{Soft-verifier prompt: (a) system message and (b) user message.}}
+\end{figure}
+
+\subsection{\texorpdfstring{{Cold-SFT Data Collection}}{Cold-SFT Data Collection}}
+{Cold-SFT uses the setter input templates in Figures~\ref{fig:integration-prompts}(a) and~\ref{fig:general-math-prompts}(a). Demonstrations for both tasks are collected from \texttt{deepseek-chat}. The integration teacher prompt spans Figures~\ref{fig:cold-sft-integration-1}--\ref{fig:cold-sft-integration-3}; the general-math teacher prompt appears in Figure~\ref{fig:cold-sft-math}.}
+
+\begin{figure}
+\caption{{Integration teacher prompt for cold-SFT: (a) system message and (b) user message, part 1 of 3. The user message continues in Figures~\ref{fig:cold-sft-integration-2}--\ref{fig:cold-sft-integration-3}.}}
+\end{figure}
+
+\begin{figure}
+\caption{{Integration teacher prompt for cold-SFT, continued: user message, part 2 of 3.}}
+\end{figure}
+
+\begin{figure}
+\caption{{Integration teacher prompt for cold-SFT, continued: user message, part 3 of 3.}}
+\end{figure}
+
+\begin{figure}
+\caption{{General-math teacher prompt for cold-SFT: (a) system message and (b) user message.}}
+\end{figure}
+
+\par\noindent\begin{minipage}{\textwidth}
+\setlength{\parskip}{5.5pt}
+\section{Asset Licenses}
+\label{app:licenses}
+
+\paragraph{Models and software.}
+The \href{https://huggingface.co/Qwen}{Qwen3 and Qwen3-Embedding models}, \href{https://github.com/volcengine/verl/blob/main/LICENSE}{verl}, and \href{https://github.com/vllm-project/vllm/blob/main/LICENSE}{vLLM} use Apache 2.0; \href{https://github.com/sympy/sympy/blob/master/LICENSE}{SymPy} uses BSD-3-Clause. {\href{https://github.com/LiveCodeBench/LiveCodeBench/blob/main/LICENSE}{LiveCodeBench's evaluation code} uses MIT. The \href{https://github.com/Chengsong-Huang/R-Zero}{R-Zero repository} does not state an overall license; Apache-licensed inherited components do not specify terms for its own additions.}
+
+\paragraph{Benchmark data.}
+The \href{https://huggingface.co/datasets/hendrycks/competition_math}{MATH}, \href{https://huggingface.co/datasets/openai/gsm8k}{GSM8K}, \href{https://github.com/openai/human-eval/blob/master/LICENSE}{HumanEval}, \href{https://huggingface.co/datasets/cruxeval-org/cruxeval}{CRUXEval}, and \href{https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro}{MMLU-Pro} releases list MIT licenses; \href{https://huggingface.co/datasets/evalplus/humanevalplus}{HumanEval+} uses Apache 2.0. \href{https://huggingface.co/datasets/Idavidrein/gpqa}{GPQA-Diamond} uses CC BY 4.0, with access terms prohibiting public disclosure of its examples. {The official \href{https://huggingface.co/datasets/Hothan/OlympiadBench}{OlympiadBench data release} and the \href{https://huggingface.co/datasets/project-numina/aimo-validation-aime}{upstream source of AIME 2024} list Apache 2.0. \href{https://huggingface.co/datasets/MathArena/aime_2026}{MathArena's AIME 2026 release} and the \href{https://ocw.mit.edu/pages/privacy-and-terms-of-use/}{MIT OpenCourseWare materials underlying Minerva} use CC BY-NC-SA 4.0. AMC and AIME problems originate from the MAA; the \href{https://huggingface.co/datasets/zwhe99/amc23}{AMC 2023} and \href{https://huggingface.co/datasets/yentinglin/aime_2025}{AIME 2025} mirrors used here do not declare licenses.}
+
+{LiveCodeBench's authors describe academic evaluation under fair use in Appendix A.1 of their paper~\citep{jain2024livecodebench}; its dataset card leaves the Creative Commons variant unspecified. We use its problems only for evaluation.}
+
+\paragraph{Integration problem sources.}
+{\href{https://openreview.net/forum?id=8hRp0Ht108}{AntiderivBench} (Piotrowski and Yang, 2025) derives from \href{https://math.mit.edu/~yyao1/integrationbee.html}{MIT Integration Bee} and was obtained from its OpenReview supplement, which does not specify a dataset license. Other integration problems were collected from online sources without specified licenses, including digitized versions of \emph{Methods and Techniques of Integration} (Jin, Gu, and Mao, 2017) and \emph{Solutions to Demidovich's Problems in Mathematical Analysis}, Vol.\ 3 (Fei and Zhou, 4th ed., 2012).}

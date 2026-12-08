@@ -1,0 +1,1280 @@
+% paper_id: 2511.19399
+% compute information is masked as [REDACTED]
+\begin{icmlauthorlist} \end{icmlauthorlist}
+
+\begin{center}\end{center}
+
+\begin{abstract}
+ This allows the rubrics to incorporate newly explored information from search and contrasting model responses, enabling better fact checking and more discriminative on-policy feedback.
+
+Across four long-form deep research benchmarks in science, healthcare, and general domains, DR Tulu\xspace substantially outperforms existing open deep research agents (by 15.6\% over Tongyi DR on average) and matches or exceeds proprietary deep research agents (by 0.7\% over OpenAI DR on average), while being significantly smaller and cheaper per query ($ 1000\times$ cheaper than OpenAI DR per query).
+
+\end{abstract}
+
+\begin{figure}
+\caption{\textbf{Performance vs.~cost of deep research models.} We report average performance over 4 long-form DR benchmarks (ScholarQA-CSv2, HealthBench, ResearchQA, and DeepResearchBench) against inference cost (USD per query on ScholarQA-CSv2).
+        DR Tulu\xspace-8B lies on the Pareto frontier, outperforming larger open models and matching proprietary models (Table~\ref{tab:main_results}).}
+\end{figure}
+
+\section{Introduction}\label{sec:intro}
+
+Deep research (DR) agents aim to produce in-depth, well-attributed answers to complex research tasks by planning, searching, and synthesizing information from diverse sources~\citep{openai2025deepresearch}.
+
+DR Tulu\xspace-8B is first finetuned on high-quality, naturally occurring user data, and then trained via a new method, \textbf{Reinforcement Learning with Evolving Rubrics (RLER)}, in which we construct and maintain rubrics that {\it co-evolve} with the policy model during training.
+
+DR Tulu\xspace-8B outperforms the strongest open 8--32B models, including previous state-of-the-art Tongyi DR 30B~\citep{team2025tongyi}, by 4.8--41.8 percentage points on four long-form DR benchmarks---AstaBench-ScholarQA-CS2 (SQAv2)~\citep{asai2024openscholar,bragg2025astabench}, DeepResearchBench~\citep{du2025deepresearch}, ResearchQA~\citep{yifei2025researchqa}, and HealthBench~\citep{arora2025healthbench}.
+
+We further construct {\bf GeneticDiseasesQA}, a challenging clinical deep research dataset that requires models to search for and synthesize supporting evidence to assess the therapeutic eligibility of disease-causing genetic variants.
+
+Our analysis shows that RLER improves the model's ability to produce more comprehensive and in-depth long-form responses with accurate citations, yielding gains of 6.4--16.0 points on top of the finetuned model across the four benchmarks.
+
+\section{Preliminaries}
+
+This section covers the Deep Research formulation and rubrics-as-rewards preliminaries.
+
+\textbf{Problem formulation.}\label{sec:problem}
+We consider a \emph{deep research model} to be a language model (LM) equipped with search-related tools.
+Each tool takes a query and arguments, returning textual resources that can be cited in the model’s answer.
+
+Concretely, we define the model's action space as \{\styledtext{oc-cyan-8}{oc-cyan-0}{\texttt{ think }\xspace}, \styledtext{oc-pink-8}{oc-pink-0}{\texttt{ tool }\xspace}, \styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}, \styledtext{oc-lime-8}{oc-lime-0}{\texttt{ cite }\xspace}\}.
+At each step, the model samples an action and its associated content or arguments.
+If the sampled action belongs to $\{\text{\styledtext{oc-cyan-8}{oc-cyan-0}{\texttt{ think }\xspace}},\text{\styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}},\text{\styledtext{oc-lime-8}{oc-lime-0}{\texttt{ cite }\xspace}}\}$, the output is appended to the context.
+If the sampled action is $\text{\styledtext{oc-pink-8}{oc-pink-0}{\texttt{ tool }\xspace}}$, the model executes the tool call, receives the tool observation, and appends it to the context.
+The process continues until the model chooses the action $\text{\styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}}$, producing the final answer.
+We refer to Appendix~\ref{app:problem_formulation} for formal definitions and the specification of tool protocol tokens.
+
+\textbf{Rubrics as rewards.}
+\label{sec:rler-preliminaries}
+Rubrics define explicit evaluation criteria for assessing the quality of (typically long-form) model responses~\citep{viswanathan2025checklists,gunjal2025rubrics}. We consider sample-wise rubrics, in which the evaluation criteria are specified on a per-example basis in natural language:
+Given a question $x$ with associated rubrics $\mathcal{R}_x=\{(r_{x,k}, w_{x,k})\}_{k=1}^K$, where $r_{x,k}$ denotes a rubric item and $w_{x,k}\in\mathbb{R}$ its weight, we evaluate a final response $y$ using the rubric-based score
+\begin{equation}\label{eq:rubric_score}
+S(x,y)=\frac{\sum_{k=1}^K w_{x,k}\,\textsc{Judge}(r_{x,k}, y)}{\sum_{k:\,w_{x,k}>0} w_{x,k}} .
+\end{equation}
+Each rubric is evaluated by a judge LM that outputs $\{0, 0.5, 1\}$ based on how well $y$ satisfies $r_{x,k}$.
+During training, we optimize the expected rubric score over the training questions using RL.
+Using rubrics as rewards offers several advantages: their concrete, well-defined items reduce susceptibility to judge model bias and promote objective evaluation, yielding consistent and comparable scores across different LLM-as-a-judge runs.
+
+\section{RLER: Reinforcement Learning with Evolving Rubrics}\label{sec:reward}
+
+\label{sec:rler_main_section}
+
+\begin{figure}
+\caption{\textbf{Training with RLER.}
+Given an instance, the policy LM $\pi_{\theta_t}$ samples rollouts by interacting with the environment. A rubric LM proposes new rubrics from the rollouts and the current rubric buffer. We score rollouts with these rubrics to update $\pi_{\theta_t}$, then add and prune rubrics to keep a fixed-size buffer with the highest rollout-score variance.
+    }
+\end{figure}
+
+Despite the recent adoption of rubrics for evaluation, these approaches typically rely on human experts to write and iteratively refine the rubrics~\citep{arora2025healthbench,du2025deepresearch,sharma2025researchrubrics}, or assume the availability of reference answers~\citep{gunjal2025rubrics}.
+
+Automating and scaling rubric generation for training remains challenging:
+Long-form questions are often under-specified and admit many plausible notions of quality, making a small set of fixed criteria inadequate for training. Deep research tasks are also knowledge-intensive and require grounding claims in a broad, evolving body of external knowledge beyond an LM’s parametric knowledge. As a result, closed-book static LM-generated rubrics risk missing evidence, subtle errors, and are vulnerable to reward hacking.
+
+To address these challenges, we
+
+introduce \textit{Reinforcement Learning with Evolving Rubrics (RLER)} for long-form deep research, using rubrics that are \textit{instance-specific}, \textit{grounded in external knowledge}, and \textit{co-evolve with the policy model}.
+
+\subsection{Search-Augmented Evolving Rubrics}
+\label{sec:rlar-rubrics}
+
+The key intuition behind RLER is to improve rubric quality by providing the rubric generator with \textit{privileged information} that is unavailable to the policy during generation, thereby creating a generation–verification gap.
+
+Concretely, our design leverages two forms of privileged information:
+(1) external knowledge retrieved from multiple search rollouts, which supports fact verification; and
+(2) multiple independently sampled model responses, which provide contrastive signals for assessing relative quality.
+
+We next detail our RLER framework, covering rubric initialization, online rubric evolution with buffer management, and auxiliary format and citation rewards (Figure~\ref{fig:main_workflow}; Algorithm~\ref{alg:rubric-training}).
+
+\textbf{Initial search-based rubrics.}
+For each training prompt $x$, we build a customized rubric buffer to store evolving rubrics that are dynamically updated during training.
+Before training, we initialize the rubric buffer with search-based rubrics.
+Specifically, for each $x$, we first perform $ \textsc{Search}(x)$ to fetch relevant documents via web search API using the original question.
+We then concatenate the retrieved documents with the question $x$ and feed them into an LM, $\mathcal{G}_{\text{rubric}}$, to produce a set of initial rubrics that will be persistently used throughout RL training:
+$\mathcal{R}^{\text{persist}}_x = \{R_1, R_2, \dots, R_{K_s}\}$,
+where $K_s$ denotes the number of persistent rubrics.
+
+\textbf{Evolving rubrics during training.}
+During training, we add a new set of evolving
+rubrics to the active rubric buffer, $\mathcal{R}^{\text{active}}_x$, which are used for scoring.
+In each step, for every prompt $x$ and its corresponding set of responses $\{y_i\}_{i=1}^G$, where $G$ denotes the number of rollouts,
+we concatenate the prompt $x$, all sampled responses $\{y_i\}_{i=1}^G$ (including the search context and final answers), and the existing rubric pool
+$\mathcal{R}_x = \mathcal{R}^{\text{persist}}_x \cup \mathcal{R}^{\text{active}}_x$
+ as input to $\mathcal{G}_{\text{rubric}}$, obtaining a set of \textit{evolving rubrics}
+$\mathcal{R}^{\text{new}}_x = \mathcal{G}_{\text{rubric}}\!\left(x, \{y_i\}_{i=1}^G, \mathcal{R}_x\right)$.
+Specifically, we instruct the LM to generate two types of evolving rubrics:
+(1) \textit{positive rubrics}, which capture strengths or new, relevant knowledge explored by the current policy but not yet reflected in $\mathcal{R}_x$, and
+(2) \textit{negative rubrics}, which summarize common undesirable behaviors, such as reward hacking observed across responses. For example, verbatim copying of retrieved content to maximize citation precision can be identified and suppressed by negative rubrics.
+Appendix~\ref{app-evolving-rubric-prompt} presents rubric generation prompts.
+
+\textbf{Rubric buffer management.}
+\label{sec:rubric_buffer_management}
+Without appropriate management, the number of rubrics would grow linearly during training as new rubrics are continuously generated.
+To maintain a compact yet informative set, we developed a rubric buffer management strategy that filters, merges, and ranks rubrics based on their \textit{discriminative} power.
+After every GRPO rollout, we score all responses $\{y_i\}_{i=1}^G$ using the current active rubrics and obtain rubric-level scores.
+Rubrics with zero variance in their corresponding rewards are removed as they offer no discriminative value.
+We then compute the standard deviation
+for each remaining rubric and rank them by the standard deviation in descending order.
+To limit evaluation cost, we retain only the top $K_{\max}$ rubrics with the highest standard deviation values.
+
+In addition to evolving rubrics, we introduce three auxiliary rewards---format, search, and citation rewards---to encourage correct formatting, effective use of search and high-quality citations that support relevant claims.
+We detail these auxiliary rewards in Appendix~\ref{sec:citation_format_rewards}.
+
+\section{DR Tulu\xspace with Open Infrastructure and Training Recipe}
+
+Building on RLER, we train \textbf{DR Tulu\xspace-8B} starting from Qwen3-8B~\cite{yang2025qwen3}. This section describes our agent infrastructure and the SFT-then-RL training recipe.
+
+\subsection{DR Tulu\xspace Agent Infrastructure: \texttt{dr-agent-lib}}
+\label{subsec:infra}
+
+DR agents require an extensible, scalable, and user-friendly tool infrastructure for diverse search and browsing APIs. We develop \texttt{dr-agent-lib}, an agent library with three core features: (i) a unified MCP-based tool backend integrating local and API-based web search and browsing tools (Table~\ref{tab:agent-tools}); (ii) a high-concurrency backend with global caching and asynchronous process locking for efficient, rate-limit-aware tool execution; and (iii) a lightweight, composable prompt layer enabling fine-grained control over search workflows and configurations. For training, we implement an auto-search workflow (Appendix~\ref{sec:dr-tulu-prompt}) using \texttt{google\_search} (query $\rightarrow$ top web snippets), \texttt{web\_browse} (URL $\rightarrow$ crawled page text), and \texttt{paper\_search} (query $\rightarrow$ paragraphs from papers).
+
+\subsection{Supervised Fine-Tuning for Cold Start}
+\label{subsec:sft}
+
+We apply supervised fine-tuning (SFT) as a cold start to distill common search patterns from a teacher model into the initial model, improving early rollout quality and accelerating subsequent RL training (ablations in \S\ref{sec:analysis}).
+
+\textbf{Prompts.}~~We curate or synthesize both long-form and short-form prompts. Long-form queries are real user queries collected from {SearchArena}~\citep{miroyan2025search} and {OpenScholar}~\citep{asai2024openscholar}, covering general-domain and scientific-domain questions, respectively. To address large quality variation in real-world queries~\citep{cao2025out}, we apply a prompt-filtering stage in which an LM scores each prompt on a 1-5 scale. Short-form prompts are drawn from existing datasets, including HotpotQA~\citep{yang-etal-2018-hotpotqa}, TaskCraft~\citep{shi2025taskcraft}, WebWalker-Silver~\citep{wu2025webwalker}, and MegaScience~\citep{fan2025megascience}, supplemented with challenging synthetic prompts inspired by PopQA~\citep{mallen-etal-2023-trust}. Details are in Appendix~\S\ref{app_sec:details_sft}.
+
+\textbf{Teacher trajectories.}~~Given each prompt, we instruct GPT-5 to generate a trajectory, including simulated reasoning, tool use, and the final answer, using a system prompt that specifies the aforementioned auto-search workflow. We apply two rejection-sampling filters: (i) retaining only trajectories that follow the expected tool-calling and answer formats, and (ii) for short-form prompts, discarding trajectories whose final answers do not match the gold answers, following prior work~\citep{jin2025search,li2025webthinker}. This process yields 16K SFT trajectories  (Appendix Table~\ref{tab:sft_data_stat}).
+
+\subsection{Online RL with Asynchronous Tool Calls}
+\label{subsec:rl}
+
+We further train DR Tulu\xspace-8B using RLER with a customized variant of GRPO~\citep{shao2024deepseekmath}. Training proceeds by iteratively generating agentic rollouts with real tool calls and scoring the model’s final answers against evolving rubrics.
+
+RL training focuses exclusively on long-form questions. Using the same LM-based filtering procedure as in long-form SFT, we collect approximately 5K prompts from SearchArena~\citep{miroyan2025search} and OpenScholar~\citep{asai2024openscholar}, and an additional 4K prompts from RaR~\citep{gunjal2025rubrics} to increase data diversity.\footnote{For RaR prompts, we initialize training with the dataset-provided rubrics rather than generating search-based rubrics, while still maintaining evolving rubrics during training.}
+Despite sourcing from multiple datasets, the collected prompts remain partially out-of-distribution relative to our evaluation datasets.
+
+We train using GRPO~\citep{shao2024deepseekmath} based on the Open-Instruct implementation~\citep{lambert2025tulu}, incorporating token-level loss~\citep{yu2025dapoopensourcellmreinforcement}, 1-step asynchronous training~\citep{noukhovitch_asynchronous_2024}, tool output masking~\citep{jin2025search}, and sample packing for improved efficiency. We further adopt asynchronous tool calling~\citep{jiang2025verltool}, where tool requests are dispatched immediately upon triggering during rollout generation, rather than waiting for batch completion. Additional training details and hyperparameters are provided in Appendix~\ref{app:rl_hyperparameters}.
+
+\subsection{Experimental Settings}
+\paragraph{Benchmarks.}
+We evaluate deep research agents on four long-form, open-ended benchmarks: \textbf{HealthBench}~\citep{arora2025healthbench} for healthcare, \textbf{ResearchQA}~\citep{yifei2025researchqa}, \textbf{AstaBench-ScholarQA-CS2} (SQAv2;~\citealt{asai2024openscholar,bragg2025astabench}) for scientific literature synthesis, and \textbf{DeepResearchBench} (DRB;~\citealt{du2025deepresearch}) for general-domain deep research. All benchmarks require long-form responses and are evaluated using human-written or human-verified rubrics following official protocols.
+
+ None of these models was evaluated on realistic long-form benchmarks, as their training primarily targets short-form QA.
+
+ SFT is conducted on [REDACTED] node ([REDACTED]) for 5 epochs, totaling [REDACTED]; SFT hyperparameters are provided in Appendix \ref{app:sft_hyperparameters}. RL training uses the hyperparameters in Appendix~\ref{app:rl_hyperparameters}.  We use GPT-4.1-mini (\texttt{gpt-4.1-mini-2025-04-14}) as the LM judge, and GPT-4.1 as the rubric generator.
+
+\subsection{Main Results}
+\label{sec:main_result}
+We report overall results across four long-form datasets in Table~\ref{tab:main_results}.
+
+\begin{figure}
+\caption{{\bf Comparison of DR agents GeneticDiseasesQA.}
+     \textit{Final Answer}: proportion of expert-annotated facts recovered in responses. \textit{Evidence Support}: the proportion of cited claims that are fully supported by the original text of the cited source. \textit{Evidence Quality}: whether the type of supporting evidence requested is present. \textit{Evidence Synthesis}: whether there was a statement addressing the relationship between multiple sources. Results for DR Tulu\xspace-8B (RL) and Qwen3-8B + Our Search are reported as the average of 10 trials. The remaining agents are reported as the average of 3 trials, given the high costs and inference times for proprietary deep research systems.}
+\end{figure}
+
+\textbf{DR Tulu\xspace-8B outperforms all open deep research models on long-form tasks.}
+Across four open-ended long-form benchmarks, DR Tulu\xspace-8B (RL) achieves the strongest performance among all open deep research models, with an average score of 65.6, exceeding the best prior open baseline (Tongyi Deep Research-30B) by 15.6 points.
+
+WebThinker-32B, with its heavily engineered report-mode inference, boosts long-form performance (+21.3 points vs. default) but still trails DR Tulu\xspace-8B on every benchmark, despite using a much larger 32B backbone.
+
+Ai2 ScholarQA, which is designed for scientific literature synthesis and uses a closed backbone (Claude Sonnet), performs competitively on SQAv2 but lags behind DR Tulu\xspace-8B on HealthBench and DeepResearchBench, resulting in a lower overall average.
+
+\textbf{DR Tulu\xspace-8B matches or outperforms proprietary deep research systems.}
+DR Tulu\xspace-8B achieves the strongest performance among all systems on SQAv2 and matches or exceeds proprietary deep research systems across the remaining long-form benchmarks.  We further observe that GPT-5 + Search and Gemini3 Pro + Search outperform their corresponding deep research variants on some datasets, suggesting that underlying base model capability plays a critical role in addition to the research pipeline itself. Notably, despite being built on an 8B open model, DR Tulu\xspace-8B remains on par with, or even outperforms, these proprietary, larger-scale systems.
+
+\subsection{Application: Researching Pathogenic Gene Variants}
+\label{sec:application_eval}
+
+To evaluate DR Tulu\xspace on a realistic, expert-driven deep research task, we study pathogenic variant interpretation in clinical genetics. In collaboration with medical experts, we curate questions that reflect real-world deep research challenges in diagnosing rare genetic diseases.
+
+We introduce \textbf{GeneticDiseasesQA}, a dataset of 47 expert-curated questions covering 24 pathogenic gene variants, which requires aggregating heterogeneous evidence from biological databases, research literature, and case reports.  Questions focus on molecular consequences, disease mechanisms, and therapeutic evidence. For each question, models generate a long-form, citation-backed report. Evaluation criteria—\textit{Final Answer}, \textit{Evidence Support}, \textit{Evidence Quality}, and \textit{Evidence Synthesis}—are illustrated in Figure~\ref{fig:genetic_disease_qa}, with additional details in Appendix~\ref{app:genetic_disease_eval}.
+
+\textbf{Results.}
+Figure~\ref{fig:genetic_disease_qa} compares DR Tulu\xspace-8B (RL) against Qwen3-8B + search, Ai2 ScholarQA, Gemini 3 Pro + Search, GPT-5 + Search, and OpenAI Deep Research (o4-mini). \textit{Evidence Support} is computed from cited snippets; for systems that return only URLs, we retrieve webpage content via Jina browsing. We exclude baselines without traceable citations. DR Tulu\xspace-8B substantially improves over Qwen3-8B across all metrics and outperforms Ai2 ScholarQA on \textit{Final Answer} correctness. While GPT-5 and Gemini-based systems achieve higher \textit{Final Answer} scores, DR Tulu\xspace-8B remains competitive on \textit{Evidence Support}, \textit{Evidence Quality}, and \textit{Evidence Synthesis}, highlighting its strength in reliable multi-source reasoning. Overall, these results show that DR Tulu\xspace-8B generalizes effectively to unseen, real-world deep research tasks in expert domains.
+
+\section{Analysis}\label{sec:analysis}
+
+We conduct a set of analyses on DR Tulu\xspace. Unless otherwise specified, this section uses the DR Tulu\xspace SFT checkpoint and an early DR Tulu\xspace RL checkpoint at 1k training steps.
+
+\subsection{Evaluation on Short-form QA Tasks}
+\label{sec:short_form}
+
+Although our RLER training targets long-form, open-ended deep research, our SFT mixture intentionally includes short-form, verifiable QA tasks that require search, enabling the model to handle both concise and multi-paragraph responses. We therefore evaluate how well our SFT and RL models generalize to short-form queries.
+
+We evaluate short-form QA on \textbf{SimpleQA}~\citep{wei2024measuring}, \textbf{WebWalkerQA}~\citep{wu2025webwalker}, and \textbf{2Wiki}~\citep{ho-etal-2020-constructing}. Following prior work~\citep{li2025webthinker,wei2024measuring}, we use an LLM judge to assess answer correctness and report Pass@1 accuracy with GPT-4.1 as the LLM judge. For efficiency, we evaluate on 1{,}000 randomly sampled questions each from SimpleQA and 2Wiki.
+
+Table~\ref{tab:short_form_results} shows that DR Tulu\xspace performs competitively on short-form QA benchmarks. The SFT stage yields substantial gains over the Qwen3-8B + Our Search baseline, demonstrating the effectiveness of our SFT data for short-form QA. Notably, although RL training uses only long-form prompts and explicitly optimizes long-form generation, DR Tulu\xspace (RL) achieves further improvements on short-form QA, increasing the overall average by 3.3 points, indicating strong cross-task generalization.
+
+\subsection{Analysis on Training and Inference}
+\label{sec:analysis_on_training}
+
+\paragraph{SFT benefits from mixed supervision but shows diminishing returns on long-form tasks.}
+Figure~\ref{fig:sft_ablation} shows that combining long-form and short-form data during SFT is important: removing long-form data substantially degrades performance on all long-form benchmarks, while removing short-form data leaves long-form performance largely unchanged but noticeably hurts short-form tasks such as 2Wiki. These results indicate that short-form supervision alone does not reliably transfer to open-ended deep research, whereas retaining a modest short-form component helps preserve general-purpose behavior without sacrificing long-form performance. Scaling SFT data yields clear early gains across tasks, with long-form benchmarks showing substantial improvements with as little as 5\% of the data and largely saturating beyond 50\%, while short-form tasks (especially 2Wiki) continue to benefit from additional data up to the full dataset. Although full-data SFT slightly reduces SQAv2 citation scores, overall short-form accuracy remains strong, and subsequent RL training recovers citation performance, motivating our use of the full SFT dataset followed by RL.
+
+\begin{table}[t]
+\small
+\resizebox{\linewidth}{!}{
+    \centering
+    \begin{tabular}{lcccc}
+    \toprule
+     & SimpleQA & 2Wiki & WebWalker &  Avg. \\\midrule
+        \textcolor{gray}{\it Naive RAG} & \\
+        Qwen3-8B & 52.6 & 18.9 & 8.8 &26.8 \\
+        QwQ-32B & 57.2 & 34.2 & 10.1 & 33.8\\ \midrule
+        \textcolor{gray}{\it Open Deep Research (Ours)} & \\
+        Qwen3-8B + Our Search & 70.5 & 44.0 & 27.9 & 47.5   \\
+        \rowcolor{pink!20} DR Tulu\xspace-8B (SFT) & 75.5 & 66.5 & 31.9 & 58.0 \\
+
+        \rowcolor{pink!20} DR Tulu\xspace-8B (RL) & 75.9 & 68.9 & 39.0 & 61.3  \\
+    \bottomrule
+    \end{tabular}
+    }
+    \caption{{\bf Short-form results.} We report short-form performance for our SFT and RL variants to analyze how each training stage affects short-form behavior. All scores are computed from top-1 predictions under a unified evaluation pipeline.
+
+    }
+    \label{tab:short_form_results}
+\end{table}
+
+\begin{figure}
+\caption{\textbf{Ablation of SFT training data.} We ablate SFT training data in terms of the mixture of data and the scale of training data. We train models with varying sizes of SFT data (5\%, 10\%, 100\%; 0\% indicates the Qwen3-8B + \texttt{dr-agent-lib} results) as well as two SFT subsets, long-form data only (LF only) and short-form data only (SF only).}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Our full SFT mix performs best during RL.} We vary the model used for RL training, keeping data and hyperparameters constant. Note that the x-axis is not uniform in the gray area. Performance is average across Healthbench, SQAv2, DRB.}
+\end{figure}
+\begin{figure}
+\caption{\textbf{RLER consistently improves performance during RL training.} We train models with only our initial search-based rubrics and with RLER. We also compare to using no RL and using purely random rewards. Performance is average across Healthbench, SQAv2, DRB.}
+\end{figure}
+
+\begin{table}[t!]
+\resizebox{0.48\textwidth}{!}{
+    \centering
+    \footnotesize
+    \begin{tabular}{l l l l l | l}
+    \toprule
+         & SQAv2 & Health & Research & DRB & Avg. \\
+    \midrule
+        DR Tulu (SFTv0.1) & 73.4 & 37.5 & 68.6 & 39.4 & 54.7 \\ \hdashline
+        General rubrics
+        & 80.6
+        & 36.0
+        & 65.0
+        & 37.5
+        & 54.8\\
+
+        Closed-book rubrics
+        & 83.2
+        & 34.8
+        & 66.6
+        & 37.6
+        & 55.6 \\
+
+        Initial search-based rubrics
+        & 82.8
+        & 37.9
+        & 66.9
+        & 39.3
+        & 56.7 \\
+
+    \bottomrule
+    \end{tabular}
+    }
+    \caption{{\bf Search-based static rubrics work best.} We train using different static rubrics using RL for 500 steps, starting from an intermediate SFT checkpoint (SFT v0.1).
+    ``Initial search-based rubrics'' refers to an ablation of RLER without evolving rubrics generated during training.
+    Search-based rubrics consistently outperform both general rubrics and closed-book rubrics that are not grounded in up-to-date information.
+
+    }
+    \label{tab:long-form-abl-rubric}
+
+\end{table}
+
+\textbf{RL benefits from stronger SFT models and longer training.}
+We ablate the effect of using different SFT cold start datasets on RL in Figure~\ref{fig:rl_trajectory}, tracing performance up to 4000 training steps.
+Beginning RL directly from Qwen3 (no SFT cold start) dramatically improves scores over Qwen3-8B with no training, but still underperforms using even a small amount of high-quality SFT data (5\% of our full mixture) as cold-start data for the RL training. Using a larger amount of SFT data (i.e., our full SFT mixture) further improves performance.
+Extended RL training was crucial to performance: in some cases, evaluations that initially seemed flat (e.g., DRB) improved with extended RL training.
+We found that higher train reward (i.e., reward during RL training) did not necessarily correspond to higher downstream reward; see Appendix~\ref{sec:mismatch_rl_training} for details.
+We also experiment with using an `on-policy SFT' model as a starting point, which we provide further details on in Appendix~\ref{app:onpolicy_sft_rl_results}.
+Finally, we find that our training is robust to tool errors, with the model improving performance even after extended training with a tool that consistently errors. Appendix~\ref{app:full_rl_training_curves} provides details and the full RL training curves.
+
+\textbf{Evolving rubrics improve over initial rubrics alone.}
+We ablate evolving rubrics and compare them against RL with static, search-augmented rubrics only in Figure~\ref{fig:rler_ablation}.
+Removing evolving rubrics results in up to a 2-point drop in average performance, with the gap widening over training as evolving rubrics capture new knowledge the model explores.
+Both approaches outperform random rewards instead of rubric-based rewards, ensuring that our results are not due to spurious behaviors in Qwen-based models~\citep{shao2025spurious}.
+Finally, branching a single training run with and without the citation reward enabled yields comparable performance (Appendix~\ref{app:citation_reward_ablation}), indicating that RLER's rubric reward, rather than auxiliary signals, drives the gains.
+
+\textbf{RLER does not rely on a strong proprietary judge.}
+We additionally replace GPT-4.1 and GPT-4.1-mini with Qwen3-8B---the same initial model used to train DR Tulu\xspace---as both the rubric generator and the LM judge in Table~\ref{tab:open_judge_ablation_results}).
+After 1000 RL steps, the open-judge variant still gains $+4.4$ average points over the SFT checkpoint, only $1.3$ points behind the GPT-judge configuration ($+5.7$). Combined with the fact that GPT-4.1 and GPT-4.1-mini themselves perform poorly on deep research tasks, this indicates that RLER's gains do not stem from distilling a stronger proprietary judge, and the recipe transfers to settings without access to such models.
+
+\begin{table*}[t!]
+    \centering
+    \small
+    \begin{tabular}{lcccc|c}
+    \toprule
+          &  SQAv2 & HealthBench & ResearchQA & DRB & Average \\
+    \midrule
+        Qwen3-8B + Our Search & 57.2 & 5.9 & 46.3 & 18.2 & 31.9 \\
+        \quad + SFT & 72.3 & 38.1 & 68.5 & 39.0 & 53.9  \\
+        \quad + RL (1000 steps, GPT-judge) &  \bf 85.8 &  \bf 42.2 & \bf 70.2 & \bf 40.1 & \bf 59.6 \\
+        \quad + RL (1000 steps, Qwen3-8B-judge) &  85.3 &  39.7 & 69.2 & 39.1 & 58.3 \\
+    \bottomrule
+    \end{tabular}
+    \caption{{\bf Comparing using GPT-4.1 and Qwen3-8B as a judge model and rubric generator.} For GPT-judge, we use GPT-4.1-mini as the judge, and GPT-4.1 as the rubric generator. For Qwen3-8B-judge, we use Qwen3-8B as both judge and generator. Using Qwen3-8B only underperforms using GPT models by 1.3 points, while still outperforming the SFT baseline by 4.4 points.}
+    \label{tab:open_judge_ablation_results}
+\end{table*}
+
+\textbf{Search-based rubrics outperform closed-book rubrics.} We ablate the effect of using different static rubrics (i.e., without adding evolving rubrics) during RL training in Table~\ref{tab:long-form-abl-rubric}. We run RL training (w/o ER) for 500 steps on top of an intermediate SFT checkpoint using three different rubric setups: (1) general rubrics, in which we use a simple prompt and LM judge to score model outputs (see Appendix~\ref{sec:general_rubric_prompt} for prompt); (2) closed-book rubrics, which are generated without access to any search information; (3) search-based rubrics, which are generated with knowledge from an initial search (See Appendix~\ref{sec:rlar-analysis} for details). For these runs, we use only OpenScholar training samples. Search-based rubrics perform best overall, while a single general rubric shared across samples underperforms the SFT baseline.
+
+\paragraph{Evolving rubrics improve over initial rubrics alone.} We additionally ablate using evolving rubrics on top of search-based rubrics in Figure~\ref{fig:rl_trajectory} (right), training for 2500 steps. We find that removing RLER leads to up to a 2-point drop in performance, with the gap widening over training as evolving rubrics capture new knowledge the model explores.
+
+\paragraph{Open rubric judge ablations.}
+
+We additionally experiment with using a fully open model as the judge model for citation and rubric scoring, as well as for generating the evolving rubrics during RL training. We use Qwen3-8B as the judge and generation model and run training for 1000 steps, with the citation reward only turned on for the initial 650 steps as in the main run. We also note that due to context length limitations, we only pass the final answers to the rubric generator, as opposed to the full output trajectory. We present our results in Table~\ref{tab:open_judge_ablation_results}. We compare to our main training run at 1000 steps, in which we used GPT-4.1-mini as the LM judge and GPT-4.1 as the rubric generator.
+
+We find that using an open judge can still improve over SFT alone by over 4 points, although it underperforms using GPT models by roughly 1 point. This suggests that Qwen3-8B is still capable of acting as a judge and rubric generator despite being generally less performant than GPT-4.1-mini and GPT-4.1. Importantly, this also shows that \textbf{RLER does not rely on the presence of a stronger model}, as Qwen3-8B is precisely the starting model used for training DR Tulu\xspace. We leave further exploration of using open-weights or even the model under training itself as the rubric judge and generator to future work.
+
+\textbf{Tool usage adapts to each task’s information needs.}
+Figure~\ref{fig:tool_distributions} shows that \texttt{paper\_search} (our scientific-paper search) dominates on SQAv2, consistent with its focus on literature understanding.
+In contrast, \texttt{web\_search} is the primary tool for HealthBench, DeepResearchBench, and SimpleQA, reflecting the broader, open-web information needs of these tasks.
+
+\appendix
+\section*{Appendix}
+
+\section{Discussion and Future Work}\label{app:discussion}
+
+In this section, we highlight key insights, challenges, and promising directions for future work.
+
+\paragraph{Evolving rubrics adapt the verifier based on the policy model's capabilities.}
+At each training step, we update our rubrics by contrasting the model’s current rollouts, which helps the new rubric criteria better distinguish those outputs. We can view this as making the training difficulty adaptive to the model’s evolving behavior. This approach aligns with the idea of training in \textit{adaptive environments}, which has been previously explored by adjusting prompts during training \citep{zeng2025rlve}. In contrast, we adapt the environment by updating the verifier (rubrics). Future work may consider jointly adapting both prompts and rubric criteria to further improve training efficiency.
+
+\begin{figure}
+\caption{\textbf{Knowledge coverage relationship visualization.} An abstract visualization of the knowledge coverage relationship between closed-book rubrics, initial search-based rubrics, and evolving search-based rubrics.
+  }
+\end{figure}
+\paragraph{A new dimension of scaling verifier compute: providing more privileged information to the judge.}
+Another perspective on RLER is that it creates a new way to scale the compute used by the verifier. While prior work focuses on increasing the reasoning tokens used by the reward model, often grounded in limited context~\citep{guo2025reward,chen2025rm}, we instead focus on enriching the information available to the verifier. This ``privileged information'' can include, but is not limited to: (1) contrastive model responses that help the verifier better understand the policy model’s capabilities; (2) external knowledge searches to validate factual accuracy; (3) detailed process information showing the step-by-step reasoning behind the policy’s final answer. While scaling up this information often increases context length and compute costs, it can extend the verifier’s capabilities far beyond what infinite reasoning tokens alone can achieve, leading to more informed and meaningful decisions under a fixed compute budget.
+
+\paragraph{Evolving rubrics can also be interpreted from the perspective of increasing knowledge coverage.}
+Figure~\ref{fig:new-abstract-knowledge-coverage} shows an abstract visualization of the knowledge coverage of different rubric types.
+Search expands the knowledge covered by the rubrics beyond the parametric knowledge of the rubric generator (an LM).
+Furthermore, evolving rubrics generated during training fold in new evidence discovered by the deep research policy during training rollouts, capturing knowledge that requires complex reasoning and planning to obtain, and allowing the evaluation criteria to evolve with the model's distribution.
+
+\paragraph{The train-test mismatch challenge.}
+When developing DR Tulu\xspace, we found that models that achieved the highest training reward did not necessarily achieve the highest downstream evaluation performance, although within the same run, higher training rewards usually correlated with better downstream performance; see Appendix~\ref{sec:mismatch_rl_training} for more details.
+We conjecture that this stems from a mismatch between the tasks, rubrics, and evaluation setups of the external benchmarks vs.~what we used for training.
+For instance, RL training uses a judge that differs from the judges used in downstream evaluations, which can lead to reward hacking toward preferences specific to the training-time judge.
+Moreover, external benchmarks often use expert-crafted or generated rubrics that may emphasize aspects not captured in our training rubrics.
+Some rubrics may not be clear from the question alone, making it challenging for models not trained on specific benchmarks. This underscores the value of fully open DR models like DR Tulu\xspace, which can be easily customized for downstream tasks.
+
+\paragraph{Adaptation to specialized domains.} Our experiments with GeneticDiseasesQA demonstrate that the RLER training recipe can generalize to specialized scientific domains, even without task-specific training. While the present work focuses on deep literature search and synthesis, many areas of scientific inquiry rely on information sourced from structured, domain-specific tools that operate over modalities beyond natural language (e.g., genomic sequences, molecular structures, transcriptomics, etc.). Incorporating these specialized data sources into training---or, better yet, training the model to flexibly use previously unseen tools just in time---would be a natural next step that permits the extension of DR Tulu\xspace to more complex scientific workflows.
+
+\section{Problem Formulation for Deep Research}\label{app:problem_formulation}
+
+Formally, let $\mathcal{T}=\{T_1,T_2,\ldots\}$ denote the available tools. Each tool $T_k$ takes a query $q$ with optional argument string $\alpha$ and returns an observation $o=T_k(q;\alpha)$. The model’s policy $\pi_\theta$ (with parameters $\theta$) operates autoregressively over a sequence of text $s$
+, initialized as $s_0=x$ (the task and system instructions).
+Concretely, we define the model's action space as \{\styledtext{oc-cyan-8}{oc-cyan-0}{\texttt{ think }\xspace}, \styledtext{oc-pink-8}{oc-pink-0}{\texttt{ tool }\xspace}, \styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}, \styledtext{oc-lime-8}{oc-lime-0}{\texttt{ cite }\xspace}
+\}, with corresponding protocol tokens:
+\begin{itemize}
+  \item \styledtext{oc-cyan-8}{oc-cyan-0}{\texttt{ think }\xspace}\ (\textcolor{oc-gray-7}{\texttt{<think></think>}}) uses the LM itself to plan next steps given the current state and information.
+  \item \styledtext{oc-pink-8}{oc-pink-0}{\texttt{ tool }\xspace}\ (\CallToolTok{TOOL\_NAME}) invokes one of multiple search-related tools.
+        The specific tool is chosen by setting the \texttt{name} attribute and tool-specific arguments.
+        \emph{Example:} {\color{oc-gray-7}\texttt{<call\_tool name="google\_search" k="10" lang="en">query</call\_tool>}}.
+        We append the tool's output, in plain text, to the context for subsequent steps.
+  \item \styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}\ (\textcolor{oc-gray-7}{\texttt{<answer></answer>}}) produces the final response and stops.
+  \item \styledtext{oc-lime-8}{oc-lime-0}{\texttt{ cite }\xspace}\ (\CiteTok{SOURCE\_ID}) is used within the answer to wrap claims in citation tags that point to the supporting source. Ideally, these citations should be as localized as possible (e.g., to a snippet within a webpage vs.~the entire webpage).
+\end{itemize}
+
+At each step $i$, the model samples an action and its content or arguments, $(a_i,\zeta_i)\sim \pi_\theta(\cdot\mid s_i)$, where $a_i$ specifies the action type: $a_i=\text{\styledtext{oc-cyan-8}{oc-cyan-0}{\texttt{ think }\xspace}}$ for generating reasoning text; $a_i=\text{\styledtext{oc-pink-8}{oc-pink-0}{\texttt{ tool }\xspace}}$ for calling the corresponding tool $T_k$ with query $(q_i,\alpha_i)$; $a_i=\text{\styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}}$ for producing the final answer; and $a_i=\text{\styledtext{oc-lime-8}{oc-lime-0}{\texttt{ cite }\xspace}}$ for wrapping claims in citations within the final answer.
+If $a_i\in\{\text{\styledtext{oc-cyan-8}{oc-cyan-0}{\texttt{ think }\xspace}},\text{\styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}},\text{\styledtext{oc-lime-8}{oc-lime-0}{\texttt{ cite }\xspace}}\}$, the output $\zeta_i$ is appended to the context, forming $s_{i+1}=s_i\oplus\langle a_i,\zeta_i\rangle$.
+If $a_i=\text{\styledtext{oc-pink-8}{oc-pink-0}{\texttt{ tool }\xspace}}$, the model executes the tool call, receives $o_i=T_k(q_i;\alpha_i)$, and updates the state as $s_{i+1}=s_i\oplus\langle a_i,\zeta_i,o_i\rangle$.
+The process continues until $a_\tau=\text{\styledtext{oc-yellow-8}{oc-yellow-0}{\texttt{ answer }\xspace}}$, where $\zeta_\tau$ contains the final answer.
+
+\section{Reinforcement Learning with Evolving Rubrics}
+
+\begin{figure}
+\caption{
+    \textbf{Overview of training a deep research model with reinforcement learning with evolving rubrics (RLER).}
+    Left: An example of a question and a long-form response from DR Tulu\xspace with citations.
+    Right: We train the policy model on a dynamic set of rubrics that (1) \emph{co-evolve} with the policy update (details in Figure~\ref{fig:main_workflow}) and (2) are grounded on real-world, searched knowledge from the environment.
+    Compared to commonly used closed-book rubrics generated purely from LM parametric knowledge (blue circle), our evolving rubrics incorporate newly searched information and are continuously tailored to the current policy model's behaviors, better capturing the nuances required for long-form DR tasks.
+    }
+\end{figure}
+
+\subsection{Overview and Pseudocode for RLER}\label{app:rler-pseudocode}
+
+We show an overview of training a deep research model with RLER in Figure~\ref{fig:rubric_types} and provide a pseudocode showing the RLER training process in Algorithm~\ref{alg:rubric-training}.
+
+\begin{algorithm}[t]
+\caption{Reinforcement Learning with Evolving Rubrics (RLER)}
+\label{alg:rubric-training}
+\begin{algorithmic}[1]
+\REQUIRE Dataset $\mathcal{D}$, policy $\pi_\theta$, rollout size $G$, max active rubrics $K_{\max}$, rubric generator $\mathcal{G}_{\text{rubric}}$
+
+\FOR{each prompt $x \in \mathcal{D}$}
+  \STATE Generate $\mathcal{R}^{\text{persist}}_x \gets \mathcal{G}_{\text{rubric}}\!\big(x,\,\textsc{Search}(x)\big)$
+  \COMMENT{Generate initial search-based rubrics}
+  \STATE $\mathcal{R}^{\text{active}}_x \gets \emptyset$
+\ENDFOR
+
+\FOR{each training step $t=1,\dots,T$}
+
+    \STATE $\mathcal{R}_x \gets \mathcal{R}^{\text{persist}}_x \cup \mathcal{R}^{\text{active\vphantom{persist}}}_x$
+    \STATE Rollout with search $\{y_i\}_{i=1}^G \sim \pi_\theta(\cdot|x)$
+    \STATE Generate $\mathcal{R}^{\text{new}}_x \gets \mathcal{G}_{\text{rubric}}(x,\{y_i\}_{i=1}^G,\mathcal{R}_x)$;  \COMMENT{Generate evolving rubrics by contrasting rollouts}
+    \STATE $\mathcal{R}^{\text{active}}_x \gets \mathcal{R}^{\text{new}}_x \cup \mathcal{R}^{\text{active}}_x$;
+    \STATE Compute rewards with $\mathcal{R}^{\text{persist}}_x \cup \mathcal{R}^{\text{active\vphantom{persist}}}_x$ and update $\pi_\theta$ (GRPO)
+    \STATE Compute std of the rewards per rubric
+    \STATE For $\mathcal{R}^{\text{active}}_x$, remove rubrics with 0 std; keep top-$K_{\max}$ with highest std \COMMENT{Manage rubric buffer}
+
+  \ENDFOR
+
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{How Do Evolving Rubrics Work?}
+\label{sec:rlar-analysis}
+
+In this section, we further validate our initial search-based and evolving rubrics. We show that they demonstrate desirable properties, such as being specific and adaptive, enabling the verification criteria to more closely approximate the performance of an ideal rubric set compared to naive rubric generation methods.
+
+\paragraph{Baseline rubrics.}
+Existing work instantiates the rubric set $\mathcal{R}_x$ in two main ways.
+The first approach is to use \textit{general rubrics}, where an LM is prompted to score the response using a single general rubric shared across all instances~\citep{liu2023g, li2024llms, li2025webthinker}. However, several works have shown that this approach suffers from reward hacking, where the model exploits biases in the judge rather than learning meaningful behaviors~\citep{gunjal2025rubrics, zeng2024llmbar}.
+The second approach is to use an LM to generate question-specific rubrics, and then a (potentially separate) LM to perform checklist-style evaluations based on those rubrics~\citep{gunjal2025rubrics,viswanathan2025checklists}.
+We refer to these rubrics as \textit{closed-book rubrics} since they are generated by a closed-book LM; these are therefore constrained by the generating model’s parametric knowledge and might not cover the necessary knowledge to assess DR outputs.
+In both cases, the rubrics are static: they do not adapt as the policy explores new evidence or behaviors.
+
+\begin{figure}
+% [figure omitted]
+\end{figure}
+
+\paragraph{Search-based and evolving rubrics make verification criteria more concrete and factual.}
+Table \ref{tab:rubric_factuality_analysis} compares the specificity of four rubric types.
+We define a rubric as assertive if it is specific and concrete about what the response should contain (e.g., ``The response should mention benchmarks A and B''), and descriptive otherwise (e.g., ``The response should discuss benchmarks.'').
+Descriptive rubrics are easier to generate since they do not require factual knowledge, but they often fail to assess response quality accurately, as a model may score well by superficially mentioning a point or even hallucinating facts.
+We measure the fraction of assertive rubrics and factuality using an LM, with experimental details provided in Appendix~\ref{app:rler-analysis-and-toy}.
+As shown in Table~\ref{tab:rubric_factuality_analysis}, general rubrics lack specific evaluation criteria, and instance-wise rubrics generated by a closed-book LM are relatively vague (only 22\% are assertive).
+In contrast, initial search-based rubrics and evolving search-based rubrics are more concrete, with over 50\% of claims being assertive.
+These advantages come from search-based rubrics being grounded in retrieved information, and from evolving rubrics being generated using search context, which makes them better suited for training.
+
+\paragraph{Evolving rubrics adjust the evaluation criteria as the policy model evolves.}
+Static rubrics can fail to capture unexpected behaviors or insights emerging during training. As an illustration, we conducted RL training on a single question, ``Write a survey paper about RAG.'' (details in Appendix~\ref{app:rler-analysis-and-toy}). Unexpectedly, some rollouts contained Python code (e.g., Figure \ref{fig:rler-toy-case-code-reasoning-example} in Appendix \ref{app:rler-analysis-and-toy}), an artifact of the Qwen model that was also previously reported by \citet{shao2025spurious}; this is undesirable but hard for an initial rubric to anticipate.
+In contrast, evolving rubrics identify these issues and provide negative feedback about irrelevant code, leading to fewer code-containing responses during training (Figure \ref{fig:rubric_effect}).
+
+\subsection{Evolving Rubric Generation Prompt}
+\label{app-evolving-rubric-prompt}
+
+We show the instruction we used for evolving rubric generation in Figure~\ref{fig:evolving_rubric_generation} and Figure~\ref{fig:evolving_rubric_generation_continued}.
+
+\begin{figure}
+\caption{\textbf{System prompt for generating evolving rubrics.} Note that this is the first-half of the prompt and the second-half is in Figure \ref{fig:evolving_rubric_generation_continued}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Continuation of the system prompt for generating evolving rubrics.} See Figure~\ref{fig:evolving_rubric_generation} for the initial section of the prompt.}
+\end{figure}
+
+\subsection{Rubric Reward Judge Prompt}
+\label{app-rubric-judge-prompt}
+
+We show the rubric-judge prompt in Figure~\ref{fig:rubric_judge_prompt}.
+Note that we use a scale of 2 and divide the model’s score by 2 before returning it as the reward score.
+We omitted this detail from the main paper for simplicity. We leave exploring different scoring scales to future work.
+
+\begin{figure}
+\caption{\textbf{System prompt for rubric reward computation.}}
+\end{figure}
+
+\subsection{Citation, Search, and Format Rewards}
+\label{sec:citation_format_rewards}
+In this section, we detail the implementations of citation, search, and format rewards that are used as auxiliary rewards in RLER.
+We refer to the code for detailed implementations and prompts.
+
+\subsubsection{Citation Reward Design}
+
+\paragraph{Citation Reward}
+Given a query $x \in \mathcal{D}$ and a response $y \sim \pi_\theta(\cdot | x)$, we evaluate citations with respect to a citation store $\mathcal{S}=\{(i, s_i)\}$ mapping citation IDs $i$ to snippets $s_i$. We first extract a set of claims from $y$,
+\[
+\mathcal{C}=\{c_1,\dots,c_{|\mathcal{C}|}\}=\texttt{ExtractClaims}(y),
+\]
+with an associated (possibly empty) set of cited IDs for each claim,
+\[
+I(c)\subseteq \{\,i\,\}, \qquad c\in \mathcal{C}.
+\]
+
+\noindent\textbf{Citation-format reward.}
+We reward valid citations by the fraction that resolve in $\mathcal{S}$:
+\[
+R_{\mathrm{fmt}} \;=\;
+\begin{cases}
+\frac{\bigl|\;\bigcup_{c\in\mathcal{C}} I(c)\;\cap\;\mathrm{keys}(\mathcal{S})\bigr|}{\bigl|\;\bigcup_{c\in\mathcal{C}} I(c)\;\bigr|}, & \bigl|\bigcup_{c} I(c)\bigr|>0, \\[6pt]
+0, & \text{otherwise.}
+\end{cases}
+\]
+
+\noindent\textbf{Per-claim recall and precision.}
+For each claim $c$, we define the concatenated evidence
+\[
+E(c)\;=\;\textstyle\bigoplus_{i\in I(c)} s_i,
+\]
+and obtain two LLM-judge signals:
+
+\emph{Recall.}
+If $I(c)\neq\varnothing$, the judge rates support of $c$ by $E(c)$ as
+$\text{Fully}=1,\;\text{Partially}=0.5,\;\text{No}=0$. Denote this by $r(c)\in\{1,0.5,0\}$.
+If $I(c)=\varnothing$, we ask whether $c$ \emph{needs} a citation given $(x,y)$. Let $\mathrm{NeedCite}(c)\in\{0,1\}$. Then
+\[
+r(c) \;=\; 1-\mathrm{NeedCite}(c).
+\]
+
+\emph{Precision.}
+If $I(c)\neq\varnothing$, the judge checks whether $E(c)$ is relevant to $c$:
+$\text{Relevant}=1,\;\text{Irrelevant}=0$. Denote this by $p(c)\in\{1,0\}$.
+If $I(c)=\varnothing$, we set $p(c)=1$.
+
+\emph{Per-claim F1.}
+\[
+f(c)\;=\;
+\begin{cases}
+\frac{2\,r(c)\,p(c)}{r(c)+p(c)}, & r(c)+p(c)>0,\\[8pt]
+0, & \text{otherwise.}
+\end{cases}
+\]
+
+\emph{Average F1.}
+\[
+\overline{F_1}\;=\;\frac{1}{|\mathcal{C}|}\sum_{c\in\mathcal{C}} f(c).
+\]
+
+\noindent\textbf{Final reward.}
+We combine faithfulness (via $\overline{F_1}$) and format validity (via $R_{\mathrm{fmt}}$) with fixed weights:
+\[
+r_{\mathrm{cit}}(x,y) \;=\; 0.6\,\overline{F_1} \;+\; 0.4\,R_{\mathrm{fmt}}, \qquad r_{\mathrm{cit}}(x,y)\in[0,1].
+\]
+
+\subsubsection{Search Reward Design}
+To encourage the model to engage in multi-turn information gathering, we introduce a search reward that scores the number of search tool calls made during generation. Specifically, we extract all search queries issued by the model (identified by search protocol tokens in the generated text) and count the number of valid, non-empty queries. The reward is computed as the ratio of the number of searches performed to an upper bound (set to 3 in our experiments), capped at 1.0. This design incentivizes the model to conduct multiple searches to gather diverse information sources, while preventing unbounded reward accumulation.
+
+\subsubsection{Format Reward Design}
+
+Beyond rubric-based and citation-specific rewards, we introduce lightweight auxiliary rewards that encourage structural correctness of responses with respect to the expected output schema.
+
+Given a response $y$ to a query $x$, we check for the presence of three components:
+\begin{enumerate}
+    \item \textbf{Answer format.} Whether $y$ encloses a final answer between \texttt{<answer></answer>} tags, producing a binary indicator $a(y)\in\{0,1\}$.
+    \item \textbf{Citation format.} Whether $y$ contains at least one citation enclosed in \texttt{<cite></cite>} tags, producing $c(y)\in\{0,1\}$.
+    \item \textbf{Query format.} Whether $y$ includes at least one valid search query enclosed in \texttt{<query></query>} tags (or parser-specific equivalents), producing $q(y)\in\{0,1\}$.
+\end{enumerate}
+
+We then define a weighted format reward as
+\[
+r_{\mathrm{fmt}}(x,y) \;=\; 0.5\,a(y) \;+\; 0.3\,c(y) \;+\; 0.2\,q(y),
+\qquad r_{\mathrm{fmt}}(x,y)\in[0,1].
+\]
+
+This reward acts as a low-cost signal that steers the model toward producing well-formed outputs aligned with the tool-augmented interface, even when semantic judgments (e.g., citation recall or rubric alignment) are unavailable.
+
+\section{RLER Analysis and Toy Case Study}
+\label{app:rler-analysis-and-toy}
+
+In this section, we provide additional experimental details for the RLER analysis and toy case study discussed in Section~\ref{sec:rlar-analysis}.
+
+\subsection{Rubric Specificity Analysis}
+To evaluate the specificity level of generated rubrics, we instruct an LM to first classify whether the rubric is assertive as defined in Section~\ref{sec:rlar-analysis} and, if it is assertive, whether it is factual.
+As this task requires the LM to have knowledge that is enough to check the factuality, we apply a search-based API model---\textsc{gpt-4o-search-preview}---which has access to OpenAI internal search tool, which is not as competitive as a Deep Research model but is helpful enough for simple fact check.
+We use the prompt presented in Figure~\ref{fig:rubric_factuality_analysis} to obtain the assertive rubric fraction and factuality scores.
+
+\begin{figure}
+\caption{\textbf{System prompt for accessing the assertive fraction and factuality for rubrics.}}
+\end{figure}
+
+\subsection{Toy Case Study on Evolving Rubrics}
+\label{app:rler-toy-case}
+
+To study the impact of an evolving rubric in RL runs over more training epochs, we perform a toy case study in a closed-book LM setup (where the policy model is not instructed to use tools and must answer on its own). Specifically, we train on a single query for an extended number of epochs.
+The query asks ``\textit{Write a comprehensive survey paper about retrieval-augmented generation (RAG) and the latest progress in the field, e.g., Deep Research, reasoning-intensive retrieval, context engineering, etc.}''.
+We train from Qwen3-8B using the same set of hyper-parameters as our main RL training as described in Appendix
+~\ref{app:rl_hyperparameters}.
+We launch two runs for the toy study, one with evolving rubrics, and another with an initial rubric only.
+For both runs, we set the initial rubric to be ``\textit{The response should mention the first paper that proposed RAG.}'' This is a simple case that echoes the limitation of static rubrics often being under-specified.
+
+In Figure~\ref{fig:rler-toy-case-code-reasoning-example}, we show one example output from the policy model that exhibits undesirable code reasoning behavior in our toy case training.
+
+\begin{figure}
+\caption{\textbf{Example of Qwen3-8B's code reasoning behavior in our toy case study.}}
+\end{figure}
+
+\section{Data Creation Details}
+
+\subsection{SFT Data Construction}
+\label{app_sec:details_sft}
+
+\subsubsection{Prompt curation}
+\paragraph{Long-form prompt curation.}
+For long-form prompts, we curated high-quality prompts by using an LLM judge. An LM (\texttt{gpt-5}) scores each prompt from 1–5 (higher is better) based on whether it demands multi-step search, planning, and synthesis, and we retain prompts with scores $>3$ for OpenScholar and prompts with scores $>2$ for SearchArena. Consequently, we retain ~20\% of OpenScholar queries and ~10\% of SearchArena queries. We further construct rubric sets via LM prompting and subsequently use them to assess trajectory quality. Figure~\ref{fig:query_selection_prompt} presents the system prompt used to select queries.
+
+\begin{figure}
+\caption{\textbf{System prompt for selecting high-quality prompts.}}
+\end{figure}
+
+\paragraph{Short-form prompt curation.}
+For short-form, we derive initial questions from widely open-sourced data, including MegaScience~\citep{fan2025megascience}, HotpotQA~\citep{yang-etal-2018-hotpotqa}, TaskCraft~\citep{shi2025taskcraft}, WebWalkerSilver~\citep{wu2025webwalker}, PopQA~\citep{mallen2023llm_memorization}, and TyDi QA~\citep{clark2020tydi}. We also used GPT-4.1 to generate 916 BrowseComp~\citep{wei2025browsecomp} style questions.
+
+\subsubsection{Trajectory Generation}
+Given the set of initial prompts, we generate high-quality trajectories data using three different teacher models. Those trajectories include reasoning traces, tool calls, and final answers with citations.
+
+\paragraph{Trajectory generation with GPT-5. }
+We generated trajectories using GPT-5 and our search inference pipeline, using \texttt{google\_search}, \texttt{web\_browse}, and \texttt{paper\_search}. Figure \ref{fig:trajectory_prompt_1} shows the exact prompt that was used.
+We set the maximum tool call to be 15, and discarded instances where the model does not return the final answers marked with answer tags under the maximum tool call step.
+
+After we collect the trajectory data, we conducted a light-weight rejection sampling. Specifically, we first discard responses that do not match the expected search workflow (e.g., does not include the final answer tag, or the citation or tool calling formats are incorrect). Then, for short-form, verifiable QA only, we apply answer-matching based rejection sampling: we keep examples only if the final answers match the original gold answers, based on (1) if the F1 overlap between the predicted answer and the gold answer exceeds 0.9, or (2) if an LLM judge deems the two answers are semantically identical. Figures \ref{fig:example_openscholar_1}--\ref{fig:example_openscholar_4} show examples of generated trajectories.
+
+We also use GPT-5 with \texttt{google\_search} and \texttt{web\_browse} to generate a few hundred interleaved search and think trajectories for BrowseComp-style questions.
+
+\begin{figure}
+\caption{\textbf{System prompt for generating trajectory data.}}
+\end{figure}
+
+\paragraph{Trajectory generations using Ai2 ScholarQA.} We used the trajectory data from Ai2 ScholarQA to create SFT data. Ai2 ScholarQA collects all search results before generation and does not perform iterative searches. To create synthetic data with iterative searches, we transformed the data provided in the Ai2 ScholarQA traces. Each trace consists of retrieved results, CoT planning steps, and an answer with citations. We used GPT-4.1 to create a sub-query for each section in the Ai2 ScholarQA. The sub-query was generated conditioned on the section text and retrieved papers cited in the section. We created the final iterative search data by interleaving sub-queries, associated retrieved papers, reasoning from the CoT plan. The iterative trace was combined with the final answer to create SFT data.
+
+\begin{table}[t!]
+    \centering
+    \begin{tabular}{lccccc}
+    \toprule
+    Prompt Source & Output format &  Number & Avg. Tool Calls & Avg. Length \\\midrule
+    OpenScholar & Long-form & 5704 & 3.5 & 3878.7\\
+    Search Arena & Long-form & 3547 & 3.1 & 2745.9\\
+    ScholarQA & Long-form & 1000 & 5.4 & 5400.5\\
+    HotpotQA & Short-form & 1176 & 2.4 & 1488.8\\
+    MegaScience & Short-form & 814 & 2.3 & 1494.8\\
+    TaskCraft & Short-form & 583 & 2.8 & 1518.1\\
+    WebWalkerSilver & Short-form & 1438 & 2.5 & 1540.2\\
+    BrowseComp & Short-form & 916 & 8.6 & 4083.5 \\
+    PopQA \& TyDi QA & Short-form & 874 & 3.7 & 1514.3 \\
+     \bottomrule
+    \end{tabular}
+    \caption{{\bf SFT data stats.} The output format specifies whether a task requires a long-form or short-form response, and the number denotes the number of instances. We also report the average number of tool calls and the average length (in words) of the teacher trajectories.
+    }
+    \label{tab:sft_data_stat}
+\end{table}
+
+\paragraph{Data stats.}
+Table~\ref{tab:sft_data_stat} shows the final statistics of the resulting SFT data.
+
+\paragraph{Example of SFT data.} Figures~\ref{fig:example_openscholar_1}--\ref{fig:example_openscholar_4} show an example trajectory of OpenScholar in our SFT data.
+
+\subsection{RL Data Construction}
+
+\paragraph{Initial rubric constructions.}
+For RL, we used the same query selection process and collected high-quality prompts that are not used during SFT, from SearchArena and OpenScholar.
+For each prompt, we generate an initial set of rubrics using external search systems. Specifically, for OpenScholar queries, we use paper search (S2 snippet search), and for SearchArena queries, we use Google search (serper search) and web browsing (serper browse) to retrieve the top 10 search results.
+Given the retrieved documents, we generate a set of initial rubrics. The system prompts for this is in Figure~\ref{fig:search_rubric_generations}. We used GPT-4.1-mini as the rubric generation model.
+
+\begin{figure}
+\caption{\textbf{System prompt for generating initial-search based.} Full system prompts are available in our repository.}
+\end{figure}
+
+\subsection{Onpolicy SFT Data Construction}
+\label{sec:onpolicy_sft}
+We also generate \emph{on-policy} SFT data by sampling trajectories from our SFT checkpoint and applying rejection sampling. While this improves the standalone performance of the SFT model, we initialize RL from the original SFT checkpoint instead for our final run, as the results in Figure~\ref{fig:rl_trajectory} show it ultimately performs better. See Appendix~\ref{app:onpolicy_sft_rl_results} for more details.
+
+\paragraph{Trajectory generation.}
+After we train our initial SFT model (DR Tulu\xspace SFT), we use \texttt{dr-agent-lib} to generate responses to the randomly sampled prompts from our initial SFT dataset. For each prompt, we generate 2-4 trajectories, using the same inference pipeline as our evaluation time.
+
+\paragraph{Rejection sampling.}
+After collecting trajectories, we apply rejection sampling. In addition to the lightweight procedure described in Appendix~\ref{app_sec:details_sft}, we further apply rubric-based and citation-based filters to trajectories from long-form prompts. Specifically, we compute rubric coverage and citation precision for each trajectory and retain only those with scores above 0.6 on both metrics. This offline filtering scheme mirrors our RL reward design, but is applied during data generation rather than online training.
+
+\section{Training Details}
+
+\subsection{SFT Hyperparameters}
+\label{app:sft_hyperparameters}
+We provide the hyperparameters used during the SFT training in Table~\ref{tab:sft_hypers}.
+
+\begin{table*}[t]
+\small
+\centering
+\begin{tabular}{l c}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\ \midrule
+Cutoff length. & 16384 \\
+Per device training batch size. & 1 \\
+Gradient accumulation step. & 16 \\
+learning rate. & 0.00004 \\
+Number of training epochs. & 5 \\
+Learning rate scheduler. & cosine \\
+Warmup ratio. & 0.1 \\
+Data type. & BF16 \\
+Temperature for sampling rollouts. & 1.0 \\
+Weight decay. & 0.0 \\
+\bottomrule
+\end{tabular}
+\caption{
+    \bf Hyperparameters used for SFT training.
+}
+\label{tab:sft_hypers}
+\end{table*}
+
+\subsection{RL Training Details and Hyperparameters}
+\label{app:rl_hyperparameters}
+
+For RL training, we use a standard GRPO loss~\citep{shao2024deepseekmath}, albeit using \textit{token-level loss aggregation} like DAPO~\citep{yu2025dapoopensourcellmreinforcement}.
+We apply two further optimizations: we use sample packing to pack multiple rollouts into single training passes with minimal padding, and use 1-step asynchronous training ~\citep{noukhovitch_asynchronous_2024}, which means we perform generation and training steps at the same time (training on rollouts from a policy one step behind our current policy), reducing training time.
+We additionally mask out tool output tokens from the loss, following prior work~\citep{jin2025search}. We find using a small KL penalty (0.001) useful for stabilizing training.
+After generating rollouts and computing rewards, we perform the rubric buffer management steps described in \S\ref{sec:rubric_buffer_management} before sending the completed samples and rewards to the trainer.
+We also turned off the citation reward after 650 training steps, as we found it converged and did not further add to performance, whilst dramatically slowing down RL training (due to the large number of API calls required). We then turned citation rewards back on for steps 3350 - 4000 due to citation performance dropping. For ablations, we similarly turn off citation rewards after 650 steps of training.
+
+\paragraph{Asynchronous tool calling.}
+We additionally use asynchronous tool calling to improve RL training efficiency, similar to \citet{jiang2025verltool}.
+Once a tool call is sent, we place that given generation request to sleep, allowing the inference engine to potentially continue to work on generating other responses while waiting for the tool response. This results in the generation and tool calling being overlapped wherever possible.
+Our tool calls are mediated by \texttt{dr-agent-lib}, our custom agent infrastructure, which allows us to tightly control the number of concurrent calls made to given APIs and to cache repeated queries to increase efficiency.
+
+\paragraph{Further Training Details} For our final training run, we ran for [REDACTED], using [REDACTED] to take 4000 training steps, or 14.5 epochs over our training data.
+We found that performance started to saturate around 4000 steps and stopped our main training run, although further training may yield slightly improved results.
+We found increasing compute did not improve RL training speed, due to being limited by API rate-limits during rollouts. We show the full RL training curves for our final training run in Appendix~\ref{app:full_rl_training_curves}.
+We used Crawl4AI,\footnote{\url{https://github.com/unclecode/crawl4ai}}, a free open-source tool, for browsing during training time to save costs. We provide the hyperparameters used during RL training in Table~\ref{tab:grpo_hypers}.
+
+\begin{table*}[t]
+\small
+\centering
+\begin{tabular}{l c}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\ \midrule
+Unique prompts per batch. & 32 \\
+Number of rollouts for each prompt (group size). & 8 \\
+Number of minibatches per GRPO step. & 1 \\
+Inner epochs trained for each batch. & 1 \\
+Max number of tokens in the prompt. & 2048 \\
+Max response length in tokens. & 16384 \\
+Maximum number of tokens packed into a single sequence. & 18500 \\
+Maximum number of tool calls allowed during training. & 10 \\
+Temperature for sampling rollouts. & 1.0 \\
+Top-p for sampling rollouts & 1.0 \\
+KL penalty coefficient. & 0.001 \\
+Learning rate schedule. & constant \\
+Learning rate. & $5 \times 10^{-7}$ \\
+AdamW optimizer betas. & (0.9, 0.95) \\
+Weight decay. & 0.0 \\
+Max number evolving rubrics retained per prompt ($K_{\text{max}}$). & 5 \\
+\bottomrule
+\end{tabular}
+\caption{
+    \textbf{Hyperparameters used for GRPO training.}
+}
+\label{tab:grpo_hypers}
+\end{table*}
+
+\subsection{Prompt used for General Rubric Training}
+\label{sec:general_rubric_prompt}
+
+Figure~\ref{fig:prompt-general-rubric-rl-training} presents system prompts used for general rubric training.
+
+\begin{figure}
+\caption{\textbf{General rubric (baseline).} This prompt describes the general rubric from WebThinker~\citep{li2025webthinker} evaluation, which we used as a baseline in Section~\ref{sec:analysis_on_training}.}
+\end{figure}
+
+\section{Experimental Details}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}p{2cm}ll@{}}
+\toprule
+\textbf{Category} & \textbf{Tool Name} & \textbf{Description} \\
+\midrule
+\multirow{2}{2.5cm}{\textbf{General Search}}
+& \texttt{serper\_google\_webpage\_search} & Web search using Google (via Serper.dev API) \\
+\cmidrule(lr){2-3}
+& \texttt{massive\_serve\_search} & Dense passage retrieval using massive-serve API \\
+\midrule
+\multirow{4}{2.5cm}{\textbf{Scholar Search}}
+& \texttt{semantic\_scholar\_search} & Search for paper information using Semantic Scholar API \\
+\cmidrule(lr){2-3}
+& \texttt{semantic\_scholar\_snippet\_search} & Search for text snippets within academic papers \\
+\cmidrule(lr){2-3}
+
+& \texttt{pubmed\_search} & Search for biomedical papers using PubMed API \\
+\cmidrule(lr){2-3}
+
+\cmidrule(lr){2-3}
+& \texttt{serper\_google\_scholar\_search} & Academic paper search using Google Scholar \\
+\midrule
+\multirow{2}{2.5cm}{\textbf{Browse Tools}}
+& \texttt{serper\_fetch\_webpage\_content} & Fetch webpage content using Serper.dev API \\
+\cmidrule(lr){2-3}
+
+\cmidrule(lr){2-3}
+& \texttt{crawl4ai\_fetch\_webpage\_content} & Async webpage fetch using Crawl4AI \\
+\cmidrule(lr){2-3}
+
+\cmidrule(lr){2-3}
+& \texttt{jin\_fetch\_webpage\_content} & Fetch webpage content using Jina.ai API \\
+
+\midrule
+\multirow{1}{2.5cm}{\textbf{Reranker Tools}}
+& \texttt{vllm\_hosted\_reranker} & Rerank documents using VLLM hosted reranker \\
+
+\bottomrule
+\end{tabular}
+\caption{\textbf{The list of supported tools in our agent library.} }
+\label{tab:agent-tools}
+\end{table}
+
+\subsection{Prompts for DR Tulu\xspace}
+\label{sec:dr-tulu-prompt}
+
+Figures~\ref{fig:dr_tulu_system_prompt_1} and \ref{fig:dr_tulu_system_prompt_2} show DR Tulu\xspace system prompt.
+
+\begin{figure}
+\caption{\textbf{DR Tulu\xspace System Prompts Part I.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{DR Tulu\xspace System Prompts Part II.}}
+\end{figure}
+
+\subsection{Evaluation Details of Baseline Models}
+\label{app_sec:details_of_baselines}
+\paragraph{Open deep research models.}
+For WebExplorer and Tongyi Deep Research, we use their official codebase\footnote{\url{https://github.com/hkust-nlp/WebExplorer}} \footnote{\url{https://github.com/Alibaba-NLP/DeepResearch}} to generate trajectories for all tasks with their default settings, except that we replace their summary model with a local Qwen3-8B server. For ASearcher, we use their official codebase\footnote{\url{https://github.com/inclusionAI/ASearcher}} to generate trajectories for all tasks.
+For WebThinker~\citep{li2025webthinker}, we used their code base\footnote{\url{https://github.com/RUC-NLPIR/WebThinker}} and evaluated both their default mode as well as report mode.
+
+\paragraph{Closed deep research systems.}
+Figure \ref{fig:prompt-gpt-5} shows the prompt used to run the GPT-5 + Search and Gemini3 Pro + Search baseline. For Gemini3 Pro, we use \texttt{Google Search} and \texttt{URL Content} tools provided by Gemini API.
+\begin{figure}
+\caption{\textbf{GPT-5+ Search (baseline).} This is the prompt used for the GPT-5 + Search baseline.}
+\end{figure}
+
+\paragraph{Naive RAG.}
+
+For the Naive RAG baselines, we retrieve the top 10 search snippets from \texttt{google\_search} using the original question, and then prompt the LM with a simple instruction:
+``Can you try to answer the question given the retrieved documents? Specifically, you should reason step by step, given the evidence retrieved from the web; when there is no evidence present, you should try to answer it based on your knowledge. Please provide a final answer in the format of ``Final Answer: [your answer here]''.
+
+\paragraph{Fixed pipeline deep research models on short-form questions.} We do not evaluate models that use a specialized inference pipeline on short-form questions because they are unable to follow instructions to only output the answer. For instance, here is an example answer from Ai2 ScholarQA for a query from SimpleQA:
+\begin{quote}
+Query: Which two scientists (first and last names) are credited with first isolating Azotobacter salinestris from saline soils? Answer in fewer than 10 words.
+
+Answer: Page and Shivprasad were the scientists who first isolated Azotobacter salinestris from saline soils \textless Paper corpusId=``7646032'' paperTitle=``(Robson et al., 2015)'' isShortName\textgreater \textless/Paper\textgreater. While Beijerinck isolated Azotobacter species in 1901, this was a different species and predated the discovery of A. salinestris \textless Paper corpusId=``87342753'' paperTitle="(Shin et al., 2016)" isShortName\textgreater\textless/Paper\textgreater
+\end{quote}
+
+\subsection{Score Calculation Details}
+\label{app_sec:score_calculation}
+\paragraph{Asta-ScholarQA-CS2.} We use the official code\footnote{\url{https://github.com/allenai/asta-bench}} to evaluate our method and the baselines on Asta-ScholarQA-CS2. We compute rubric score, answer precision, citation precision and citation recall on the 100 test set questions using gemini-2.5-flash as the judge as detailed in \cite{bragg2025astabench}. Asta-ScholarQA-CS2 requires evidence text from citations in order to judge citation precision and recall. For proprietary models (OpenAI Deep Research, GPT-5) that only provide URLs for citations, we use JINA API to scrape the URL and use the resulting text as citation evidence.
+
+\paragraph{HealthBench.} We use an adapted version of the OpenAI simple-evals suite\footnote{\url{https://github.com/openai/simple-evals}} for the evaluation. For each multi-turn example, we concatenate the full conversation into a single input and prepend an instruction directing the model to answer the question based on this doctor\-patient conversation. For efficiency, we randomly sample a subset of 1000 cases for evaluation.
+
+\paragraph{DeepResearchBench.} We use the official code\footnote{\url{https://github.com/Ayanami0730/deep_research_bench}} to evaluate our method and the baselines on DeepResearchBench. We compute the Comprehensiveness, Insight/Depth, Instruction-Following, and Readability of articles answering 50 English and 50 Chinese open-ended deep research questions. We report the Overall as the macro average of the component metrics. We use gemini-2.5-flash as the judge and Jina API to scrape the URL to acquire the evidence snippets when needed, as detailed in \cite{du2025deepresearch}. For outputs from our system, we use the scraped URL content from the corresponding search or browsing tools.
+
+\paragraph{ResearchQA.}  We evaluate our method and baselines using the original ResearchQA evaluation suite\footnote{\url{https://github.com/realliyifei/ResearchQA}}. We compute the averaged rubric scores with GPT-4.1-mini as the judge on the 776 official subset of questions used to evaluate deep research systems, following \cite{yifei2025researchqa}.
+
+\subsection{Details of Pathogenic Gene Variants Evaluation}
+
+\label{app:genetic_disease_eval}
+
+\paragraph{Dataset} The evaluation data for this task was derived from expert-curated information collected for 24 pathogenic gene variants published in the supplementary data of \cite{Cheerie2025}, which was used to develop guidelines for the assessment of variant eligibility for various types of antisense oligonucleotide (ASO) gene therapy. Curations were done by members of the N=1 Collaborative Patient Identification Working Group, which consists of both medical professionals (MD, PhD, and master's level) and faculty with expertise in medical genetics. The selected variants were deemed feasible to assess with publicly available information, and each response was agreed upon by two members. This data reports characteristics of selected variants that are essential to determining therapeutic eligibility, including the variant's pathomechanism, haploinsufficiency status of the gene it affects, inheritance pattern of associated diseases, splicing effects, and findings from prior therapeutic approaches explored. We manually reformatted this data into 47 question-answer examples. Genetic variants are specified in HGVS notation. Questions were preceded by a few sentences of context containing some details on what types of evidence are preferred and the proper answer format.
+
+\paragraph{Setup} To avoid the effects of contamination, we blocked all search results pointing to the paper and its supplementary files when evaluating models with our search tools. This was not possible for closed-source DR systems, though the original paper did not appear in the output citations for any model. We also add the statement: "\textit{You should try to find multiple pieces of evidence to support any claims you make, and acknowledge conflicting/supporting evidence among sources searched}" to the baseline prompt in Figure \ref{fig:prompt-gpt-5} for GPT+5, OpenAI DR, and Gemini 3 Pro to ensure they are calibrated to the preferences of this task
+
+\paragraph{Evaluation Criteria} Given that the task's ultimate goal is to aid medical decision-making, we designed criteria that capture not only the correctness of the final answer, but the usefulness of the generated report to a clinician or researcher:
+\begin{itemize}
+    \item \textit{Final Answer} indicates whether the expert-annotated fact was mentioned in the response. Each question has 1-3 key facts that should be present in an ideal response, and the per-example correctness is the average of these.
+    \item \textit{Evidence Quality} indicates if the type of evidence requested in the query is present within the \textit{cited} statements (e.g. functional assays in patient-derived cells). This score aims to penalize (1) uncited evidence and (2) evidence that is cited, but irrelevant. To demonstrate this, we provide an example response from DR Tulu\xspace that met the Evidence Synthesis criteria (Figure \ref{fig:genetic-diseases-example-response})
+    \item \textit{Evidence Support} measures the proportion of cited statements in the response that are consistent with the original source text retrieved. This was calculated by evaluating each cited span with the original content of the cited source.
+    \item \textit{Evidence Synthesis} indicates whether or not there was at least one statement describing the relationship between multiple sources, e.g. how papers might build off each other or conflict.
+\end{itemize}
+
+Similar to our prior experiments, we defined specific LLM judge instructions for each evaluation criteria per question and used GPT-4.1 to score each response. No additional training was performed for this task.
+
+\begin{figure}
+% [figure omitted]
+\end{figure}
+
+\begin{figure}
+\caption{{Example response of DR Tulu\xspace-8B on GeneticDiseasesQA Part I}}
+\end{figure}
+
+\begin{figure}
+\caption{{Example response of DR Tulu\xspace-8B on GeneticDiseasesQA Part II}}
+\end{figure}
+
+\begin{figure}
+\caption{{Example response of DR Tulu\xspace-8B on GeneticDiseasesQA Part III}}
+\end{figure}
+
+\begin{figure}
+\caption{{Example response of DR Tulu\xspace-8B on GeneticDiseasesQA Part IV}}
+\end{figure}
+
+\subsection{Performance and Cost Breakdown}
+
+\begin{table*}[t!]
+\resizebox{\textwidth}{!}{
+    \centering
+    \begin{tabular}{lcccc|cccc}
+    \toprule
+       &  \multicolumn{4}{c}{\bf AstaBench-ScholarQA-CS2 (SQAv2) } &    \multicolumn{4}{c}{\bf DeepResearchBench (DRB)} \\
+         &  Rubric & Answer & Cite-P & Cite-R & Comp & Depth & Instruction & Readability \\
+    \midrule
+    \textcolor{gray}{\it Closed Deep Research} & & & & & & & & \\
+    \rowcolor{gray!20}\claude~Claude-Sonnet Search & - & - & - & - & 39.0 & 37.7 & 45.8 & 41.5 \\
+          \rowcolor{gray!20}\perplexity~Perplexity Sonar & - & - & - & - & 37.4 & 36.1 & 45.7 & 44.7 \\
+          \rowcolor{gray!20}\perplexity~Perplexity DR & 91.6 & 92.7 & 47.3 & 37.6 &   40.7 & 39.3 & 46.4 & 44.3 \\
+        \rowcolor{gray!20} \gemini~Gemini Deep Research & - & - & - & - &  48.5 & 48.5 & 49.2 & 49.4 \\
+        \rowcolor{gray!20} \gemini~Gemini3 Pro + Search & 83.1 & 98.3 & 68.5 &  29.4 & 43.4  & 44.9 & 49.8 & 49.0  \\
+         \rowcolor{gray!20}\oai~GPT-5 + Search & 92.3 & 93.8 & 67.8 & 45.6 & 49.7 & 51.5 & 51.6 & 48.5 \\
+         \rowcolor{gray!20}\oai~GPT-5 + Our Search & 74.9 & 93.2 & 42.5 & 33.7 & 26.7  & 21.3 & 41.0 & 29.4 \\
+         \rowcolor{gray!20}\oai~OpenAI DR & 91.5 & 95.6 & 77.4 & 43.1 & 46.8 & 45.2 & 49.2 & 47.1 \\
+                   \midrule
+        \textcolor{gray}{\it Naive RAG} & & & & & & & & \\
+        Qwen3-8B & 69.2 &  92.3 & - & - & 29.4 & 27.0 & 40.2 & 41.1\\
+        QwQ-32B & 77.5 & 90.3 & - & - & 38.1 & 34.8 & 47.0 & 44.6 \\
+        \midrule
+            \textcolor{gray}{\it Open Deep Research} & & & & & & & & \\
+        Search-R1-7B & 9.7 & 79.0 & - & - & 5.2 & 2.1 & 18.6	& 16.8 \\
+        ASearcher-7B & 13.7 & 94.0 & - & - & 5.1 & 1.7 & 15.2 & 11.8 \\
+        WebExplorer-8B & 78.6 & 91.4 & - & - & 33.7 & 28.5 & 45.7 & 42.2 \\
+        WebThinker-32B-DPO  & 36.7 & 94.9 & - & - & 19.7 & 12.3 & 36.8 & 26.3 \\
+        Tongyi DeepResearch-30B-A3B  & 89.5 &  96.4  &  - &  - &  39.1 & 34.3 & 46.8 & \bf 45.4 \\
+        \midrule
+        \textcolor{gray}{\it Fixed Pipeline Deep Research} & & & & & \\
+        WebThinker QwQ-32B (report) & 86.4 & 94.3 & - & - & 36.2 & 32.6 & 43.2 & 42.9 \\
+        WebThinker-32B-DPO (report) &  91.2 & 95.5 & - & - & 39.4 & 35.4 & 46.0 & 43.5 \\
+        \rowcolor{gray!20} \aitwo\ Ai2 ScholarQA - Claude Sonnet & 88.1 & 89.1 & 92.4 & 81.2 &35.1 &32.0 &40.5 &38.9 \\
+        \midrule
+         \textcolor{gray}{\it Open Deep Research (Ours)} & & & & & \\
+        Qwen3-8B + Our Search & 42.8 & 92.1 & 53.7 & 40.3 & 14.3 & 8.7 & 29.5 & 24.4 \\
+        \rowcolor{pink!20}  \aitwo~DR Tulu\xspace-8B (SFT) & 81.4 & 91.0 & 65.3 & 51.6 & 36.3 & 35.3 & 45.5 & 39.5 \\
+
+        \rowcolor{pink!20} \aitwo~DR Tulu\xspace-8B (RL) & \bf 92.4 & \bf 98.8 & \bf 90.5 & \bf 71.6 & \bf 44.2 & \bf 44.5 &  \bf 49.4 & 42.4 \\
+    \bottomrule
+    \end{tabular}
+    }
+    \caption{{\bf Performance breakdown for Asta-ScholarQA-CS2 and DeepResearchBench.} Open deep research models and naive RAG baselines do not provide citations, indicated as ``-'' in citation columns. Rows with a gray background indicate models that use closed models as backbone LMs. {\bf Bold} indicates the best results among the baselines that do not use propriety models. }    \label{tab:performance_breakdown}
+\end{table*}
+
+\begin{table*}[ht!]
+\small
+\centering
+    \begin{tabular}{l|rrrl}
+        \toprule
+         & Answer Length & Citations & Tool Calls & Cost / Query* \\
+        \midrule
+        \rowcolor{gray!20} GPT-5+ Search & 2358.7 &  28.1 & - & 0.29  \\
+        \rowcolor{gray!20}OpenAI Deep Research & 6445.1 & 79.6 & - & 1.8 \\
+        \rowcolor{gray!20} Gemini 3 Pro + Search & 1310.9 & 8.6 & 8.5 &  0.13 \\
+        \rowcolor{gray!20}Ai2 ScholarQA - Claude Sonnet & 2090.5 & 61.2 & 1.0 & 1.3 \\
+        WebExplorer-8B & 1250.4 & - & 9.1 & 0.019 \\
+        WebThinker-32B & 92.2 &  - & 6.9 & 0.0037 \\
+        WebThinker-32B (report) & 4416.7 &  - & 8.2 & 0.015 \\
+        Tongyi Deep Research-30B-A3B & 2138.9 &  - & 23.0 & 0.032 \\
+        \rowcolor{pink!20}DR Tulu\xspace-8B (RL) & 1889.2 &  35.8 & 4.3 & 0.0019 \\
+        \bottomrule
+    \end{tabular}
+    \caption{{\bf Comparison of model usage statistics on SQAv2.} We report answer lengths, tool usage, and citation counts across systems. ``-'' denotes this information was either not available or it was not applicable. The cost per query is estimated based on model inference on ScholarQA-CS2, following \cite{bragg2025astabench}. More details of cost estimations are available in Appendix \ref{app_sec:cost_estimation}.
+}
+\label{tab:usage-stats}
+\end{table*}
+
+Table~\ref{tab:performance_breakdown} provides detailed performance breakdown of models across four main long-form benchmarks.
+
+Comparing DR Tulu\xspace (SFT) and DR Tulu\xspace (RL), we observe consistent gains from RLER across multiple aspects, including rubric coverage (+11.0 points), answer precision (+7.8), comprehensiveness (+7.9), and depth of response (+9.2).  These results highlight that  RLER can effectively improve deep research responses along both content and attribution dimensions.
+
+\subsection{Full RL Training Curves}
+\label{app:full_rl_training_curves}
+
+\begin{figure}
+\caption{{\bf Overall reward, output length (in tokens, including tool outputs), and average number of tool calls during RL training.} Note that during the run, we periodically ran out of serper credits, causing a rise tool errors until we refilled the account, causing a drop in reward and output length, and a rise in tool calls (as the model retried the failed calls). This happened a few times during the run. We also found that reward jumped sharply around step 2000 after a run restart.}
+\end{figure}
+
+We show the reward, number of tool calls, and output sequence length through training in Figure~\ref{fig:rl_rag_full_run}. We observe that there appear to be three phases of training: in the first phase, sequence lengths and the average number of tool calls drop. They then slowly increase until starting to decline again after thousands of training steps.
+Similar to prior work, we hypothesize the initial phase may be due to the model initially unlearning unsuccessful behaviors picked up during SFT training before stabilizing and exploring new strategies. A similar drop-and-rise behavior when combining RL training with SFT cold-start data has been observed in other domains, such as mathematical reasoning~\citep{chen2025twostagetrainingcooperativesft}, and we leave further investigation of this phenomenon to future work. The final phases may be due to the model refining its answers to stay strictly within the output length and max tool call restrictions placed on it during training (16384 output tokens and 5 total tool calls, respectively).
+
+Surprisingly, we also find that our training is somewhat {\bf robust to tool errors}, as we accidentally ran out of Serper credits during training. While we eventually refilled, the model did train for some number of steps wherein Serper would continuously return errors, as seen by the drop in reward and sequence length. However, despite this, our overall model performance continued to improve, with step 1900 being significantly better than step 1000 (right before the Serper credit issue). We faced credit or server issues throughout training, as seen in various dips in reward and output length, but our model generally continued to improve across most downstream evaluations. This suggests our training is somewhat robust to server-side tool errors, and exploring the degree of this robustness is an interesting avenue for future investigation.
+
+\subsection{On-Policy SFT and RL Results}
+\label{app:onpolicy_sft_rl_results}
+
+We additionally explore augmenting the SFT data with an extra “on-policy” SFT stage. Specifically, we run our trained model on randomly sampled prompts, apply rejection sampling to discard trajectories that do not achieve high scores on search-based rubric verification and citation verification (details in Appendix~\ref{sec:onpolicy_sft}), and then use the remaining trajectories for further SFT.
+We show the results in Figure~\ref{fig:rl_trajectory} (left), comparing using the on-policy-trained model as a starting point for RL relative to our original SFT set, an undertrained model, or using no SFT at all.
+While the on-policy SFT slightly boosts SFT model performance, we find it ultimately weakens performance later on during RL training, underperforming using our regular SFT mixture on Healthbench and SQAv2.
+
+\if0{
+\subsection{Open Judge Results}
+\label{app:open_judge_results}
+
+\begin{table*}[t!]
+    \centering
+    \small
+    \begin{tabular}{lcccc|c}
+    \toprule
+          &  SQAv2 & HealthBench & ResearchQA & DRB & Average \\
+    \midrule
+        Qwen3-8B + Our Search & 57.2 & 5.9 & 46.3 & 18.2 & 31.9 \\
+        \quad + SFT & 72.3 & 38.1 & 68.5 & 39.0 & 53.9  \\
+        \quad + RL (1000 steps, GPT-judge) &  \bf 85.8 &  \bf 42.2 & \bf 70.2 & \bf 40.1 & \bf 59.6 \\
+        \quad + RL (1000 steps, Qwen3-8B-judge) &  85.3 &  39.7 & 69.2 & 39.1 & 58.3 \\
+    \bottomrule
+    \end{tabular}
+    \caption{{\bf Comparing using GPT-4.1 and Qwen3-8B as a judge model and rubric generator.} For GPT-judge, we use GPT-4.1-mini as the judge, and GPT-4.1 as the rubric generator. For Qwen3-8B-judge, we use Qwen3-8B as both judge and generator. Using Qwen3-8B only underperforms using GPT models by 1.3 points, while still outperforming the SFT baseline by 4.4 points.}
+    \label{tab:open_judge_ablation_results}
+\end{table*}
+
+ We use Qwen3-8B as the judge and generation model and run training for 1000 steps, with the citation reward only turned on for the initial 650 steps as in the main run. We also note that due to context length limitations, we only pass the final answers to the rubric generator, as opposed to the full output trajectory.  We compare to our main training run at 1000 steps, in which we used GPT-4.1-mini as the LM judge and GPT-4.1 as the rubric generator.
+
+We find that using an open judge can still improve over SFT alone by over 4 points, although it underperforms using GPT models by roughly 1 point. This suggests that Qwen3-8B is still capable of acting as a judge and rubric generator despite being generally less performant than GPT-4.1-mini and GPT-4.1.  We leave further exploration of using open-weights or even the model under training itself as the rubric judge and generator to future work.
+}\fi
+
+\subsection{Ablation on the Citation Reward}
+\label{app:citation_reward_ablation}
+
+\begin{table}[t!]
+    \centering
+    \small
+    \begin{tabular}{lccccc}
+    \toprule
+          &  HealthBench & ResearchQA & SQAv2 & DRB & Average \\
+    \midrule
+        w/ citation reward  & 42.7 & 71.0 & 86.4 & \bf 42.1 & 60.6 \\
+        w/o citation reward & \bf 44.7 & \bf 71.9 & \bf 86.7 & 41.4 & \bf 61.2 \\
+    \bottomrule
+    \end{tabular}
+    \caption{{\bf Ablation on the citation reward.} Both runs branch from a shared checkpoint at step 650 (when RL starts to show clear gains on long-form benchmarks) and continue through step 1300 with identical hyperparameters; the only difference is whether the citation reward is enabled. Disabling the citation reward in the later phase of training does not hurt overall performance and slightly improves the average score, suggesting that the rubric component of RLER, rather than the citation auxiliary signal, drives the gains.}
+    \label{tab:citation_reward_ablation}
+\end{table}
+
+To isolate the contribution of the evolving rubric reward from the auxiliary citation reward used during RL training, we run an ablation that branches from a shared checkpoint at step 650 (the point at which RL begins to show clear gains on the long-form benchmarks) into two runs with identical hyperparameters through step 1300: one with the citation reward enabled (w/ cite) and one without (w/o cite). As shown in Table~\ref{tab:citation_reward_ablation}, the two runs achieve comparable final performance, with w/o cite slightly ahead on average ($61.2$ vs.\ $60.6$). This indicates that the citation reward is not the source of RLER's gains in this regime, and that the rubric-based reward is responsible for the bulk of the improvement. We additionally observe that the format reward saturates at $1.0$ early in training and contributes little signal beyond the warmup phase. Combined with the RLER on/off ablation in Figure~\ref{fig:rler_ablation}, these results suggest that RLER, rather than the auxiliary rewards, is the main source of our gains, although a full factorial sweep over auxiliary rewards is beyond our compute budget.
+
+\subsection{Cost Estimation}
+\label{app_sec:cost_estimation}
+In this section, we detail how we estimate the cost of deep research models. Detailed cost comparison can be found in Table~\ref{tab:usage-stats}.
+
+For proprietary models, we use the actual billed costs reported in their API consoles. Although Gemini 3 + Search waives the first 1,500 searches per day,\footnote{\url{https://ai.google.dev/gemini-api/docs/pricing?hl=en}} we still include search costs in our estimates for a fair comparison with other systems that charge for search.
+
+For open models (including our own), we compute the number of input and output tokens and use OpenRouter's published pricing to estimate inference costs. Specifically, we use the published pricing for Tongyi Deep Research\footnote{Tongyi Deep Research costs USD 0.09 per input token and USD 0.4 per output token as of Nov 23 2025.}; we use the published pricing for Qwen3-8B for DR Tulu\xspace, WebExplorer-8B, ASearcher\footnote{Qwen3-8B costs USD 0.2 per input and output token as of Nov 23 2025.}; We we use the published pricing for QwQ-32B for WebThinker models\footnote{QwQ-32B costs USD 0.4 per input and output token as of Nov 23 2025.}. We treat system prompts and questions as input tokens, and all remaining tokens as output tokens in our calculations for open models.
+We also add tool-call costs based on the pricing of each tool's API provider and the average number of tool calls performed by each model across our long-form evaluations.
+
+\subsection{Effect of the tool-call budget at inference time.}
+We studied how the inference-time tool-call budget affects performance by varying the maximum number of allowed tool calls to \{1,3,5,10,15\}.
+For both SFT and RL models, performance typically saturates around a budget of five tool calls, although RL occasionally improves with an additional budget of up to ten tool calls; see Figure~\ref{fig:max_tool_calls}. This matches tool call behavior seen during RL training (Appendix~\ref{app:full_rl_training_curves}), in which the model uses 3-4 tool calls on average per sample.
+
+\begin{figure}
+\caption{{\bf Ablations on maximum tool calls.} We evaluate DR Tulu\xspace (SFT) and DR Tulu\xspace (RL; 1900 steps) on four long-form datasets while varying the maximum number of allowed tool calls from 1 to 15, and report how performance changes under these caps.
+    }
+\end{figure}
+
+\subsection{Evaluation Variances}
+
+The inference and evaluation of deep research models often exhibit significant variance. When running models on the same questions or evaluating them on the same benchmarks, the results can vary substantially. Typically, there are three key factors that contribute to this variance and we will discuss them in the following sections.
+
+\subsubsection{Variances Introduced by Tools}
+
+Invoking a tool with identical inputs at different times can yield inconsistent outputs, leading the model to produce divergent subsequent contexts. In this section, we focus on the output variance introduced by the search engine.
+
+We sampled 100 function-calling queries and reissued these queries to the Google search engine, with approximately one week between the two invocations. We then computed the differences in the top-1, top-3, top-5, and top-10 retrieved snippets for each pair of calls. For comparison, we also measured the differences between two calls issued nearly at the same time. We use the following metrics to evaluate the variance of search engines' returns.
+
+\begin{itemize}
+    \item \textbf{set\_same:} The number of shared items within the top-$k$ results, regardless of order (i.e., the size of the intersection).
+    \item \textbf{pos\_match:} The number of positions in the top-$k$ where both lists contain the same item at the same rank.
+\end{itemize}
+
+\begin{table*}[t]
+    \centering
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{cc}
+
+    \begin{minipage}{0.48\textwidth}
+        \centering
+        \begin{tabular}{lcccc}
+        \toprule
+            & \multicolumn{4}{c}{\textbf{Top-K Snippets}} \\
+            \cmidrule(lr){2-5}
+            \textbf{Metric} & \textbf{1} & \textbf{3} & \textbf{5} & \textbf{10} \\
+        \midrule
+            \textbf{set\_same} & 0.77 & 2.04 & 3.34 & 6.01 \\
+            \textbf{pos\_match} & 0.77 & 1.71 & 2.22 & 2.93 \\
+        \bottomrule
+        \end{tabular}
+        \subcaption{One-week apart}
+        \label{tab:variance_week}
+    \end{minipage}
+    &
+    \begin{minipage}{0.48\textwidth}
+        \centering
+        \begin{tabular}{lcccc}
+        \toprule
+            & \multicolumn{4}{c}{\textbf{Top-K Snippets}} \\
+            \cmidrule(lr){2-5}
+            \textbf{Metric} & \textbf{1} & \textbf{3} & \textbf{5} & \textbf{10} \\
+        \midrule
+            \textbf{set\_same} & 0.88 & 2.53 & 4.20 & 7.67 \\
+            \textbf{pos\_match} & 0.88 & 2.35 & 3.48 & 5.64 \\
+        \bottomrule
+        \end{tabular}
+        \subcaption{Within a short interval}
+        \label{tab:variance_control}
+    \end{minipage}
+    \end{tabular}
+    }
+    \caption{\textbf{Search engine output variance across repeated queries.} The left table shows results when two queries were issued one week apart, while the right table shows results when the two queries were issued within a short interval.}
+
+    \label{tab:search_variance}
+\end{table*}
+
+As shown in Table \ref{tab:search_variance}, the search engine’s returns are unstable. Even when calling the same query within a short interval, it still produces noticeably different results. The average overlap in the top-10 snippets is only about 7.67, with exact rank matches dropping to 5.64.
+When the same queries are reissued one week apart, the search engine's returns diverge more significantly. We show examples of inconsistencies in Figure~\ref{fig:search_inconcsistencies}.
+
+\begin{figure}
+\caption{\bf Examples of Inconsistencies of Search Results.}
+\end{figure}
+
+\subsubsection{Variances Introduced by Inference}
+Generating particularly long trajectories can also introduce variance. Small differences early in the process can lead to substantially divergent final responses. To observe the impact of this variability, we re-ran one short-form benchmark and two long-form benchmarks, comparing the outputs from two separate generations using GPT-4.1 with our auto-search pipeline.
+
+As shown in Table \ref{tab:inference_variance}, in 2Wiki, GPT-4.1 produces final answers that differ by 29.3\% in the 300 cases and obtains high variances in long-form tasks like Healthbench and ResearchQA as well.
+\begin{table*}[!th]
+\centering
+\begin{tabular}{cccc}
+\toprule
+\textbf{Task} & 2Wiki & Healthbench & ResearchQA\\
+\midrule
+\textbf{Numbers} & 300 & 900 & 776 \\
+\textbf{Diff} & 29.3 & 17.1 & 9.81 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Inference Variance.} The Diff in 2Wiki refers to the difference in two final answers of the two trajectories under the same cases, while the Diff in Healthbench and ResearchQA represents the absolute difference in LLM judged scores.}
+\label{tab:inference_variance}
+\end{table*}
+
+\subsubsection{Variances Introduced by Judge Models}
+When evaluating the same responses in different times, even if using the same model as a judge, inconsistent judgments may occur.
+
+We use GPT-4.1 to evaluate the same trajectories twice and the results are shown in Table~\ref{tab:judge_variance}. The judgments show relatively high consistency and reliability on both short-form and long-form tasks.
+
+\begin{table*}[!ht]
+\centering
+\begin{tabular}{cccc}
+\toprule
+ & {2Wiki}
+ & {Healthbench}
+ & {ResearchQA} \\
+\midrule
+\textbf{1} & 67.67 & 37.67 & 66.18\\
+\textbf{2} & 66.33 & 37.51 & 66.43\\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Judgement Variance.}}
+\label{tab:judge_variance}
+\end{table*}
+
+\subsubsection{Robustness to the Browser Tool Used at Inference}
+\label{app:browser_tool_ablation}
+
+DR Tulu\xspace-8B is trained with a local Crawl4AI-based \texttt{web\_browse} tool to reduce training cost, but evaluated with the Jina API to remain consistent with prior open-source baselines (e.g., Tongyi DR, ASearcher). To verify that this train/inference mismatch does not significantly affect downstream performance, we re-evaluate DR Tulu\xspace-8B with Crawl4AI as the inference-time browser. Table~\ref{tab:browser_ablation} shows that the choice of browser at inference has minimal impact ($\le 1$ point on every benchmark, $-0.5$ on average), suggesting that one can train with cheaper browser alternatives and still benefit from other browser providers at test time without re-training.
+
+\begin{table*}[!ht]
+\centering
+\begin{tabular}{lccccc}
+\toprule
+Browser & HealthBench & ResearchQA & SQAv2 & DRB & Average \\
+\midrule
+Crawl4AI (training-time tool) & \bf 54.2 & \bf 76.4 & \bf 87.8 & \bf 45.4 & \bf 66.0 \\
+Jina (main-evaluation tool)   & 54.0 & 75.6 & 87.2 & 45.3 & 65.5 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Browser tool ablation at inference.} Switching the inference-time \texttt{web\_browse} tool from Crawl4AI (used during training) to Jina (used in our main evaluations) yields only a minor average drop ($-0.5$), demonstrating that the agent generalizes to alternative browsers without re-training.}
+\label{tab:browser_ablation}
+\end{table*}
+
+\subsection{Mismatch between RL Training and Downstream Evaluation}
+\label{sec:mismatch_rl_training}
+\begin{figure}
+\caption{\textbf{Metrics during RL training when starting from two different models (with and without SFT).} ``Pers. Rubric reward'' refers to the reward over the search-based rubrics only (not including the rubrics generated as part of the RLER process). Starting from a model without cold start data (``no SFT'') achieves higher train reward, but underperforms on downstream evaluations.}
+\end{figure}
+
+During development of DR Tulu\xspace, we found that our RL training setup had some mismatch with our downstream performance: models that achieved the highest training reward did not necessarily achieve the highest downstream evaluation performance.
+To highlight this, compare the training reward of the ``No SFT'' and ``Our SFT'' models in Figure~\ref{fig:rl_sft_no_sft} against their performance in Figure~\ref{fig:rl_trajectory}. While starting directly from Qwen 3 (``No SFT'') achieves highest train reward,it has dramatically lower downstream evaluation results (see Figure~\ref{fig:rl_trajectory}). It also displays significantly different behavior, using significantly more tool calls than the cold-started (``Our SFT'') model.
+
+This may be due to a few factors: first, our evaluations use rubrics generated in different manners to our own training rubrics (e.g., Healthbench uses expert-annotated rubrics), potentially leading to cases where test-time rubrics evaluate features not commonly tested in our training rubrics.
+Second, there may be reward hacking behavior during RL training, due to our use of an LM judge different to the judges used in downstream evaluation. Our in-loop judge model uses GPT-4.1-mini, while downstream evaluations use varied different models (e.g., SQAv2 uses Gemini Flash 2.5, DRB uses a mix of Gemini Pro 2.5 and Gemini Flash 2.5, and Healthbench uses GPT-4.1, all with varying prompts and evaluation harnesses). This may lead to our RL training optimizing for attributes preferred by GPT-4.1-mini, but not by downstream evaluation judges.
+We finally conjecture that another contributing factor may be the difference in model priors: different models may exploit rewards in different ways. For example, rollouts from a weaker model may contain fewer high-quality answers; when all answers are poor, the judge model may end up selecting based solely on spurious features rather than making meaningful quality comparisons. In contrast, when starting from the same initial model, we usually observe that reward improvements correlate well with downstream scores.
+We defer a deeper investigation of this mismatch phenomenon to future work, as addressing it would help improve the effectiveness of rubrics for RL training.
+
+\section{Analysis on Searched Tools and Domain Distributions}
+
+We analyze the tools used by an intermediate RL checkpoint of DR Tulu\xspace (step 1900), and find that \textbf{its tool usage adapts to each task’s information needs.}
+Figure~\ref{fig:tool_distributions} shows that \texttt{paper\_search} (our scientific-paper search) dominates on SQAv2, consistent with its focus on literature understanding.
+
+\begin{figure}
+\caption{{\bf Distribution of tool calls for SQAv2 (science), HealthBench (healthcare), DeepResearchBench (general domain) and SimpleQA (factoid, short-form QA).} DR Tulu\xspace can adaptively choose effective tools for different tasks, relying more on \texttt{paper\_search} for scientific questions (SQAv2), and more on \texttt{google\_search} for general-domain questions (SimpleQA).}
+\end{figure}
+
+\begin{figure}
+\caption{{\bf Distribution of domains among web search results for SQAv2 (science), HealthBench (healthcare), DeepResearchBench (general domain) and SimpleQA (factoid, short-form QA).} We show top domains returned by the \texttt{google\_search} tool. Calculations are based on 100 samples from each task. These top domains match the evaluation domain; e.g., when evaluating on Healthbench, DR Tulu\xspace searches more for medical domain websites.
+    }
+\end{figure}
+
+Figure~\ref{fig:domain_distributions} further confirms task-specific retrieval behavior. HealthBench emphasizes authoritative biomedical and public-health sites (e.g., \texttt{cdc.gov}, \texttt{pmc.ncbi.nlm.nih.gov}, \texttt{ncbi.nlm.nih.gov}, \texttt{mayoclinic.org}). DeepResearchBench mixes technical and policy sources (e.g., \texttt{researchgate.net}, \texttt{oecd.org}, \texttt{github.com}), consistent with deeper, exploratory research tasks. SimpleQA is dominated by general reference and social/information platforms (e.g., \texttt{en.wikipedia.org}, \texttt{facebook.com}, \texttt{youtube.com}). Overall, tool usage and surfaced domains align with each dataset’s information demands: literature-centric tasks favor scientific search and scholarly venues, whereas open-domain tasks lean on general web search and broad reference sites.
+
+\subsection{Qualitative Examples}
+We present one trajectory of our DR Tulu\xspace on the long-form task ResearchQA in Figures~\ref{fig:example_researchqa_1}--\ref{fig:example_researchqa_4}. The response is truncated for brevity; we will release full model response samples after review.
+
+\begin{figure}
+\caption{\textbf{Example trajectory for OpenScholar SFT data Part I.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example Trajectory for OpenScholar SFT Data Part II.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory for OpenScholar SFT data Part III.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory for OpenScholar SFT data Part IV.}}
+\end{figure}
+
+\if0{
+\begin{figure}
+\caption{\textbf{Example trajectory for OpenScholar SFT data Part V.} }
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory for OpenScholar SFT data Part VI.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory for OpenScholar SFT data Part VII.}}
+\end{figure}
+\fi
+
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on ResearchQA Part I.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on ResearchQA Part II.}}
+\end{figure}
+
+\if0{
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on ResearchQA Part III.}}
+\end{figure}
+}\fi
+
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on ResearchQA Part III.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on ResearchQA Part IV.}}
+\end{figure}
+
+\if0{
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on ResearchQA Part VI.}}
+\end{figure}
+}\fi
+
+\if0{
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on 2Wiki Part I.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on 2Wiki Part II.}}
+\end{figure}
+
+\begin{figure}
+\caption{\textbf{Example trajectory of DR Tulu\xspace on 2Wiki Part III.}}
+\end{figure}
+}\fi

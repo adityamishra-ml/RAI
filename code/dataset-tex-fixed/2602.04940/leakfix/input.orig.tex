@@ -1,0 +1,811 @@
+% paper_id: 2602.04940
+% compute information is masked as [REDACTED]
+\twocolumn[
+  \icmltitle{Transolver-3: Scaling Up Transformer Solvers to Industrial-Scale Geometries}
+
+\begin{icmlauthorlist}
+
+  \end{icmlauthorlist}
+
+\begin{abstract} However, scaling these solvers to industrial-scale geometries with over $10^8$ cells remains a fundamental challenge due to the prohibitive memory complexity of processing high-resolution meshes.  To bridge the gap between limited [REDACTED] capacity and the resolution requirements of complex engineering tasks, we introduce two key architectural optimizations:
+faster slice and deslice by exploiting matrix multiplication associative property and geometry slice tiling to partition the computation of physical states.
+Combined with an amortized training strategy by learning on random subsets of original high-resolution meshes and a physical state caching technique during inference, Transolver-3 enables high-fidelity field prediction on industrial-scale meshes. Extensive experiments demonstrate that Transolver-3 can handle meshes with over 160 million cells, achieving impressive performance across three challenging simulation benchmarks, including aircraft and automotive design tasks.
+\end{abstract}
+
+\section{Introduction}
+
+  The powerful non-linear approximation capability of neural networks enables them to directly learn mappings from input parameters to solutions.
+
+Despite the progress of neural PDE solvers, real-word industrial applications often involve large-scale meshes, the size of which can easily exceed 100 million~\cite{ashton2024drivaerml}.  For example, in industrial Computational Fluid Dynamics (CFD),
+transitioning from Reynolds Averaged Navier-Stokes (RANS) simulations to scale-resolving simulations like Large Eddy Simulations (LES) offers increased fidelity of physical phenomena like large-scale flow separation, but comes at the cost of increased mesh resolution and computational overhead~\cite{spalart2000strategies}.
+Processing massive-scale geometries poses great challenges for neural PDE solvers.
+Specifically, a single intermediate activation tensor for a 100-million cell mesh with a feature dimension of 128 requires around 51.2~GB of memory in FP32 precision. In a common multi-layer neural solver, the cumulative memory footprint quickly exceeds the [REDACTED] capacity of high-end [REDACTED].
+ Thus, \emph{geometry scaling}, the capability of scaling up to industrial-scale geometries under current hardware limitations is the key to a practical neural PDE solver.
+
+  The geometry flexibility makes Transolver an ideal candidate for scaling toward real-world engineering problems.
+ While Transolver++ \cite{luotransolver++} tries to mitigate this by leveraging multi-[REDACTED] parallelism to handle million-scale meshes, extending this approach to industrial-scale problems with over $10^8$ mesh cells would require hundreds of [REDACTED] \cite{alkin2025abupt}.
+To address these challenges, we propose Transolver-3, an optimized framework for industrial-scale geometries.
+
+\textit{(i) During training}, the linear scaling of intermediate memory footprint with respect to mesh size renders high-resolution training intractable for industrial geometries.
+
+During the training phase, we conduct a detailed complexity analysis of the original Physics-Attention mechanism, discover and implement two structural optimizations to maximize single-[REDACTED] throughput. While these refinements enable Transolver-3 to achieve approximately $1.9×$ single-[REDACTED] capacity than Transolver++, processing industrial-scale geometries exceeding $10^8$ cells remains hardware-prohibitive.
+
+  This ensures that Transolver-3 captures the full information of large-scale meshes without exceeding memory limits.
+
+\begin{itemize}
+\item We propose architectural optimizations to the Physics-Attention mechanism and a geometry amortized training strategy, which collectively bridge the gap between hardware constraints and industrial-scale geometries.
+
+ By aggregating global information into physical state caches, Transolver-3 enables high-fidelity predictions on full-resolution meshes.
+
+\item Transolver-3 achieves consistent state-of-the-art performances across three challenging industrial-level benchmarks with hundred-of-million scale meshes, highlighting the model's impressive efficiency and scalability.
+\end{itemize}
+
+\section{Transolver-3}
+
+\begin{figure}
+\caption{Geometry scaling at the training phase. (a) Comparison between the original Physics-Attention and its optimized version with faster slice and deslice. For brevity, we omit the diagonal matrix $\mathbf{d}$. (b) Geometry slice tiling partitions the computation of slice weights  $\mathbf{w}$ to save memory. (c) Geometry amortized training allows learning on industrial-scale geometries with randomly sampled subsets.}
+\end{figure}
+
+Before introducing Transolver-3, we first revisit the Physics-Attention mechanism in Transolver and analyze its scalability challenges. After that, we demonstrate how Transolver-3 resolve the challenges at the training and inference phases.
+
+\subsection{Revisit Transolver Complexity}
+The Physics-Attention mechanism is the key of Transolver's geometry flexibility.
+As shown in Figure~\ref{fig:method_figure_1}, given a mesh with $N$ cells represented as features $\mathbf{x} \in \mathbb{R}^{N \times C}$, the Physics-Attention mechanism begins by projecting $\mathbf{x}$ with two distinct linear layers. The first produces the projected latent feature $\mathbf{x}_{\text{proj}}$, the second generates slice weights $\mathbf{w}\in\mathbb{R}^{N\times M}$ with a following $\mathrm{Softmax}$ layer. Each $\mathbf{w}_{i,j}$ quantifies the contribution of the $i$-th mesh cell to the $j$-th physical state $\mathbf{s}_j$. The physical states are computed as a normalized weighted sum of $\mathbf{x}_{\text{proj}}$, named \emph{slice} operation:
+\begin{equation}
+\label{physics_assignment}
+\begin{aligned}
+\mathbf{x}_{\text{proj}}&=\mathrm{Linear1}(\mathbf{x}) = \mathbf{x}\mathbf{w}_{\mathrm{Linear1}}, \\
+\mathbf{w} &=\mathrm{Softmax}(\mathrm{Linear2} (\mathbf{x})), \\
+\mathbf{s}&=(\mathbf{wd}^{-1})^\top\mathbf{x}_{\text{proj}}.
+\end{aligned}
+\end{equation}
+Here $\mathbf{d}\in\mathbb{R}^{M\times M}$ is a diagonal normalization matrix with $\mathbf{d}_{jj}=\sum_{i=1}^{N}\mathbf{w}_{ij}$.  After self-attention, the updated states $\mathbf{s}'$ are \emph{desliced} back to the mesh domain with the same slice weights, followed by a final projection layer:
+\begin{equation}
+\label{deslice}
+\mathbf{x}_{\text{out}}=\mathrm{Linear3}\left(\mathbf{ws'}\right)=(\mathbf{w}\mathbf{s}')\mathbf{w}_{\mathrm{Linear3}}.
+\end{equation}
+
+\paragraph{Complexity Analysis} We present a detailed complexity analysis of the original Physics-Attention mechanism in Table~\ref{tab:complexity_analysis}. Performing self-attention in the slice domain reduces the interaction complexity to $O(M^2 C)$, which is quite efficient since $M\ll N$. However, the overall complexity is still fundamentally tethered to the mesh resolution $N$. For industrial-scale geometries with $N$ surpassing $10^8$, each $O(N)$ operation becomes a heavy bottleneck with high time complexity and massive memory footprint.
+
+In a typical hyperparameter configuration of Transolver where $N\gg C\sim M$, the projections $\mathrm{Linear1}$ and $\mathrm{Linear3}$ pose the most significant scaling challenges for their $O(N C^2)$ time complexity and $O(N C)$ memory consumption. Meanwhile, the generation and storage of the slice weights $\mathbf{w}$ introduces a significant $O(N M)$ burden. These resolution-dependent operations seem to make it impossible for Transolver to process industrial-scale geometries, as caching an $N× M$ tensor only necessitates prohibitive [REDACTED] memory, both during training and inference.
+
+These bottlenecks necessitate a paradigm shift toward \textbf{geometry scaling} via structural optimizations and improved training and inference strategies in Transolver-3. In the next two subsections, we demonstrate how Transolver-3 systematically resolve the scaling bottlenecks to enable high-fidelity simulations on industrial-scale geometries.
+
+\begin{table}[t]
+\small
+\centering
+\caption{Complexity Analysis of Original Physics-Attention.}
+\setlength{\tabcolsep}{2pt}
+\label{tab:complexity_analysis}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Operation} & \textbf{Time Complexity} & \textbf{Space Complexity} \\ \midrule
+$\mathrm{Linear1}(\mathbf{x})$ & $O(N  C^2)$ & $O(N C)$ \\
+$\mathrm{Softmax}(\mathrm{Linear2}(\mathbf{x}))$ & $O(N  C  M)$ & $O(N M)$ \\
+$(\mathbf{w}\mathbf{d}^{-1})^\top \mathbf{x}_{\text{proj}}$ & $O(N  M  C)$  & $O(M C)$\\
+$\mathrm{Attention}(\mathbf{s})$ & $O(M^2  C)$ & $O(M^2+M C)$\\
+$\mathbf{w} \mathbf{s}'$ & $O(N  M  C)$ & $O(N C)$ \\
+$\mathrm{Linear3}(\mathbf{ws'})$ & $O(N  C^2)$ & $O(N C)$\\
+\midrule
+\textbf{$N$-Related Terms }& ~~~~~~~5 & ~~~~~~4 \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+\subsection{Geometry Scaling at the Training Phase}
+To bridge the gap between high-resolution data and limited [REDACTED] capacity, we propose a unified framework which optimizes both the model architecture and the training strategy, facilitating effective geometry scaling at the training phase.
+
+\paragraph{Faster slice and deslice}
+
+As illustrated above, the fundamental scalability challenges of Physics-Attention resides in the operations with $O(N)$ complexity. In order to achieve optimal efficiency, we need to avoid all such operations if possible. As illustrated in Figure~\ref{fig:method_figure_1}(a), we systematically reorder the operations in Physics-Attention to reduce $O(N)$ operations while maintaining computational equivalence. This is done by exploiting the matrix multiplication associative property. Specifically, the original slice and the deslice process are respectively optimized as:
+\begin{equation}
+\label{refactor:physics_assignment}
+\begin{aligned}
+\mathbf{s} &= \mathrm{Linear1}(\mathbf{w}^\top\mathbf{x})\mathbf{d}^{-1}=(\mathbf{w}^\top\mathbf{x})\mathbf{w}_{\mathrm{Linear1}}\mathbf{d}^{-1}, \\
+\mathbf{x}_{\text{out}} &=\mathbf{w} \mathrm{Linear3}(\mathbf{s'})=\mathbf{w}\mathbf{s}'\mathbf{w}_{\mathrm{Linear3}}.
+\end{aligned}
+\end{equation}
+The faster slice and deslice operations are mathematically equivalent to the original processes in Eq~\eqref{physics_assignment} and~\eqref{deslice}. As detailed in the complexity analysis for the optimized Physics-Attention in Table~\ref{tab:complexity_analysis_opt}, we successfully remove two of the five operations with $O(N)$ time complexity. Moreover, the optimized architecture also helps alleviate memory bottleneck. In the original formalization, three intermediate tensors with $O(N C)$ footprint need to be cached for the backward pass. In the optimized version, two of these tensors are eliminated with the linear projections switched into  the latent space.
+
+\begin{table}[t!]
+\small
+\centering
+\caption{Complexity Analysis of Optimized Physics-Attention.}
+\setlength{\tabcolsep}{2pt}
+\label{tab:complexity_analysis_opt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Operation} & \textbf{Time Complexity} & \textbf{Space Complexity} \\ \midrule
+$\mathrm{Softmax}(\mathrm{Linear2}(\mathbf{x}))$ & $O(N  C  M)$ & $O(N M)$ \\
+$\mathbf{w}^\top \mathbf{x}$ & $O(N  M  C)$  & $O(M C)$\\
+$\mathrm{Linear1}(\mathbf{s}_{\text{raw}})\mathbf{d}^{-1}$ & $O(M C^2)$ & $O(M C)$ \\
+$\mathrm{Attention}(\mathbf{s})$ & $O(M^2  C)$ & $O(M^2+M C)$\\
+$\mathrm{Linear3}(\mathbf{s}')$ & $O(M C^2)$ & $O(M C)$  \\
+$\mathbf{w} \mathbf{s}_{\text{out}}'$ & $O(N  M  C)$ & $O(N C)$ \\
+\midrule
+\textbf{$N$-Related Terms} & ~~~~~~~3 & ~~~~~~2 \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+\begin{figure}
+\caption{Decoupled inference of Transolver-3.
+    (a) Physical state caching: global information is aggregated from the high-resolution mesh into cached states.
+    (b) Full mesh decoding: physical fields on mesh coordinates are predicted by interacting with the physical state cache.}
+\end{figure}
+
+\paragraph{Geometry slice tiling}
+While the faster slice and deslice operations have effectively eliminated two memory burdens, specifically the intermediate tensors $\mathbf{x}_{\text{proj}}$ and $\mathbf{x}'$ with $O(NC)$ memory requirements, the slice weights $\mathbf{w}$ still consume $O(NM)$ memory. Aside from the irreducible input tensors $\mathbf{x}$ and output tensors $\mathbf{x}_{\text{out}}$, this remains the largest intermediate bottleneck in the architecture. To address this, we introduce geometry slice tiling, a simple but effective memory-management strategy that eliminates the need to materialize the full $N\times M$ slice weight matrix in memory.
+
+As described in Figure~\ref{fig:method_figure_1}(b), the computation for physical states $\mathbf{s}$ is partitioned into $T$ tiles, each with tile size $N_{t}=\frac{N}{T}$. Each tile $\mathbf{x}_{t}$ produces its own contribution $\mathbf{s}_{\text{raw}}^{(t)}$ and $\mathbf{d}^{(t)}$ independently, which are then accumulated to the global $\mathbf{s}_{\text{raw}}$ and $\mathbf{d}$. This ensures that the full $N\times M$ slice weights matrix $\mathbf{w}$ is never materialized in memory. Afterwards, the global physical states are computed as
+\begin{equation}
+\label{eq:accumulation}
+\mathbf{s}=\mathrm{Linear1}\left(\sum_{t=1}^{T}((\mathbf{w}^{(t)})^\top\mathbf{x}^{(t)})\right)\left(\sum_{t=1}^{T}\mathbf{d}^{(t)}\right)^{-1}.
+\end{equation}
+During training, the computation for each tile is wrapped in gradient checkpointing to further reduce memory consumption. By \textit{trading computation for memory}, geometry slice tiling compresses the peak memory consumption of $\mathbf{w}$ from $O(NM)$ to $O(N_tM)$, eliminating the last intermediate operations in Physics-Attention with $O(N)$ memory. The combined optimizations of the faster slice and deslice mechanism and geometry slice tiling enable near-optimal memory efficiency of Transolver-3, paving the way for geometry scaling to meet industrial requirements. Algorithm~\ref{alg:tiling} provides the pseudo-code for these two optimizations.
+
+\begingroup
+\setlength{\textfloatsep}{2pt plus 1pt minus 1pt}
+\setlength{\intextsep}{2pt plus 1pt minus 1pt}
+\begin{algorithm}[t]
+\footnotesize
+\caption{Physics-Attention with Faster Slice and Deslice Mechanism and Geometry Slice Tiling}
+\label{alg:tiling}
+\begin{algorithmic}[1]
+\REQUIRE Input features $\mathbf{x} \in \mathbb{R}^{N \times C}$, number of tiles $T$.
+\ENSURE Updated output features $\mathbf{x}_{\text{out}} \in \mathbb{R}^{N \times C}$.
+\STATE Partition $\mathbf{x}$ into $T$ tiles $\{\mathbf{x}^{(t)}\}_{t=1}^T$ with size $N_t = N/T$.
+\STATE Initialize global accumulators: $\mathbf{s}_{\text{raw}} \leftarrow \mathbf{0}, \mathbf{d} \leftarrow \mathbf{0}$.
+\FOR{$k = 1$ \textbf{to} $T$}
+    \STATE $\mathbf{w}^{(t)} \leftarrow \mathrm{Checkpoint}\left(\mathrm{Softmax}(\mathrm{Linear2}(\mathbf{x}^{(t)}))\right)$
+    \STATE $\mathbf{s}_{\text{raw}}^{(t)} \leftarrow \mathrm{Checkpoint}\left(\mathbf{w}^{(t)\top} \mathbf{x}^{(t)}\right)$
+    \STATE $\mathbf{d}_{jj}^{(t)} \leftarrow \mathrm{Checkpoint}\left(\sum_{i=1}^{N_t} \mathbf{w}^{(t)}_{ij}\right)$
+    \STATE $\mathbf{s}_{\text{raw}} \leftarrow \mathbf{s}_{\text{raw}} + \mathbf{s}_{\text{raw}}^{(t)}$; \quad $\mathbf{d} \leftarrow \mathbf{d} + \mathbf{d}^{(t)}$
+\ENDFOR
+\STATE $\mathbf{s} \leftarrow \mathrm{Linear1}(\mathbf{s}_{\text{raw}}  \mathbf{d}^{-1})$
+\STATE $\mathbf{s}_{\text{out}}' \leftarrow \text{Linear3}(\text{Attention}(\mathbf{s}))$
+\FOR{$t = 1$ \textbf{to} $T$}
+    \STATE $\mathbf{x}_{\text{out}}^{(t)} \leftarrow \mathbf{w}^{(t)}\mathbf{s}'_{\text{out}}$
+\ENDFOR
+\STATE Concatenate all tiles $\mathbf{x}_{\text{out}}^{(t)}$ to get $\mathbf{x}_{\text{out}}$
+\STATE \textbf{return}  $\mathbf{x}_{\text{out}}$
+\end{algorithmic}
+\end{algorithm}
+\endgroup
+
+\paragraph{Geometry amortized training}
+Empowered with aforementioned optimization techniques, Transolver-3 is able to process around 2.9M cells on [REDACTED]. However, processing meshes with over $10^8$ is still computationally prohibitive.
+From the deep learning perspective, high-fidelity computational meshes serve as discrete samplings of the underlying continuous manifold. As Transolver is designed to learn intrinsic physical states from this continuous domain, the computational burden of processing the industrial-scale mesh can be amortized across different training steps by randomly sampling subsets from the complete mesh.
+
+In each iteration, rather than processing the full mesh $D_N$, the model is trained on a random subset $D_n$, where the subset with size $n\sim10^5-10^6$ is uniformly sampled without replacement from the total $N$ mesh cells. Although a reduced sampling density may introduce discretization error, it does not impede the  fundamental ability of the model to approximate the continuous operator. Meanwhile, by exposing the model to varying geometry subsets, the model is forced to learn the underlying physics laws on the continuous geometry manifold without relying on a certain form of discretization, further boosting its robustness.
+
+\subsection{Geometry Scaling at the Inference Phase}
+
+Even at the inference phase, processing the full mesh is still memory prohibitive. We identify that the physical state estimation and the field decoding processes can essentially be decoupled, and propose a two-stage inference framework comprising physical state caching and full mesh decoding, enabling high-fidelity prediction on industrial-scale geometries, achieving geometry scaling at the inference phase.
+
+\paragraph{Physical state caching}
+While processing the full mesh $D_N$ is prohibitive during training, the Transolver architecture allows for full utilization of information from the high-fidelity mesh during inference, regardless of the mesh size. As noted in Eq~\eqref{eq:accumulation}, the computation of physical states is inherently parallelizable and can be partitioned across independent chunks.
+Consequently, Transolver-3  is capable of ingesting meshes of arbitrary sizes by partitioning the input into memory-compatible chunks and aggregating the information together. The result is a global physical state cache  which can be used for downstream physical field prediction.
+
+As shown in Figure~\ref{fig:inference_scaling}, the physical state cache for a high-fidelity mesh is constructed layer-by-layer. Suppose the input feature to layer $l$ is $\mathbf{x}^{(l)}\in \mathbb{R}^{N\times C}$, where $N$ represents the full size of the mesh, potentially exceeding the memory capacity of a single-pass forward. $\mathbf{x}$ is first partitioned into $K$ non-overlapping chunks $\{\mathbf{x}_k\}_{k=1}^{K}$ so that each chunk fits into the memory. The physical states $\mathbf{s}^{(l)}$ of layer $l$ is calculated by accumulating the contributions of each chunk, similar to Eq~\eqref{eq:accumulation}, ensuring estimating physical states with full geometry information. To facilitate prediction, we choose to cache $\mathbf{s}_{\text{out}}'^{(l)}$ in Figure~\ref{fig:method_figure_1}(a) for better efficiency.
+
+The resulting $\mathbf{s}_{out}'^{(l)}$ is exactly the same as calculating it in a single forward pass on [REDACTED] with unlimited memory. The physical states of each layer constructs the physical state cache together, denoted as $\mathbf{s}_{\text{cache}}=\{\mathbf{s}_{\text{out}}'^{(l)}\}_{l=1}^{L}$, which can then be used to decode the full prediction results on $D_N$.
+
+\paragraph{Full mesh decoding}
+With the physical state cache $\mathbf{s}_{\text{cache}}$, the predictions on each coordinate of the mesh can be derived. As shown in Figure~\ref{fig:inference_scaling}, to get the prediction for coordinate $\mathbf{x}\in\mathbb{R}^{1\times{}C_{\text{in}}}$, we need to update its feature layer by layer by interacting with $\mathbf{s}_{\text{cache}}$.
+The calculation is formalized as:
+
+\begin{equation}
+\begin{aligned}
+\mathbf{w}^{(l)}&=\mathrm{Softmax}(\mathrm{Linear2}(\mathbf{x}^{(l)})), \\
+\mathbf{x}_{\mathrm{out}}^{(l)}& = \mathbf{w}^{(l)}\mathbf{s}_{\text{out}}'^{(l)}.
+\end{aligned}
+
+\end{equation}
+Here $\mathbf{s}_{\text{out}}'^{(l)}$ is the $l$-th cached physical state. This formulation allows the model to decode the physical field at any spatial point on mesh $D_N$ with minimal incremental computation, as the most computationally intensive operations to calculate the physical state cache are performed only once.
+
+\textit{Remark 3.1} (\textbf{Importance of geometry scaling.}) Critical engineering quantities such as drag and lift coefficients are calculated as integrals over the surface $S$ of dimension $C_{\text{in}}$. A neural PDE solver approximates this continuous integral via numerical quadrature over a finite set of $N_s$ sampled points, and the total estimation error comprises the model's approximation error and the numerical quadrature error.  Let $\mathcal{\hat F}$ be the learned physics field, the quadrature error is bounded by cell size $h\propto N_s^{-1/C_{\text{in}}}$~\cite{ferziger2019computational}:
+\begin{equation}
+    \begin{aligned}
+        \left\lVert \oint_{S} \hat{\mathcal{F}}(x) \mathrm{d}S - \sum_{i=1}^{N_s} \hat{\mathcal{F}}(x_i) \Delta S_i \right\rVert \leq h^{\alpha}\propto C  N_s^{-\alpha/C_{\text{in}}},
+    \end{aligned}
+\end{equation}
+where $C$ is a constant related to the field's derivatives and $\alpha > 0$ depends on the quadrature scheme. This highlights that high-fidelity prediction is critical for the accuracy of engineering quantities on industrial-scale geometries.
+
+\section{Experiments}
+We conduct comprehensive experiments on three industrial-level benchmarks featuring meshes with up to 160M cells, evaluating both point-wise prediction error and downstream design-oriented metrics such as drag and lift coefficients.
+
+\begin{figure}
+\caption{Car and aircraft simulation tasks, focusing on predictions of physical fields on the vehicle surface as well as surround volume.}
+\end{figure}
+
+\paragraph{Benchmarks}
+As summarized in Table \ref{tab:datasets_summary}, our benchmarks focus on high-fidelity aerodynamic simulation datasets that are representative of real-world industrial applications. Specifically, we conduct experiments on three public datasets: NASA-CRM~\cite{bekemeyer2025introduction}, AhmedML~\cite{ashton2024ahmedml} and DrivAerML~\cite{ashton2024drivaerml}. AhmedML and DrivAerML are automotive aerodynamics benchmarks featuring parametrically varied vehicle geometries with high-resolution Hybrid RANS-LES simulations, while NASA-CRM targets aircraft aerodynamics based on the widely studied Common Research Model. These datasets cover a wide range of mesh resolutions, spanning from $10^5$ to $1.6\times 10^8$~(160M) mesh elements. Across all benchmarks, models are trained to
+perform full field prediction, including surface and volume variables.
+
+\begin{table}[ht]
+\centering
+\caption{Summary of benchmarks, where \#Mesh denotes the size of mesh cells per sample, and Size denotes the disk storage footprint.}
+\label{tab:datasets_summary}
+\setlength{\tabcolsep}{7pt}
+\begin{tabular}{c|c|c|c}
+\toprule
+\textsc{Benchmarks} & \textsc{Geo Type} & \textsc{\#Mesh} & \textsc{Size} \\
+\midrule
+\textsc{NASA-CRM}
+& \textsc{Surface}
+& $\sim$400\textsc{K}
+& $\sim$4\textsc{GB} \\
+\midrule
+\multirow{2}{*}{\textsc{AhmedML}}
+& \textsc{Surface}
+& $\sim$1\textsc{M}
+& \multirow{2}{*}{$\sim$8\textsc{TB}} \\
+& \textsc{Volume}
+& $\sim$20\textsc{M}
+&  \\
+\midrule
+\multirow{2}{*}{\textsc{DrivAerML}}
+& \textsc{Surface}
+& $\sim$8\textsc{M}
+& \multirow{2}{*}{$\sim$31\textsc{TB}} \\
+& \textsc{Volume}
+& $\sim$160\textsc{M}
+&  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Baselines}
+We conduct comprehensive comparisons between Transolver‑3 against 7 representative baseline models spanning different classes of neural PDE solvers. These baselines include graph‑based deep architectures, such as Graph U‑Net~\cite{gao2019graph} and MeshGraphNet~\cite{pfaff2021learning}, neural operator families, such as GINO~\cite{li2023geometry}, and transformer-based solvers designed for irregular meshes,   such as GAOT~\cite{wen2025geometry}. Notably, UPT~\cite{alkin2024universal} and its adaptive variant AB‑UPT~\cite{alkin2025abupt} provide scalable frameworks for high-fidelity CFD on unstructured meshes.
+We also include Transolver and its successor Transolver++.
+
+\begin{table*}[t]
+\centering
+\caption{Relative L2 errors (in \%) of surface pressure $\bm{p}_s$ and skin friction coefficient $\bm{C}_f$ on the NASA-CRM dataset, and surface pressure $\bm{p}_s$, volume velocity $\bm{u}$, wall shear stress $\bm \tau$ and volume pressure $\bm{p}_v$ on the AhmedML and DrivAerML datasets.}
+\label{tab:main_result}
+\setlength{\tabcolsep}{10.5pt}
+\begin{small}
+\begin{tabular}{l|ccccccccccc}
+\toprule
+\multirow{2}{*}{\textsc{Models}}& \multicolumn{2}{c}{\textsc{NASA-CRM}} & \multicolumn{4}{c}{\textsc{AhmedML}} & \multicolumn{4}{c}{\textsc{DrivAerML}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-7} \cmidrule(lr){8-11}
+
+& $\bm{p}_s$ & $\bm{C}_{f}$ & $\bm{p}_s$ &  $\bm u$ & $\bm \tau$ & $\bm{p}_v$ & $\bm{p}_s$ &  $\bm u$ & $\bm \tau$ & $\bm{p}_v$ \\
+\midrule
+
+\textsc{Graph U-Net}$^\ast$    & 15.85 & 15.61 &6.46 &4.15 &7.29 & 5.18   & 16.13 & 17.98 & 27.84 & 20.51 \\
+\textsc{GINO}$^\ast$ & 12.39 & 11.51 & 7.90 &6.23 &8.18 & 8.80& 13.03 & 40.58 & 21.71 & 44.90 \\
+\textsc{MeshGraphNet}$^\ast$    & 14.80 & 9.81 &3.72 &3.97 &5.01 & 4.50   & 14.30 & 15.01 & 20.13 & 21.82 \\
+\textsc{GAOT}$^\ast$ & 30.38 & 59.79 & 8.02 & 7.43 & 9.92 & 10.47 & 34.00 & 57.18 & 61.00 & 56.90 \\
+\textsc{UPT} & 12.78 & 23.78 & 4.25&2.73 &5.80 &3.10 &7.44 & 8.74 & 12.93 & 10.05 \\
+\textsc{AB-UPT} & 9.77 & \underline{6.43} & 3.97 & 1.94 & 5.60 &\textbf{2.07} &\underline{3.82} & 5.93 & 7.29 & \underline{6.08} \\
+\textsc{Transolver}$^\ast$ &9.61 & 7.04 &\underline{3.20}&1.81 & \underline{4.85} &2.41 & 4.81 & 6.78 & 8.95 & 7.74 \\
+\textsc{Transolver++}$^\ast$ & \underline{9.51} &6.95 &3.47 & \underline{1.78} & 5.06& 2.35 & 4.12 & \underline{4.70} &  \underline{6.42}& 6.70\\
+\midrule
+\textsc{\textbf{Transolver-3}} &\textbf{8.71} & \textbf{5.85} & \textbf{2.96}& \textbf{1.60} & \textbf{4.81}& \underline{2.16} &\textbf{3.71} & \textbf{4.14} & \textbf{5.85} & \textbf{5.72} \\
+\bottomrule
+\end{tabular}
+\end{small}
+\begin{tablenotes}
+      \footnotesize
+      \item[] $\ast$ The input mesh sizes on AhmedML and DrivAerML may exceed the maximum input capacity of these models. To enable comparison, we apply the geometry amortized training strategy. At the evaluation phase, we split the input mesh into several chunks and perform inference on these chunks independently. The outputs from these chunks are concatenated to form the full results.
+      \end{tablenotes}
+
+\end{table*}
+
+\subsection{Main Results}
+We demonstrate the efficacy of Transolver-3 against state-of-the-art baselines across three well-established aerodynamic benchmarks: complex aircraft geometries, bluff-body flows (AhmedML) and high-fidelity automotive simulations (DrivAerML), providing a comprehensive assessment of the model's performance across varied geometric complexities.
+
+  The performance gain of Transolver-3 over Transolver++ is primarily due to the architectural refinement of the projection layers. While Transolver++ removes the $\text{Linear}1$ layer from the original Physics-Attention mechanism to reduce memory consumption, Transolver-3 preserves this linear layer and shifts it into the slice domain.  Notably, in the DrivAerML benchmark, Transolver-3 successfully handles over \textbf{160 million cells} of the volume field, surpassing competing models by a significant margin.
+
+We observe that while GNN-based models like Graph U-Net and GINO performs reasonably well on modest-scale benchmarks like NASA-CRM, their performance degrades significantly on larger benchmarks like DrivAerML. This performance drop highlights their lack of scalability when transitioning to large-scale simulation scenarios, where the increased geometric complexity and mesh resolution pose substantial challenges for graph-based architectures. We also evaluate GAOT, a recently published neural PDE solver which utilizes a graph-based encoder-decoder with an intermediate Vision Transformer.
+We observe prohibitive memory consumption when trying to reproduce its results on high-resolution meshes, and it also exhibits sub-optimal performance on both NASA-CRM and DrivAerML compared to other baselines. As a representative scalable solver, AB-UPT builds upon UPT and introduces several architectural refinements, showing robust performance across all three benchmarks. However, Transolver-3 still consistently outperforms AB-UPT on 9 out of 10 metrics, demonstrating its state-of-the-art performance on industrial-scale simulations.
+
+\begin{figure}
+\caption{Transolver-3 can produce accurate predictions of drag and lift coefficients on the DrivAerML dataset.}
+\end{figure}
+
+\paragraph{Prediction of integrated quantities} We evaluate the performance of Transolver-3 in predicting these quantities on  DrivAerML, the largest-scale dataset in our study featuring industrial-level mesh fidelity. Since these coefficients are derived by integrating surface pressure $\bm{p}_s$ and wall shear stress $\bm{\tau}$ across all mesh cells of the vehicle surface, the capacity for full-field prediction on industrial-scale meshes is essential for producing accurate results.  These precise predictions underscore the capability of Transolver-3 in handling industrial-scale simulations, making it highly suitable for real-world design workflows.
+
+\subsection{Model Analysis}
+
+\begin{figure}
+\caption{
+    Comparison of single-[REDACTED] capacity without amortized training. Transolver-3 achieves $1.9\times$capacity of Transolver++, serving as the foundation for scaling to over $10^8$ cells.}
+\end{figure}
+
+\begin{figure}
+\caption{Case study of error maps on different benchmarks. We plot the error maps of surface pressure on NASA-CRM and AhmedML. For DrivAerML, we plot the surface pressure and the volume velocity simultaneously. See Appendix~\ref{app:more_showcases} for more showcases.}
+\end{figure}
+
+\paragraph{Memory footprint analysis}
+While geometry amortized training allows training on subsets of the full mesh, maximizing the single-[REDACTED] capacity remains critical for preserving high-resolution physical details during training.
+We evaluate the impact of faster slice and deslice mechanism and geometry slice tiling on memory reduction, with the results presented in Figure~\ref{fig:memory}.
+All memory consumptions are evaluated during the training phase using identical hyperparameter configurations across models.
+Transolver-3 with faster slice and deslice can handle around 10\% more mesh cells than Transolver++.
+Notably, Transolver++ omits $\mathrm{Linear1}$ layer to save memory, potentially compromising model capacity, while Transolver-3 retains full capacity of Physics-Attention.
+Furthermore, as shown in Figure \ref{fig:memory}, integrating geometry slice tiling boosts single-[REDACTED] capacity by roughly 90\%. Note that the 2.9M limit here represents the raw capacity for single-pass processing. Further integration with amortized training and decoupled inference facilitates scaling to industrial geometries exceeding $10^8$ cells.
+
+\begin{table}[h]
+\centering
+\caption{Memory consumption and latency with different tile sizes, both evaluated at the training phase. The total input size is set to 800k, which is then partitioned with different tile sizes.}
+\label{tab:memory_time_tilesize}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccccc}
+\toprule
+\textsc{\textbf{Tile Size}} & 800k & 200k & \textbf{100k} & 20k & 10k & 5k \\
+\midrule
+ \textsc{\textbf{Num of Tiles}}& 1& 4& \textbf{8}& 40& 80&160\\
+\textsc{\textbf{Memory (GB)}} & [REDACTED] & [REDACTED] & [REDACTED] & [REDACTED] & [REDACTED] & [REDACTED] \\
+\textsc{\textbf{Latency (ms)}} & 404 & 410 & \textbf{429} & 453 & 656 & 1307 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+However, this optimization adheres to the ``no free lunch" principle, as it essentially trades computation for memory. As illustrated in Table~\ref{tab:memory_time_tilesize}, while memory usage decreases with small tile size, the training latency increases as well. We observe that a tile size of 100k serves as an ideal choice in this setting, which does not induce much computational burden but significantly reduces the memory consumption. Therefore, the selection of tile size must strike a balance between practical time constraints and memory availability.
+
+\paragraph{Time complexity analysis}
+\begin{figure}
+\caption{Time complexity analysis of Transolver-3. (a) GFLOPs of Transolver and Transolver-3 under varying mesh cells. (b) Practical inference latency measured on [REDACTED], showing that Transolver-3 achieves substantially lower latency.}
+\end{figure}
+Beyond memory efficiency, Transolver-3 significantly enhances computational speed as well.
+As illustrated in Figure~\ref{fig:time_complexity}, we evaluate both the theoretical GFLOPs and the practical hardware latency of the Physics-Attention mechanism.
+While Transolver-3 achieves a 20\% reduction in GFLOPs, the practical impact is more significant: the latency decreases by approximately 60\% due to the optimization of operation orders via faster slice and deslice.
+By migrating the projection layers from the high-dimensional mesh domain to compact slice domain, we reduce redundant memory access and avoid the generation of massive intermediate tensors.
+The reduced computation time facilitates faster predictions on industrial-scale meshes, further boosting Transolver-3's practical applicability.
+
+\paragraph{Impact of geometry scaling}
+We evaluate the impact of geometry scaling during both physical state caching and full mesh decoding, where we scale up the input and evaluation resolution, respectively.
+As shown in Figure~\ref{fig:geometry_scaling}(a),
+the prediction error decreases consistently as the number of cells utilized for the physical state cache approaches the full mesh resolution.
+Meanwhile, Figure~\ref{fig:geometry_scaling}(b) reveals that the evaluation resolution is critical for the precision of integrated quantities; specifically, increasing the density of sampled surface cells consistently refines the accuracy of drag and lift coefficients.
+These results underscore that scaling of input and evaluation resolutions is indispensable for achieving the high-fidelity results required in industrial-scale simulations.
+\begin{figure}
+\caption{Impact of Geometry scaling. (a) With more input cells fed into the physical state cache, the prediction error consistently decreases. (b) The estimation of critical engineering quantities like $C_d$ benefits from higher evaluation resolutions.}
+\end{figure}
+
+\paragraph{Case study}
+As shown in Figure~\ref{fig:case_study}, Transolver-3 maintains a smaller and more uniform error distribution than Transolver++ and AB-UPT across all three benchmarks. In the NASA-CRM case, Transolver-3 demonstrates better accuracy in regions with high geometric curvature, such as the leading edges of the wings and tail.
+For the AhmedML benchmark, Transolver-3 also shows significantly better performance in the rear regions. In the highly complex DrivAerML case, Transolver-3 delivers exceptionally precise surface pressure and volumetric velocity predictions. Notably, it yields superior results in the most challenging zones, including the vehicle front and the underbody area.
+
+\paragraph{Ablation on training subset size}
+To investigate how the training subset size $n$ influences the model performance, we evaluate varying scales of $n$ on the DrivAerML dataset. The results are summarized in Table~\ref{tab:subset_size}. The results reveal that while the prediction accuracy scales positively with larger subset sizes, the model exhibits robustness even when $n$ is highly constrained. Notably, even at the minimum tested subset size ($n=1000$), the predictive performance degrades gracefully without encountering training instability or catastrophic collapse. This demonstrates that the amortized training strategy allows Transolver-3 to capture the underlying physics invariant to specific discretization densities, enabling practical trade-offs between computational overhead and target accuracy on industrial-scale geometries.
+
+\begin{table}[h]
+\centering
+\caption{Impact of training subset size $n$ on the DrivAerML dataset. Relative L2 errors (in $\%$) are reported.}
+\label{tab:subset_size}
+\small
+
+\begin{tabularx}{\columnwidth}{l | *{4}{>{\centering\arraybackslash}X}}
+\toprule
+\textsc{\textbf{Subset Size}} & $\bm{p}_s$ &  $\bm u$ & $\bm \tau$ & $\bm{p}_v$ \\
+\midrule
+ 1k & 4.84 & 5.30 & 7.31 & 7.94 \\
+5k  & 4.05 & 4.63 & 6.39 & 6.53 \\
+10k & 3.86 & 4.49 & 6.22 & 6.19 \\
+20k	& 3.80 & 4.29 & 6.08 & 5.90 \\
+50k	& 3.76 & 4.21	& 6.02	& 5.79 \\
+100k & 3.71&	4.14&	5.85&	5.72 \\
+\bottomrule
+\end{tabularx}
+
+\end{table}
+
+\paragraph{PDEs with discontinuities or shocks} To evaluate the performance of Transolver-3 on PDEs involving discontinuities, shocks, or more complex patterns, we conduct experiments on the AirCraft dataset. This dataset is proposed by Transolver++~\cite{luotransolver++} and involves transonic and supersonic flows with clear shocks and discontinuities.  The performance comparison of Transovler-3 with AB-UPT and other Transolver models is shown in Table~\ref{tab:aircraft}.
+
+\begin{table}[h]
+\centering
+\caption{Performance comparison on the Aircraft dataset. Relative L2 errors (in $\%$) of surface pressure $\bm{p}_s$ is reported.}
+\label{tab:aircraft}
+
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{l|cccc}
+\toprule
+\textbf{\textsc{Variable}} & AB-UPT & Transolver & Transolver++ & Transolver-3 \\
+\midrule
+ $\bm{p}_s$ & 6.93 & 9.20 & 6.40 & \textbf{5.80} \\
+\bottomrule
+\end{tabular}
+}
+
+\end{table}
+
+The AirCraft dataset contains around 300k points per sample, and we employ a subset size of 100k when training Transolver-3. Transolver-3 outperforms both Transolver++ and AB-UPT on this challenging dataset, demonstrating that there are no architectural barriers to Transolver-3 handling systems involving discontinuities or shocks.
+
+\paragraph{Practical efficiency comparison} We provide a detailed comparison of memory usage, training cost, and inference latency against AB-UPT on DrivAerML, as shown in Table~\ref{tab:efficiency}. Transolver-3 achieves competitive computational efficiency. Despite a slightly higher training memory footprint, its training speed is approximately 10\% faster. Furthermore, while there is a marginal increase in inference latency, Transolver-3 significantly reduces inference memory consumption, which is due to the decoupled inference strategy. This memory saving underpins its high practical utility for resource-constrained deployments, while the slight latency increase is justified by its superior predictive accuracy.
+
+\begin{table}[h]
+\caption{Training and inference cost comparison between Transolver-3 and AB-UPT on DrivAerML. Memory usage (in GB), total training time (in [REDACTED] hours), and inference latency (in seconds) on [REDACTED] are reported.}
+\label{tab:efficiency}
+\setlength{\tabcolsep}{3pt}
+\centering
+\begin{small}
+\begin{tabular}{l|cccc}
+\toprule
+\multirow{2}{*}{\textsc{Models}}& \multicolumn{2}{c}{\textsc{Training}} & \multicolumn{2}{c}{\textsc{Inference}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+& Memory& GPU hours & Memory & Latency (s) \\
+\midrule
+\textsc{AB-UPT}       & 10.0 & [REDACTED] & 11.2 & 220 \\
+\textsc{Transolver-3} & 12.5 & [REDACTED] & 6.0  & 260 \\
+\bottomrule
+\end{tabular}
+\end{small}
+
+\end{table}
+
+\appendix
+\section{Implementation Details}
+
+\subsection{Benchmarks}
+
+\textbf{NASA Common Research Model.} The NASA Common Research Model (CRM) benchmark \cite{bekemeyer2025introduction} provides high-fidelity CFD simulations for a full wing–body–horizontal tail transport aircraft configuration under realistic 1g flight shape deformation. Simulations were performed using the DLR TAU RANS solver with the Spalart–Allmaras turbulence model. Six input parameters are considered, including Mach number, angle of attack, and control surface deflections. The altitude is fixed at 37,000 ft. The outputs include distributed surface pressure and skin friction coefficients, surface geometric information, as well as integrated aerodynamic coefficients. The dataset contains 149 valid CFD samples and provides a predefined split of 105 training samples and 44 testing samples. Our experimental setup follows this protocol.
+
+\textbf{AhmedML.} AhmedML \cite{ashton2024ahmedml} is a publicly available dataset offering high-fidelity CFD results for 500 different geometric configurations of the Ahmed bluff body, a classic benchmark in automotive aerodynamics research. The simulations employ hybrid RANS-LES turbulence modeling in OpenFOAM and accurately resolve key flow features, including pressure-driven separation and three-dimensional vortical structures. Each case uses a mesh of approximately 20 million cells. As no official train/validation/test split is provided, we randomly partition the dataset into 400 training samples, 50 validation samples, and 50 test samples. Our models are trained to predict surface pressure and wall shear stress on the mesh, as well as velocity and pressure fields.
+
+\textbf{DrivAerML.} DrivAerML \cite{ashton2024drivaerml} is a dataset developed specifically to support machine learning applications in high-fidelity automotive aerodynamics. It consists of 500 parametrically deformed variants of the DrivAer vehicle model, created to help overcome the scarcity of large-scale, open-source CFD data in this field. The simulations are conducted using hybrid RANS-LES methods \cite{spalart2006new, chaouat2017state, heinz2020review, ashton2022hlpw} on volumetric meshes of approximately 140 million cells—the highest-fidelity approach commonly employed in the automotive industry~\cite{ma2025physense, ashton2024drivaerml}. Each surface mesh contains roughly 8.8 million points, providing pressure and wall shear stress on the surface, along with velocity, pressure, and vorticity throughout the volume. Drag and lift coefficients are computed using all 8.8 million surface points in the Transolver-3 method. Since no predefined data split is available, we randomly allocate 400 samples for training and 50 for testing, while reserving 50 for validation. Of these validation cases, 16 lack simulation results and are treated as hidden samples, yielding 34 effective validation samples.
+
+\subsection{Metrics}
+
+To comprehensively evaluate model performance across different datasets and prediction tasks, we adopt the relative L2 error as the primary evaluation metric for point-wise flow field predictions. This metric is applied to key physical quantities, including surface pressure coefficients($  p_s  $), wall shear stress ($  \tau  $), and volume fields (velocity($  u  $) and pressure($  p_v  $)). For the prediction of integrated aerodynamic coefficients, which are critical downstream engineering quantities, we report the R-squared (R²) score to assess the accuracy and explanatory power of the predicted drag ($  C_D  $) and lift ($  C_L  $) coefficients. In experiments specifically focused on geometry scaling and large-scale industrial meshes, where precise quantification of global performance under memory constraints is emphasized, we additionally employ the mean absolute error (MAE) for the integrated coefficients. These metrics collectively provide a robust assessment of both local field fidelity and global aerodynamic accuracy across the NASA-CRM, AhmedML, and DrivAerML benchmarks.
+
+\textbf{Relative L2 Error}
+
+In this work, we primarily report the relative $L_2$ error as the main metric for evaluating point-wise flow field predictions.
+Given a high-resolution mesh with $N$ points (or cells), the relative $L_2$ error for a single sample compares the predicted field
+$\hat{\mathbf{Y}} \in \mathbb{R}^{N \times d_{\text{out}}}$ against the ground-truth high-fidelity CFD solution
+$\mathbf{Y} \in \mathbb{R}^{N \times d_{\text{out}}}$, where $d_{\text{out}}$ denotes the dimensionality of the target output.
+It is defined as:
+
+\begin{equation}
+\text{L2}_{\text{rel}}(\mathbf{Y}, \hat{\mathbf{Y}})
+= \frac{\|\hat{\mathbf{Y}} - \mathbf{Y}\|_2}{\|\mathbf{Y}\|_2}
+= \frac{\sqrt{\sum_{n=1}^{N} \sum_{d=1}^{d_{\text{out}}} (\hat{\mathbf{Y}}_{n,d} - \mathbf{Y}_{n,d})^2}}
+       {\sqrt{\sum_{n=1}^{N} \sum_{d=1}^{d_{\text{out}}} \mathbf{Y}_{n,d}^2}}.
+\end{equation}
+
+For a test set containing $M$ samples, with ground-truth fields
+$\mathbf{Y} = \{\mathbf{Y}^{(1)}, \mathbf{Y}^{(2)}, \dots, \mathbf{Y}^{(M)}\}$
+and corresponding predictions
+$\hat{\mathbf{Y}} = \{\hat{\mathbf{Y}}^{(1)}, \hat{\mathbf{Y}}^{(2)}, \dots, \hat{\mathbf{Y}}^{(M)}\}$,
+the mean relative $L_2$ error is computed as:
+
+\begin{equation}
+\text{L2}_{\text{rel}}(\mathbf{y}, \hat{\mathbf{y}}) = \frac{1}{M} \sum_{m=1}^{M} \text{L2}_{\text{rel}}(\mathbf{Y}^{(m)}, \hat{\mathbf{Y}}^{(m)}).
+\end{equation}
+
+When reporting field-specific results, the relative $L_2$ error is calculated separately for each physical quantity.
+During training, input features are preprocessed according to their type.
+Geometric features, such as point coordinates, are typically first normalized using min-max scaling
+and then optionally multiplied by a constant scaling factor (e.g., 1000) to preserve numerical stability
+and relative spatial relationships.
+The target outputs, on the other hand, are standardized to have zero mean and unit variance across the dataset.
+This preprocessing strategy stabilizes optimization and ensures consistent training.
+
+This metric on all benchmarks is reported in the Table \ref{tab:main_result}, providing a direct comparison across different models.
+
+\subsection*{Integrated Aerodynamic Coefficients ($C_d$ and $C_l$)}
+
+In addition to point-wise flow field predictions, accurate estimation of integrated aerodynamic coefficients
+is crucial for downstream engineering applications, such as aircraft loads analysis and vehicle performance optimization.
+These global quantities—drag coefficient ($C_d$) and lift coefficient ($C_l$)—are derived from surface integration
+of the predicted pressure and wall shear stress fields over the full high-resolution surface mesh.
+
+In aerodynamics, the total force $\mathbf{F}$ acting on an object is defined as the surface integral:
+\begin{equation}
+\mathbf{F} = \int_S \left[-(p(\mathbf{x}) - p_\infty)\mathbf{n}(\mathbf{x}) + \boldsymbol{\tau}(\mathbf{x})\right] \, dS,
+\end{equation}
+where $p$ is the surface pressure, $p_\infty$ is the freestream reference pressure,
+$\mathbf{n}$ is the outward unit normal vector, and $\boldsymbol{\tau}$ is the wall shear stress tensor.
+
+The drag coefficient $C_d$ and lift coefficient $C_l$ are then normalized forms of the drag and lift components of $\mathbf{F}$:
+\begin{equation}
+C_d = \frac{\mathbf{F} \cdot \hat{\mathbf{d}}}{\frac{1}{2} \rho_\infty v_\infty^2 A},
+\quad
+C_l = \frac{\mathbf{F} \cdot \hat{\mathbf{l}}}{\frac{1}{2} \rho_\infty v_\infty^2 A},
+\end{equation}
+where $\hat{\mathbf{d}}$ and $\hat{\mathbf{l}}$ are unit vectors in the drag and lift directions,
+$\rho_\infty$ and $v_\infty$ are freestream density and velocity, and $A$ is a reference area.
+
+In our benchmarks, both $C_d$ and $C_l$ are evaluated for all cases.
+For automotive configurations (AhmedML and DrivAerML), these metrics quantify aerodynamic resistance and lift effects relevant for fuel efficiency, stability, and performance,
+while for the aircraft configuration (NASA-CRM), they assess the overall aerodynamic behavior across the flight envelope.
+
+\subsection*{R-squared ($R^2$) Score for Coefficient Predictions}
+
+To further evaluate the model's ability to predict integrated aerodynamic coefficients across the test set,
+we report the R-squared ($R^2$) score as a complementary metric.
+For a set of $M$ samples with ground-truth coefficients $y_i$ and predictions $\hat{y}_i$ ($i = 1, \dots, M$),
+the $R^2$ score is defined as:
+\begin{equation}
+R^2 = 1 - \frac{\sum_{i=1}^M (y_i - \hat{y}_i)^2}{\sum_{i=1}^M (y_i - \bar{y})^2},
+\end{equation}
+where $\bar{y}$ is the mean of the ground-truth values.
+
+An $R^2$ score close to 1 indicates that the model explains nearly all variance in the target coefficients,
+reflecting strong generalization and physical consistency.
+Lower or negative values suggest poor predictive quality relative to a constant mean predictor.
+This metric is particularly valuable for assessing global performance on industrial-scale benchmarks,
+where precise coefficient prediction directly impacts design decisions.
+
+\subsection*{Mean Absolute Error (MAE) for Integrated Coefficients}
+
+In experiments focused on geometry scaling—particularly when evaluating the impact of varying input and output resolutions
+on industrial-scale meshes—we employ the mean absolute error (MAE) to quantify the accuracy of predicted
+integrated aerodynamic coefficients ($C_d$ and $C_l$). This metric is especially suitable for assessing global performance
+under resolution constraints.
+
+For a test set of $M$ samples with ground-truth coefficients $y_i$ and model predictions $\hat{y}_i$
+($i = 1, \dots, M$), MAE is defined as:
+\begin{equation}
+\text{MAE} = \frac{1}{M} \sum_{i=1}^M |y_i - \hat{y}_i|.
+\end{equation}
+
+Lower MAE values indicate higher predictive precision for these design-critical quantities.
+As highlighted in our analysis (Figure~\ref{fig:geometry_scaling}~(b)), the evaluation resolution of the predicted solution field
+is critical for the precision of integrated quantities such as drag and lift coefficients.
+Increasing the number of sampled surface cells during inference consistently reduces MAE on $C_d$ and $C_l$,
+demonstrating that scaling both training/input resolution and evaluation/output resolution is essential for achieving
+high-fidelity results in industrial-scale simulations.
+
+This metric complements relative $L_2$ errors on fields and $R^2$ scores on coefficients
+by providing an intuitive, scale-sensitive measure of global aerodynamic accuracy in resolution-ablation studies.
+
+\subsection{Baselines and Implementations}
+
+As shown in Table~\ref{tab:training_model_detail}, all the baselines are trained and tested under the same training strategy. Note that for relatively small-scale datasets like NARA-CRM, the geometry amortized training strategy is not applied, and all models are trained with the full mesh. For larger-scale benchmarks, geometry amortized training is applied to enable training of each model.
+
+\begin{table}[h]
+
+	\caption{Training and model configurations of Transolver-3. ``Subset Size" denotes the size of the randomly sampled subsets in geometry amortized training strategy. ``Full Mesh" means that we do not subsample on the benchmark for its relatively small mesh size.}
+	\label{tab:training_model_detail}
+	\centering
+	\begin{small}
+		\begin{sc}
+
+			\setlength{\tabcolsep}{2.2pt}
+			\begin{tabular}{l|ccccc|cccc}
+				\toprule
+                \multirow{3}{*}{Benchmarks} & \multicolumn{5}{c}{Training Configuration (Shared in all baselines)} & \multicolumn{4}{c}{Model Configuration} \\
+                    \cmidrule(lr){2-6}\cmidrule(lr){7-10}
+			  & Loss & Epochs & Initial LR & Optimizer & Subset Size & Layers $L$ & Heads & Channels $C$ &  Slices $M$ \\
+			    \midrule
+                 NASA-CRM & & \multirow{3}{*}{500} & \multirow{3}{*}{$10^{-3}$} & & Full Mesh & 24 & \multirow{3}{*}{8} & 256 & 64 \\
+        	AHMEDML & Relative L2 & & & AdamW & 100k &16 & & 256 & 64 \\
+                DRIVAERML & & & & \citeyearpar{loshchilov2017decoupled} & 100k & 24 & & 256 & 64 \\
+                \midrule
+			\end{tabular}
+		\end{sc}
+	\end{small}
+
+\end{table}
+
+It should be noted that the results reported in Table~\ref{tab:main_result} for the AhmedML and DrivAerML benchmarks are primarily taken from the AB-UPT \cite{alkin2025abupt} study,
+with the exception of Transolver and Transolver++, for which we provide our own experiments. Furthermore, as GAOT \cite{wen2025geometry} did not report the Relative L2 Error on these benchmarks, we reproduced the results for GAOT to facilitate a direct comparison.
+Specifically, for each baseline model, we employed the AdamW optimizer \cite{loshchilov2017decoupled},
+except for AB-UPT/UPT where LION \cite{chen2023symbolic} was used.
+For AdamW-trained models, the learning rate was selected via a sweep over
+$\{1\times10^{-3}, 5\times10^{-4}, 2\times10^{-4}, 1\times10^{-4}, 5\times10^{-5}, 2\times10^{-5}\}$
+to achieve optimal performance for each baseline.
+Whenever LION was applied, a learning rate of $5\times10^{-5}$ was used, which has shown consistently good performance.
+
+Training was conducted in either float16 or bfloat16 precision, depending on which yielded better results.
+GINO \cite{li2023geometry} was an exception, as it exhibited instability under mixed precision.
+All models were trained for 500 epochs with a batch size of 1, a weight decay of 0.05, and gradient clipping at 1.
+A cosine learning rate schedule was employed, including a 5\% warm-up phase and a minimum learning rate of $1\times10^{-6}$.
+
+For the NASA-CRM benchmark, the results were primarily obtained through our own re-implementation.
+In the following, we present the detailed implementation of all baselines.
+
+\textbf{Graph-based Deep Architectures.}
+
+We consider graph-based neural architectures that are specifically designed to operate on irregular discretizations,
+which naturally arise in unstructured meshes and point cloud representations commonly used in computational fluid dynamics.
+
+\textbf{Graph U-Net.}
+Graph U-Net \cite{gao2019graph} is an extension of the classical U-Net architecture to graph-structured data.
+To enable hierarchical feature learning on irregular grids, Graph U-Net introduces two key operations:
+a graph pooling layer for downsampling and a graph unpooling layer for upsampling.
+These operations allow the model to preserve the encoder--decoder structure and skip connections of U-Net
+while operating directly on graph domains.
+In our experiments, we adopt the public implementation provided by the Neural-Solver-Library \cite{wu2024transolver}.
+The underlying graph connectivity is constructed using a $k$-nearest-neighbor (k-NN) graph with $k = 20$.
+
+\textbf{GINO.}
+The Geometry-Informed Neural Operator (GINO) \cite{li2023geometry} is a neural operator framework that learns solution operators of large-scale partial differential equations
+by decoupling geometry encoding from field prediction.
+Similar to AB-UPT, GINO separates the processing of geometric information and physical fields.
+Specifically, GINO employs a Graph Neural Operator (GNO) to map irregular point cloud inputs to a regularly structured latent grid,
+enabling the efficient application of the Fourier Neural Operator (FNO) \cite{li2020fourier} in the latent space.
+After latent-space processing, a second GNO block acts as a field decoder to produce predictions at arbitrary query points
+on the original irregular domain, such as surface meshes of automotive geometries.To ensure a fair comparison with other baselines that rely solely on point cloud geometry,
+we remove the signed distance function (SDF) input feature from GINO in all experiments.
+
+\textbf{Transformer-based Models.}
+
+We further consider Transformer-based neural operators that leverage global self-attention mechanisms
+to capture long-range dependencies on irregular geometries and unstructured meshes.
+
+\textbf{GAOT.}
+The Geometry-Aware Operator Transformer (GAOT) \cite{wen2025geometry} is a neural PDE solver that combines
+a graph-based encoder--decoder with a Transformer-based global processor.
+Multi-scale Geometry-Aware Neural Operators (MAGNO) are used to encode irregular meshes into latent tokens
+and reconstruct continuous field predictions, while self-attention captures long-range interactions. Spatial coordinates are rescaled to $[-1,1]^d$ and geometric information is embedded via local statistics.
+The Transformer uses a hidden dimension of 256, a feed-forward dimension of 1024, and 10 layers.
+For large-scale 3D datasets, latent token configurations of $[64,64,32]$ are used for NASA-CRM and AHMEDML,
+and $[64,32,32]$ for DrivAerML.
+Due to memory constraints on extremely high-resolution meshes, GAOT results are reported only for
+computationally feasible cases.
+
+\textbf{UPT.}
+The Universal Physics Transformer (UPT) \cite{alkin2024universal} is a unified neural operator framework
+that does not rely on a grid- or particle-based latent structure.
+UPT operates directly on point cloud representations of the input function
+and supports querying the learned latent space at arbitrary spatial or spatio-temporal locations.
+Similar in spirit to GINO \cite{li2023geometry},
+UPT decouples input encoding from output querying through attention-based mechanisms. In UPT, the input point cloud is first mapped to a lower-dimensional representation
+via a message-passing supernode pooling layer,
+which reduces the number of tokens while preserving global contextual information.
+A stack of Transformer encoder blocks then processes the supernode representations
+to produce a compact latent embedding.
+To query the latent space at arbitrary locations, UPT employs cross-attention blocks
+between query points and the latent representation.
+While UPT optionally supports Perceiver-style pooling,
+we do not use it in our experiments, as the increased computational efficiency
+comes at the cost of reduced prediction accuracy,
+and our study prioritizes accuracy over efficiency.
+To ensure comparable computational budgets across Transformer-based baselines,
+we employ 12 cross-attention blocks instead of the single block used in the original configuration.
+
+\textbf{AB-UPT.}
+The Anchored-Branched Universal Physics Transformer (AB-UPT) \cite{alkin2025abupt}
+is a scalable Transformer-based neural surrogate architecture designed for
+high-fidelity CFD simulations on extremely large unstructured meshes,
+targeting industrial-scale automotive and aerospace aerodynamics with meshes exceeding $10^8$ cells.
+AB-UPT introduces a multi-branch architecture that explicitly decouples geometry encoding from field prediction.
+A dedicated geometry branch aggregates the input point cloud into a fixed set of geometry supernodes,
+providing a global structural representation of the underlying shape.
+In parallel, separate surface and volume branches are employed to predict field quantities on their respective domains,
+including pressure and wall shear stress on surfaces,
+and velocity, pressure, and vorticity in volumes.
+
+The interaction between geometry, surface, and volume branches is enabled through a sequence of shared physics blocks,
+which employ cross-attention mechanisms both from field tokens to geometry tokens and between surface and volume branches.
+This design allows AB-UPT to jointly model coupled surface--volume dynamics while maintaining a clear separation
+between geometric and physical representations.
+Scalability is achieved via an anchored attention mechanism:
+a small, fixed set of anchor tokens performs self-attention to capture global physical interactions,
+while arbitrary query points—potentially corresponding to full-resolution surface or volume meshes—attend to these anchors via cross-attention.
+This formulation enables mesh-independent training and inference with constant memory consumption,
+making AB-UPT applicable to massive industrial geometries.
+
+Since the official release of AB-UPT provides inference code only,
+we reimplemented the training pipeline to ensure consistency with our experimental setup.
+For the NASA-CRM and AhmedML benchmarks, models are trained for 2000 epochs with a batch size of 1,
+using the AdamW optimizer with a learning rate of $5\times10^{-4}$, weight decay 0.01, and cosine decay scheduling.
+We use a hidden dimension of 64, geometry depth of 2, 4 attention heads,
+and a block sequence \texttt{pssss}, where \texttt{p} denotes weight-shared cross-attention to the geometry branch
+and \texttt{s} denotes weight-shared split self-attention within surface and volume branches
+(with four surface blocks).
+The interaction radius is set to 0.25,
+with 65,536 geometry input points, 16,384 surface anchor points,
+and 16,384 geometry supernodes.
+
+For the DrivAerML benchmark, we report results directly from the original work \cite{alkin2025abupt}.
+In this experiment, models were trained for 500 epochs with a batch size of 1 using the LION optimizer
+(peak learning rate $5\times10^{-5}$, weight decay $5\times10^{-2}$,
+5\% linear warm-up followed by cosine decay to $1\times10^{-6}$),
+float16 mixed-precision training, and a mean squared error loss.
+Training required [REDACTED] for the DrivAerML setting,
+respectively, on [REDACTED] with a memory footprint of roughly [REDACTED].
+
+\textbf{Transolver.}
+Transolver \cite{wu2024transolver} is a Transformer-based surrogate model that introduces the
+\emph{Physics-Attention} mechanism for efficient learning on irregular geometries.
+At the time of writing, it represents the state-of-the-art on the ShapeNet-Car benchmark.
+Instead of applying self-attention directly to all mesh points,
+Transolver maps the input point cloud to a compact set of learnable \emph{slices}
+(also referred to as physics tokens), where points with similar physical characteristics
+are softly assigned to the same slice.
+Specifically, each mesh point is first mapped to a set of slice weights,
+indicating its degree of association with each slice.
+These weights are then used to aggregate point-wise features into physics-aware tokens.
+Multi-head self-attention is applied at the slice level,
+significantly reducing the computational and memory costs compared to point-wise attention.
+Finally, the updated slice representations are projected back to the original mesh
+through a deslicing operation, followed by a point-wise feed-forward network.
+
+In our experiments, we implement Transolver following the official implementation provided in \cite{wu2024transolver}.
+For the NASA-CRM dataset, due to the original Transolver's memory bottlenecks, we employ a layer number of 8 with channels set as 256. For AhmedML and DrivAerML, as geometry amortized training is applied, we employ a subset size of 100k to support larger model size. On these two benchmarks, Transolver is set to have 16 layers and 256 channels.
+
+Transolver++.
+Transolver++ \cite{luotransolver++} extends the original Transolver framework by scaling the Physics-Attention mechanism
+to million-scale meshes through multi-[REDACTED] distributed parallelism,
+while preserving the core architectural components of Transolver.
+By distributing both memory and computation across multiple [REDACTED],
+Transolver++ overcomes the memory bottleneck of the original Transolver
+(which is typically limited to meshes of approximately $7×10^5$ cells),
+enabling training and inference on substantially larger unstructured meshes
+without altering the underlying attention formulation.
+The Physics-Attention mechanism remains central,
+aggregating irregular mesh information into a compact set of physics tokens
+for efficient self-attention, followed by deslicing back to the full-resolution mesh.
+
+In our experiments, we configure Transolver++ to share the same model configurations as Transolver-3 to ensure a fair comparison. That is, on NASA-CRM and DrivAerML, Transolver++ has 24 layers with 256 channels. on AhmedML, the layer number is set to be 16.
+
+\subsection{Numerical Stability}
+During physical state caching, the physical states $\mathbf{s}_j$ are calculated as $\mathbf{s}_j = \frac{\sum_{i=1}^{N} \mathbf{w}_{ij}\mathbf{x}_i}{\sum_{i=1}^{N} \mathbf{w}_{ij}}$. When $N$ becomes very large ($\sim10^8$), there may exist overflow risks. As we use FP32 accumulation with maximum supported value at $3.4 \times 10^{38}$, the overflow risk is negligible. Regarding potential precision loss, our current implementation remains stable in all experiments. For absolute robustness, we can use FP64 calculation or adopt the Weighted Welford's Algorithm~\cite{welford}.
+
+\section{Standard Deviations}
+We repeat experiments three times on the NASA-CRM, AhmedML and DrivAerML datasets. The standard deviations are provided in Table~\ref{tab:standard_deviation}. Note that we compare Transolver-3 with the second-best model, which is a strong baseline and is not achieved with a single model. The results demonstrates that Transolver-3 significantly outperforms baseline models, except in the case of volume pressure on AhmedML, showing the robustness of Transolver-3.
+
+\begin{table*}[h]
+\centering
+\caption{Standard deviations on NASA-CRM, AhmedML and DrivAerML.}
+\label{tab:standard_deviation}
+\setlength{\tabcolsep}{7.3pt}
+\begin{small}
+\begin{tabular}{l|ccccccccccc}
+\toprule
+\multirow{2}{*}{\textsc{Models}}& \multicolumn{2}{c}{\textsc{NASA-CRM}} & \multicolumn{4}{c}{\textsc{AhmedML}} & \multicolumn{4}{c}{\textsc{DrivAerML}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-7} \cmidrule(lr){8-11}
+
+& $\bm{p}_s$ & $\bm{C}_{f}$ & $\bm{p}_s$ &  $\bm u$ & $\bm \tau$ & $\bm{p}_v$ & $\bm{p}_s$ &  $\bm u$ & $\bm \tau$ & $\bm{p}_v$ \\
+\midrule
+
+\textsc{Second-best model}$^\ast$    & 9.51 & 6.43 &3.20 &1.78 &4.85 & \textbf{2.07}   & 3.82 & 4.70 & 6.42 & 6.08 \\
+\midrule
+\textsc{\textbf{Transolver-3}} &\textbf{8.72} & \textbf{5.85} & \textbf{2.96}& \textbf{1.60} & \textbf{4.81}& \underline{2.16} &\textbf{3.71} & \textbf{4.14} & \textbf{5.85} & \textbf{5.72} \\
+\textsc{Standard deviation} &$\pm0.03$ & $\pm0.01$ & $\pm0.05$ &$\pm0.02$ &$\pm0.03$ &$\pm0.02$ &$\pm0.03$ &$\pm0.02$&$\pm0.02$ &$\pm0.03$\\
+\bottomrule
+\end{tabular}
+\end{small}
+
+\end{table*}
+
+\section{More Visualizations}
+
+As a supplement to Figure \ref{fig:case_study} of the main text, in this section, we will provide detailed visualization of the physical states of Transolver-3 as well as case study showcases on different datasets.
+
+\subsection{Physics States Visualization}
+
+For clarity, we visualize the physics-aware slice weights learned by Transolver-3 on the DrivAerML surface dataset.
+
+Specifically, we present representative slice weights extracted from the first Physics-Attention layer, illustrating how Transolver-3 organizes surface points into structured physical states under complex automotive geometries. These visualizations highlight the model’s ability to form coherent and spatially meaningful physics-aware tokens, reflecting its effectiveness in capturing salient aerodynamic patterns on high-resolution surface meshes.
+
+\begin{figure}
+\caption{Visualizations of 32 physical states learned in the first layer of models on DrivAerML Surface. The lighter color means a higher weight in the corresponding physical state.}
+\end{figure}
+
+\subsection{Showcases}
+\label{app:more_showcases}
+
+To better show the superior performance of Transolver-3 on three benchmarks of industrial-scale simulations, we provide additional showcases in Figure \ref{fig:appendix_case_study_nasacrm} -- \ref{fig:appendix_case_study_drivaerml_volume}. These showcases include the predictions and error maps of Transolver-3 and two previous state-of-the-art baselines, Transolver++ and AB-UPT, on NASA-CRM, AhmedML, and DrivAerML, covering multiple physical quantities. As shown in these showcases, Transolver-3 is more effective in certain key and challenging geometric regions, such as the wings and tail of aircraft, the sharply varying rear regions of Ahmed car body geometry, and the windward regions of DrivAer geometry.
+
+\begin{figure}
+\caption{Showcases comparison with Transolver-3, Transolver++ and AB-UPT on NASA-CRM surface pressure $\bm{p}_s$ and skin friction coefficient $\bm{C}_{f}$. Lighter colors in the error maps correspond to lower prediction errors.}
+\end{figure}
+
+\begin{figure}
+\caption{Showcases comparison with Transolver-3, Transolver++ and AB-UPT on AhmedML surface pressure $\bm{p}_s$ and wall shear stress $\bm \tau$. Lighter colors in the error maps correspond to lower prediction errors.}
+\end{figure}
+
+\begin{figure}
+\caption{Showcases comparison with Transolver-3, Transolver++ and AB-UPT on AhmedML x-component of volume velocity $\bm{u}$. The figures in the first and second rows represent slices from the side view and the bottom view, respectively.}
+\end{figure}
+
+\begin{figure}
+\caption{Showcases comparison with Transolver-3, Transolver++ and AB-UPT on DrivAerML surface pressure $\bm{p}_s$ and wall shear stress $\bm \tau$. Lighter colors in the error maps correspond to lower prediction errors.}
+\end{figure}
+
+\begin{figure}
+\caption{Showcases comparison with Transolver-3, Transolver++ and AB-UPT on DrivAerML x-component of volume velocity $\bm{u}$. The figures in the first and second rows represent slices from the side view and the bottom view, respectively.}
+\end{figure}
+
+\section{Limitations and Future Work}
+While Transolver-3 successfully scales neural PDE solvers to industrial-grade geometries exceeding $10^8$ cells, several limitations remain to be addressed. First, the geometry slice tiling mechanism achieves memory efficiency by trading computation for spatial capacity, meaning that the extra computation overhead requires practitioners to carefully choose the tile size to balance processing time against hardware constraints. Second, our framework has primarily been validated on stationary aerodynamic benchmarks; its generalization to highly transient or tightly coupled multi-physics systems has yet to be fully explored. Moving forward, we envision leveraging Transolver-3 as a scalable backbone for grand-scale physics foundation models by integrating structural geometry pre-training frameworks like GeoPT~\cite{wu2026GeoPT} to unlock robust cross-domain generalization across industrial topologies.

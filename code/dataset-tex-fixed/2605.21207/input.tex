@@ -1,0 +1,900 @@
+% paper_id: 2605.21207
+% compute information is masked as [REDACTED]
+\begin{icmlauthorlist}
+
+  \end{icmlauthorlist}
+
+\begin{abstract}
+The rapid evolution of generative AI, from GANs to modern diffusion models, has resulted in increasingly subtle discriminative clues.      Furthermore, to better simulate real-world threats, we introduce the \textbf{CommGen15} dataset, a challenging benchmark comprising samples from 15 commercial models.  Specifically, it improves mean accuracy by \textbf{+12.3\%} on our CommGen15 dataset, and sets new records on standard benchmarks, including GenImage (\textbf{+2.1\%}), AIGI (\textbf{+3.5\%}), and UniversalFakeDetect (\textbf{+1.7\%}).
+\end{abstract}
+
+\section{Introduction}
+\label{sec:Introduction}
+
+The domain of AI-generated images has undergone a transformative shift, moving from the era of GANs~\cite{goodfellow2014generative} to the modern diffusion models~\cite{sd_3_esser2024scaling}.  Although numerous detection strategies have been proposed, including low-level artifacts in the spatial~\cite{NPR2024CVPR} or frequency domains~\cite{FreqNet2024AAAI},  and methods leveraging pre-trained foundation models~\cite{UnivFD2023CVPR, FatFormer2024CVPR}, performance degrades when confronting the state-of-the-art commercial forgeries~\cite{B_Free_guillaro2025bias}.
+
+  This attentional bias creates a resource trade-off that rigorously optimizes the subject, effectively displacing discriminative artifacts to the less constrained background regions.
+
+To better simulate real-world threats overlooked by existing datasets, we introduce the \textbf{Commercial Generation benchmark (CommGen15)}.
+
+\begin{itemize}
+
+     \item We introduce \textbf{CommGen15}, a comprehensive benchmark collected from 15 state-of-the-art commercial models, designed to better simulate high-fidelity and complex real-world threats.
+
+    \item Extensive experiments demonstrate that PGC achieves state-of-the-art performance, surpassing existing detectors by \textbf{+12.3\%} on CommGen15 while demonstrating superior generalization on standard benchmarks, including GenImage (\textbf{+2.1\%}), AIGI (\textbf{+3.5\%}), and UniversalFakeDetect (\textbf{+1.7\%}) datasets.
+
+\end{itemize}
+
+\section{CommGen15}
+\label{sec:CommGen15_dataset}
+
+\textbf{Data Collection.}
+We introduce \textbf{CommGen15}, a benchmark comprising samples from \textbf{15 commercial models}. To capture authentic characteristics of ``In-the-Wild'' data, we collect samples from official public galleries and community repositories (e.g., PromptHero), avoiding local generation. This acquisition strategy ensures the preservation of platform-specific characteristics, including proprietary post-processing, web-standard compression, and invisible watermarks—factors typically absent in raw local inference. For the real image subset, we sample an equivalent number of images from the COCO 2017 dataset~\cite{coco_lin2014microsoft} to establish a balanced binary classification task.
+
+\textbf{Data Processing.} We implement a unified processing pipeline to standardize the diverse raw inputs. For video models, frames are sampled every 30 frames for Hunyuan and every 60 frames for others. All images are center-cropped to $320 \times 320$ pixels and saved in lossless PNG format. This standardized protocol eliminates potential biases introduced by processing inconsistencies, such as aspect ratio variations or secondary compression noise. Table~\ref{tab:CommGen15_dataset} shows the statistics of the dataset.\footnote{Detailed source URLs are provided in Appendix Table~\ref{tab:CommGen15_dataset_statistics}.}
+
+\textbf{Benchmarking Analysis.}
+To quantify the domain gap presented by commercial models, we evaluate five SOTA detectors on CommGen15. Specifically, AIDE, Effort, NPR, and our method are trained on GenImage~\cite{zhu2023genimage} (SDv1.4~\cite{rombach2022high}), while DDA~\cite{DDA2025NIPS} and B-Free~\cite{B_Free_guillaro2025bias} utilize their respective synthetic datasets. As illustrated in Figure~\ref{fig:Acc_Comparison_Across_Platforms}, existing methods (inner lines) exhibit significant performance degradation when generalizing to these unseen commercial platforms. In contrast, our method (outermost red line) maintains robust performance. This performance margin demonstrates the generalization capability of our proposed framework on unseen commercial generators.
+
+\section{Methodology}
+\label{sec:methodology}
+Global representations often fail on high-fidelity forgeries as realistic content overshadows subtle clues. We propose \textbf{Peak-Guided Calibration (PGC)} (Figure~\ref{fig:framework}), which leverages discriminative local clues to calibrate global decision.
+
+\subsection{Feature Encoding}
+\label{subsec:feature_encoding}
+
+To detect subtle artifacts hidden in the realistic context, we employ a dual-stream architecture that extracts features from both residual and semantic domains.
+
+\textbf{Residual Stream.}
+To capture low-level inconsistencies that violate the imaging physics of real cameras, we extract the quantization residual features in the RGB color space. The residual $\bm{I}_{\text{res}}$ is defined as the difference between the input image $\bm{I}$ and its re-quantized version:
+\begin{equation}
+    \bm{I}_{\text{res}} = \bm{I} - \mathbf{M}^{-1} \cdot \text{Round}(\mathbf{M} \cdot \bm{I}),
+\end{equation}
+ where $\mathbf{M}=$ [0.299, 0.587, 0.114; $-$0.168736, $-$0.331264, 0.5; 0.5, $-$0.418688, $-$0.081312], and $\mathbf{M}^{-1}=$ [1.0, 0.0, 1.402; 1.0, $-$0.344136, $-$0.714136; 1.0, 1.772, 0.0] denote the transformation matrix for RGB-to-YCbCr conversion and its inverse, respectively, and $\text{Round}(\cdot)$ simulates the integer quantization. This residual map $\bm{I}_{\text{res}}$ is then processed by a lightweight CNN to yield the spatial feature $\bm{F}_{\text{res}}$. Specifically, the CNN employs a stacked architecture of three convolutional blocks, each equipped with Batch Normalization and ReLU activation. \textbf{RGB Stream.}
+To capture high-level semantic artifacts, we utilize a pre-trained ViT (e.g., DINOv2~\cite{dinov_oquab2023dinov2}) as the extractor. We feed the input image through the backbone and obtain the spatial feature map $\bm{F}_{\text{rgb}}$ from the last transformer block.
+
+\subsection{Peak-Guided Calibration Module (PGCM)}
+\label{subsec:Peak-Guided_Calibration_Module}
+
+The PGCM is designed to solve the problem where discriminative clues are submerged by the realistic context.
+
+\textbf{Patch Partition and Scoring.}
+We treat feature maps $\bm{F}_{\text{res}}$ and $\bm{F}_{\text{rgb}}$ as grids of local patches. To identify anomalous regions, we project them through stream-specific heads to generate score maps $\bm{S} \in \mathbb{R}^{N}$:
+\begin{equation}
+    \bm{S}^{\text{res}} = \Phi_{\text{Conv}}(\bm{F}_{\text{res}}), \quad \bm{S}^{\text{rgb}} = \Phi_{\text{Linear}}(\bm{F}_{\text{rgb}}),
+\end{equation}
+where $N$ is the number of patches. The score $s_i$ quantifies the forensic salience of each patch. A high score pinpoints a ``peak'' region rich in discriminative clues, identifying the most critical evidence for calibration, whereas a low score corresponds to areas that offer weak informative signals for forgery judgment.
+
+\paragraph{Peak Aggregation.}
+To prevent local classification clues from being submerged by the high-fidelity content during aggregation, we introduce a peak-focusing mechanism. This strategy enables the model to prioritize the most discriminative evidence for classification. We define the aggregated score $Z_{\text{res}}$ as:
+\begin{equation}
+    Z_{\text{res}} = \tau \log \left( \frac{1}{N} \sum_{i=1}^{N} \exp(s^{\text{res}}_i / \tau) \right),
+    \label{eq:smooth_approximation}
+\end{equation}
+where $\tau$ is a temperature parameter. A smaller $\tau$ sharpens the aggregation distribution, approximating the max operator. This compels the network to focus on the regions with the strongest forensic evidence (``peaks'').  We apply this aggregation to both RGB ($Z_{\text{rgb}}$) and Residual ($Z_{\text{res}}$) streams and fuse them to derive the calibration bias:
+\begin{equation}
+    Z_{\text{local}} = Z_{\text{res}} + \lambda \cdot Z_{\text{rgb}},
+\end{equation}
+where $\lambda$ is a learnable scalar. Since residual artifacts are subtle, we treat $Z_{\text{res}}$ as an anchor and use $\lambda$ to modulate the stronger RGB signals, preventing high-energy semantics from overwhelming the forensic evidence.
+
+\subsection{Calibration and Decision}
+We first concatenate the spatial features $\bm{F}_{\text{res}}$ and $\bm{F}_{\text{rgb}}$ to derive a unified global feature $\bm{F}_{\text{global}}$. We then obtain a global logit $Z_{\text{global}} = \mathcal{C}(\bm{F}_{\text{global}})$ via a standard classifier head. The final prediction logit $y_{\text{pred}}$ is formulated by injecting the aggregated local bias into the global decision:
+\begin{equation}
+    y_{\text{pred}} = Z_{\text{global}} + Z_{\text{local}}.
+\end{equation}
+This additive mechanism enables a decisive correction: even if the global logit $Z_{\text{global}}$ leans toward ``Real'' due to the predominantly realistic context, a high $Z_{\text{local}}$—indicating the presence of peak forgery artifacts—can effectively shift the decision boundary to correctly identify the forgery.
+
+\subsection{Optimization Objective}
+\label{subsec:optimization}
+
+We optimize the PGC framework by minimizing the Binary Cross-Entropy (BCE) loss between the ground truth label $y \in \{0, 1\}$ and the predicted probability $\hat{y}$:
+\begin{equation}
+\mathcal{L} = - \left[ y \cdot \log(\hat{y}) + (1 - y) \cdot \log(1 - \hat{y}) \right],
+\end{equation}
+where $\hat{y} = \sigma(y_{\text{pred}})$ represents the probability obtained by applying the sigmoid activation function $\sigma(\cdot)$ to the final predicted logit $y_{\text{pred}}$. Optimizing the fused logit $y_{\text{pred}}$ enables end-to-end training to dynamically balance the global context and local calibration. This joint supervision updates the scalar $\lambda$ and stream-specific heads, compelling the local bias $Z_{\text{local}}$ to correct global misjudgments.
+
+\begin{table*}[t]
+  \centering
+  \caption{
+  \textbf{Generalization Evaluation on GenImage (Acc and AP, \%).} The detectors are trained on SDv1.4.
+  }
+  \label{tab:GenImage}
+
+  \resizebox{\textwidth}{!}{
+    \begin{tabular}{@{}l l | c c | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+      \toprule
+      \multirow{2}{*}{\textbf{Method}} & \multirow{2}{*}{\textbf{Ref}} & \multicolumn{2}{c}{\textbf{Midjourney}} & \multicolumn{2}{c}{\textbf{SDv1.4}} & \multicolumn{2}{c}{\textbf{SDv1.5}} & \multicolumn{2}{c}{\textbf{ADM}} & \multicolumn{2}{c}{\textbf{Glide}} & \multicolumn{2}{c}{\textbf{Wukong}} & \multicolumn{2}{c}{\textbf{VQDM}} & \multicolumn{2}{c}{\textbf{BigGAN}} & \multicolumn{2}{c}{\textbf{Mean}} \\
+      \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){13-14} \cmidrule(lr){15-16} \cmidrule(lr){17-18} \cmidrule(lr){19-20}
+      & & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP \\
+      \midrule
+      CNNDet    & CVPR 2020 & 50.1 & 53.4 & 50.3 & 55.9 & 50.3 & 56.1 & 53.0 & 69.2 & 51.7 & 66.9 & 51.4 & 62.4 & 50.0 & 53.5 & 69.8 & 91.5 & 53.3 & 63.6 \\
+      FreDect  & ICML 2020 & 32.1 & 35.7 & 28.8 & 34.9 & 28.9 & 34.6 & 62.9 & 70.1 & 42.8 & 42.2 & 35.9 & 38.0 & 72.1 & 84.2 & 26.1 & 34.7 & 41.2 & 46.8 \\
+      LGrad     & CVPR 2023 & 75.7 & 77.5 & 76.3 & 80.1 & 77.4 & 80.1 & 51.8 & 51.0 & 49.8 & 50.5 & 73.1 & 75.4 & 52.1 & 51.5 & 40.5 & 30.2 & 61.8 & 62.0 \\
+      UnivFD       & CVPR 2023 & 56.9 & 68.5 & 65.1 & 81.5 & 64.7 & 81.0 & 69.2 & 84.2 & 60.1 & 73.5 & 73.5 & 89.0 & 86.0 & 95.0 & 89.3 & 97.0 & 70.6 & 83.7 \\
+      PatchCraft& Arxiv 2023  & 89.7 & 96.2 & 95.0 & 98.9 & 94.6 & 98.8 & 81.6 & 93.3 & 83.5 & 93.8 & 90.9 & 97.4 & 88.2 & 95.9 & 91.5 & 97.8 & 89.4 & 96.5 \\
+      FreqNet   & AAAI 2024 & 69.7 & 78.5 & 64.2 & 74.5 & 64.9 & 75.6 & 83.5 & 92.0 & 81.2 & 88.5 & 57.8 & 67.0 & 81.4 & 90.0 & 90.5 & 95.0 & 74.2 & 82.6 \\
+      NPR       & CVPR 2024 & 77.8 & 85.4 & 78.6 & 84.0 & 78.9 & 84.6 & 69.7 & 74.6 & 78.4 & 85.7 & 76.1 & 80.5 & 78.1 & 81.0 & 80.1 & 88.2 & 77.2 & 83.0 \\
+      FatFormer & CVPR 2024 & 56.0 & 62.7 & 67.8 & 81.1 & 67.3 & 81.4 & 78.2 & 91.5 & 87.9 & 95.5 & 73.0 & 85.7 & 86.8 & 96.9 & 96.7 & 99.0 & 76.7 & 86.7 \\
+      AIDE      & ICLR 2025 & 81.4 & 98.0 & \underline{99.8} & \textbf{100.0}& \underline{99.8} & \textbf{100.0}& 78.5 & 94.6 & 91.8 & 99.1 & \underline{98.9} & \textbf{100.0}& 80.2 & 97.1 & 66.8 & 93.5 & 87.1 & 97.8 \\
+      B-Free   & CVPR 2025 & 94.9 & 99.0 & 98.8 & \textbf{100.0}& 98.9 & \textbf{100.0}& 78.1 & 92.4 & 83.8 & 96.1 & 98.8 & \textbf{100.0}& 88.3 & 97.1 & 68.6 & 92.6 & 88.8 & 97.1 \\
+      DDA      & NeurIPS 2025 & \underline{96.3} & \underline{99.6} & 98.0 & \underline{99.9} & 98.1 & \underline{99.9} & \underline{88.4} & 97.1 & 86.5 & 96.8 & 97.7 & \underline{99.9} & 63.1 & 81.3 & 76.3 & 92.3 & 88.1 & 95.8 \\
+      SAFE      & KDD 2025  & 95.2 & 99.0 & 99.4 & 99.1 & 99.3 & 99.7 & 82.2 & 96.7 & \underline{96.2} & \underline{99.3} & 98.1 & 99.8 & 96.2 & 99.4 & \underline{97.7} & \underline{99.8} & 95.5 & 99.1 \\
+      CoD       & CVPR 2025 & 96.0 & 99.0 & 99.7 & \underline{99.9} & \underline{99.8} & \textbf{100.0}& 85.2 & \underline{97.4} & 95.9 & 99.2 & 98.2 & \underline{99.9} & \underline{96.8} & \underline{99.9} & \textbf{98.3} & \textbf{99.9} & \underline{96.2} & \underline{99.4} \\
+      \midrule
+
+      \textbf{Ours} & \multicolumn{1}{c}{--} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & 86.7 & 99.7 & \textbf{98.3} & \textbf{100.0} \\
+      \bottomrule
+    \end{tabular}
+  }
+\end{table*}
+
+\begin{table*}[!ht]
+    \centering
+    \caption{\textbf{Generalization Evaluation on CommGen15 (R.Acc and F.Acc, \%).}                             The detectors are trained on SDv1.4. R.Acc and F.Acc denote real accuracy and fake accuracy, respectively.}
+    \label{tab:CommGen15_R_F}
+
+    \resizebox{\textwidth}{!}{
+        \begin{tabular}{@{}l l | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+            \toprule
+            \multirow{2}{*}{\textbf{Method}} & \multirow{2}{*}{\textbf{Ref}} & \multicolumn{2}{c}{\textbf{Akool}} & \multicolumn{2}{c}{\textbf{ChatGPT}} & \multicolumn{2}{c}{\textbf{Doubao}} & \multicolumn{2}{c}{\textbf{Flux}} & \multicolumn{2}{c}{\textbf{Google Imagen}} & \multicolumn{2}{c}{\textbf{Hailuo}} & \multicolumn{2}{c}{\textbf{Hunyuan}} & \multicolumn{2}{c}{\textbf{Ideogram}} \\
+            \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){13-14} \cmidrule(lr){15-16} \cmidrule(lr){17-18}
+            & & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc \\
+            \midrule
+            NPR     & CVPR 2024 & 2.7   & \textbf{99.9}  & 4.2   & 76.3  & 3.3   & \textbf{99.9}  & 3.4   & 84.6  & 2.8   & 81.7  & 2.5   & \underline{94.4} & 1.7   & \underline{93.3}  & 2.8   & 79.1  \\
+            B-Free & CVPR 2025 & 95.1  & 54.9  & 94.1  & 38.0  & 94.5  & 35.9  & 94.8  & 63.6  & 94.6  & 63.2  & 95.0  & 72.0 & 98.3  & 49.6  & 96.0  & 70.6  \\
+            AIDE    & ICLR 2025 & \textbf{100.0} & 33.7  & \textbf{100.0} & 34.4  & \underline{99.9}  & 44.2  & \textbf{100.0} & 46.9  & \textbf{100.0} & 42.8  & \underline{99.9}  & 31.2 & \textbf{100.0} & 36.3  & \textbf{100.0} & 34.0  \\
+            Effort  & ICML 2025 & 98.2  & 29.8  & 98.3  & \underline{83.9}  & 97.6  & 34.6  & 98.1  & \underline{89.7}  & 97.6  & \underline{90.2}  & 98.1  & 41.7 & \underline{98.8}  & 34.6  & 97.3  & \underline{96.1}  \\
+            DDA    & NeurIPS 2025 & \underline{98.6}  & 63.3  & \underline{98.9}  & 36.9  & 98.3  & 20.4  & 98.5  & 77.9  & \underline{98.5}  & 75.6  & 98.5  & \underline{94.4} & 98.3  & 79.6  & \underline{98.8}  & 88.0  \\
+            \midrule
+            \textbf{Ours} & \multicolumn{1}{c|}{--} & \textbf{100.0} & \underline{97.5} & \textbf{100.0} & \textbf{96.3} & \textbf{100.0} & \underline{96.6} & \underline{99.9} & \textbf{97.3} & \textbf{100.0} & \textbf{96.0} & \textbf{100.0} & \textbf{97.6} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{96.8} \\
+            \bottomrule
+        \end{tabular}
+    }
+
+    \resizebox{\textwidth}{!}{
+        \begin{tabular}{@{}l l | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+            \toprule
+            \multirow{2}{*}{\textbf{Method}} & \multirow{2}{*}{\textbf{Ref}} & \multicolumn{2}{c}{\textbf{Kling}} & \multicolumn{2}{c}{\textbf{Lexica}} & \multicolumn{2}{c}{\textbf{Midjourney}} & \multicolumn{2}{c}{\textbf{Nano Banana}} & \multicolumn{2}{c}{\textbf{Sora}} & \multicolumn{2}{c}{\textbf{Stable Diffusion}} & \multicolumn{2}{c}{\textbf{Veo}} & \multicolumn{2}{c}{\textbf{Mean}} \\
+            \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){13-14} \cmidrule(lr){15-16} \cmidrule(lr){17-18}
+            & & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc & R.Acc & F.Acc \\
+            \midrule
+            NPR     & CVPR 2024 & 2.5   & \underline{94.4}  & 2.4   & 64.3  & 2.5   & 76.7  & 4.1   & \textbf{85.6}  & 2.5   & 19.4  & 1.8   & 80.2 & 3.1   & \underline{97.6}  & 2.8   & \underline{81.8}  \\
+            B-Free & CVPR 2025 & 94.7  & 42.0  & 94.6  & \underline{97.9}  & 95.1  & 63.6  & 95.9  & 28.9  & 94.5  & 40.7  & 95.1  & 72.1 & 94.7  & 58.5  & 95.1  & 56.8  \\
+            AIDE    & ICLR 2025 & \textbf{100.0} & 30.2  & \underline{99.9}  & 53.6  & \textbf{100.0} & 33.9  & \textbf{100.0} & 32.2  & \textbf{99.9}  & 44.2  & \underline{99.9}  & 33.7 & \underline{99.8}  & 31.5  & \textbf{100.0} & 37.5  \\
+            Effort  & ICML 2025 & 98.1  & 46.8  & 98.0  & 93.4  & 98.5  & \textbf{94.1}  & 96.9  & \underline{77.3}  & 97.9  & \underline{81.9}  & 97.7  & 76.4 & 98.2  & 30.6  & 97.9  & 66.7  \\
+            DDA    & NeurIPS 2025 & \underline{98.6}  & 73.6  & 98.7  & \textbf{99.2}  & \underline{98.6}  & 68.6  & \underline{99.0}  & 59.0  & \underline{98.7}  & 71.8  & 98.7  & \underline{92.8} & 98.3  & 87.4  & \underline{98.6}  & 72.6  \\
+            \midrule
+            \textbf{Ours} & \multicolumn{1}{c|}{--} & \textbf{100.0} & \textbf{98.3} & \textbf{100.0} & 94.5 & \textbf{100.0} & \underline{93.7} & \textbf{100.0} & 76.0 & \textbf{99.9} & \textbf{99.6} & \textbf{100.0} & \textbf{97.2} & \textbf{100.0} & \textbf{98.3} & \textbf{100.0} & \textbf{95.7} \\
+            \bottomrule
+        \end{tabular}
+    }
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{
+\textbf{Generalization Evaluation on AIGI (Acc and AP, \%)}. The detectors are trained both on ProGAN (4 classes) and SDv1.4.
+}
+\label{tab:AIGI}
+
+\resizebox{\textwidth}{!}{
+    \begin{tabular}{@{}l | c c | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+        \toprule
+        \multirow{2}{*}{\textbf{Method}} & \multicolumn{2}{c}{\textbf{ProGAN}} & \multicolumn{2}{c}{\textbf{R3GAN}} & \multicolumn{2}{c}{\textbf{StyleGAN3}} & \multicolumn{2}{c}{\textbf{StyleGAN-XL}} & \multicolumn{2}{c}{\textbf{StyleSwin}} & \multicolumn{2}{c}{\textbf{WFIR}} & \multicolumn{2}{c}{\textbf{BlendFace}} & \multicolumn{2}{c}{\textbf{E4S}} & \multicolumn{2}{c}{\textbf{FaceSwap}} \\
+        \cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9} \cmidrule(lr){10-11} \cmidrule(lr){12-13} \cmidrule(lr){14-15} \cmidrule(lr){16-17} \cmidrule(lr){18-19}
+        & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP \\
+        \midrule
+        CNNDet & 97.6 & \underline{99.9} & 50.4 & 52.7 & 55.8 & 73.1 & 52.8 & 64.2 & 52.6 & 76.5 & 49.8 & 50.0 & 52.4 & 73.4 & 51.1 & 68.9 & 50.3 & 58.7 \\
+        LGrad & 96.6 & 99.8 & 54.4 & 58.7 & 70.5 & 80.5 & 65.7 & 74.6 & 81.3 & 90.0 & 51.7 & 49.4 & 41.8 & 34.9 & 41.5 & 32.8 & 45.3 & 37.5 \\
+        UnivFD & 98.4 & \underline{99.9} & 83.5 & 91.2 & 79.6 & 84.5 & 84.6 & 93.3 & 86.4 & 95.2 & 70.0 & 82.0 & 35.0 & 35.3 & 57.0 & 57.1 & 53.1 & 52.4 \\
+        FreqNet & 99.3 & \textbf{100.0} & 62.3 & 56.8 & 83.0 & 92.4 & 79.8 & 84.1 & 80.8 & 91.8 & 58.5 & 48.9 & 23.3 & 34.1 & 25.8 & 34.7 & 40.4 & 43.4 \\
+        NPR & \underline{99.4} & \textbf{100.0} & 50.8 & 61.1 & 78.4 & 91.7 & 60.3 & 75.3 & 85.7 & 94.9 & 51.6 & 65.5 & 44.5 & 34.7 & 45.0 & 34.4 & 48.1 & 43.6 \\
+        B-Free & 92.7 & 97.2 & 82.2 & 93.5 & 62.5 & 79.3 & 65.2 & 82.9 & 70.2 & 87.2 & \textbf{77.0} & \textbf{92.6} & 60.3 & 79.9 & 77.5 & \underline{91.8} & 61.8 & 78.3 \\
+        AIDE & 97.2 & 99.6 & 92.9 & 97.1 & 88.1 & 91.4 & 88.7 & 93.2 & 83.7 & 89.3 & \underline{71.4} & 90.8 & 51.5 & 54.2 & 44.3 & 44.3 & 52.1 & 56.3 \\
+        SAFE & \textbf{100.0} & \textbf{100.0} & 93.9 & 98.2 & \underline{89.7} & \underline{97.6} & \underline{93.1} & \textbf{97.6} & \textbf{97.8} & \textbf{99.6} & 60.4 & 81.8 & 47.3 & 45.6 & 47.6 & 46.0 & 50.7 & 45.7 \\
+        DDA & 84.7 & 97.7 & \underline{94.0} & \underline{98.6} & 58.3 & 76.2 & 46.6 & 35.9 & 56.5 & 68.5 & 51.7 & 68.8 & \textbf{77.9} & \textbf{90.0} & \underline{82.3} & 87.8 & \underline{77.3} & \underline{84.0} \\
+        \midrule
+        \textbf{Ours} & 92.2 & \underline{99.9} & \textbf{95.4} & \textbf{99.8} & \textbf{90.0} & \textbf{97.7} & \textbf{94.8} & \underline{96.5} & \underline{95.5} & \underline{99.4} & 52.2 & \underline{92.5} & \underline{71.8} & \underline{82.3} & \textbf{88.5} & \textbf{95.9} & \textbf{87.0} & \textbf{95.6} \\
+        \bottomrule
+    \end{tabular}
+}
+
+\resizebox{\textwidth}{!}{
+    \begin{tabular}{@{}l | c c | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+        \toprule
+        \multirow{2}{*}{\textbf{Method}} & \multicolumn{2}{c}{\textbf{InSwap}} & \multicolumn{2}{c}{\textbf{SimSwap}} & \multicolumn{2}{c}{\textbf{FLUX1-dev}} & \multicolumn{2}{c}{\textbf{Midjourney-V6}} & \multicolumn{2}{c}{\textbf{Glide}} & \multicolumn{2}{c}{\textbf{DALLE-3}} & \multicolumn{2}{c}{\textbf{Imagen3}} & \multicolumn{2}{c}{\textbf{SD3}} & \multicolumn{2}{c}{\textbf{SDXL}} \\
+        \cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9} \cmidrule(lr){10-11} \cmidrule(lr){12-13} \cmidrule(lr){14-15} \cmidrule(lr){16-17} \cmidrule(lr){18-19}
+        & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP \\
+        \midrule
+        CNNDet & 54.5 & 77.9 & 52.1 & 70.0 & 57.4 & 72.3 & 52.3 & 59.8 & 51.1 & 60.0 & 53.9 & 68.6 & 51.2 & 57.4 & 55.8 & 73.1 & 52.8 & 64.2 \\
+        LGrad & 44.6 & 35.0 & 44.2 & 37.6 & 80.4 & 88.1 & 60.4 & 64.5 & 82.4 & 91.0 & 57.2 & 62.7 & 62.2 & 69.7 & 63.4 & 72.1 & 73.6 & 82.8 \\
+        UnivFD & 43.7 & 40.2 & 43.7 & 40.4 & 80.0 & 79.5 & 65.3 & 61.5 & 76.7 & 80.3 & 75.1 & 76.3 & 78.9 & 79.3 & 84.5 & 87.2 & 84.7 & 88.0 \\
+        FreqNet & 37.5 & 42.1 & 36.5 & 41.9 & 78.5 & 87.3 & 53.9 & 55.9 & 75.8 & 77.4 & 66.2 & 61.0 & 73.6 & 80.7 & 77.3 & 82.6 & 82.7 & 95.2 \\
+        NPR & 47.8 & 40.7 & 47.4 & 42.7 & \underline{95.2} & 99.0 & 68.8 & 76.9 & 82.5 & 94.3 & 57.1 & 70.0 & 85.9 & 94.4 & 91.9 & 97.2 & 86.6 & 94.4 \\
+        B-Free & 62.1 & 79.6 & 63.4 & 81.2 & 53.3 & 55.0 & 60.0 & 73.3 & 83.0 & 93.1 & 78.2 & 88.6 & 50.9 & 53.2 & 69.1 & 82.8 & 89.0 & 96.3 \\
+        AIDE & 50.9 & 54.6 & 54.9 & 62.7 & 88.0 & 93.4 & 76.4 & 83.0 & \underline{93.4} & 97.7 & 55.1 & 63.1 & 89.8 & 95.2 & 94.3 & 98.3 & 93.5 & 95.7 \\
+        SAFE & 49.7 & 49.9 & 49.0 & 49.5 & \textbf{98.1} & \textbf{99.7} & \underline{94.1} & \underline{98.4} & 92.5 & \underline{97.9} & 49.0 & 45.8 & \textbf{96.7} & \textbf{98.8} & 94.1 & 98.8 & \textbf{98.3} & 99.7 \\
+        DDA & \textbf{82.0} & \underline{87.8} & \textbf{83.3} & \underline{89.8} & \underline{95.2} & \underline{99.3} & \textbf{96.4} & \textbf{99.5} & 85.1 & 93.7 & \textbf{93.1} & \textbf{98.1} & \underline{90.8} & \underline{97.2} & \underline{95.8} & \textbf{100.0} & 95.8 & \textbf{100.0} \\
+        \midrule
+        \textbf{Ours} & \underline{80.4} & \textbf{92.3} & \underline{82.7} & \textbf{93.5} & 81.3 & 92.2 & 85.4 & 95.8 & \textbf{96.1} & \textbf{99.7} & \underline{86.3} & \underline{94.9} & 86.7 & 95.6 & \textbf{96.0} & \underline{99.6} & \underline{96.2} & \underline{99.9} \\
+        \bottomrule
+    \end{tabular}
+}
+
+\resizebox{\textwidth}{!}{
+    \begin{tabular}{@{}l | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+        \toprule
+        \multirow{2}{*}{\textbf{Method}} & \multicolumn{2}{c}{\textbf{BLIP}} & \multicolumn{2}{c}{\textbf{Infinite-ID}} & \multicolumn{2}{c}{\textbf{InstantID}} & \multicolumn{2}{c}{\textbf{IP-Adapter}} & \multicolumn{2}{c}{\textbf{PhotoMaker}} & \multicolumn{2}{c}{\textbf{SocialRF}} & \multicolumn{2}{c}{\textbf{CommunityAI}} & \multicolumn{2}{c}{\textbf{Mean}} \\
+        \cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9} \cmidrule(lr){10-11} \cmidrule(lr){12-13} \cmidrule(lr){14-15} \cmidrule(lr){16-17}
+        & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP \\
+        \midrule
+        CNNDet & 77.2 & 92.9 & 49.7 & 49.5 & 53.2 & 80.2 & 52.0 & 65.8 & 50.1 & 58.2 & 51.1 & 50.6 & 51.3 & 59.1 & 55.1 & 67.1 \\
+        LGrad & 93.0 & 97.4 & 50.9 & 54.6 & 72.6 & 81.5 & 70.3 & 78.3 & 59.9 & 67.2 & 53.5 & 54.9 & 55.5 & 69.4 & 62.9 & 66.6 \\
+        UnivFD & 88.6 & 95.8 & 84.5 & 89.6 & 85.4 & 93.5 & 82.6 & 87.3 & 69.3 & 72.3 & 54.4 & 55.2 & \underline{67.0} & \underline{73.2} & 72.5 & 75.6 \\
+        FreqNet & 93.8 & \textbf{100.0} & 79.0 & 74.5 & 79.8 & 86.3 & 78.8 & 79.9 & 77.0 & 74.9 & 54.2 & 58.1 & 55.9 & 69.7 & 66.1 & 70.1 \\
+        NPR & \underline{99.2} & \textbf{100.0} & 63.9 & 80.4 & 63.8 & 79.2 & 82.4 & 91.7 & 48.1 & 43.6 & 59.1 & 68.4 & 54.0 & 62.9 & 67.9 & 73.5 \\
+        B-Free & 90.0 & 96.6 & 79.5 & 91.3 & 75.4 & 88.5 & 77.1 & 89.6 & 61.6 & 74.8 & 66.7 & 75.7 & 56.1 & 61.2 & 70.6 & 82.5 \\
+        AIDE & 96.4 & 95.5 & 92.2 & 94.7 & 91.8 & 96.3 & 90.0 & 95.4 & 91.7 & 95.6 & 57.8 & 65.0 & 54.1 & 61.0 & 77.6 & 82.5 \\
+        SAFE & \textbf{99.7} & \textbf{100.0} & \textbf{96.9} & 99.2 & \textbf{98.2} & \underline{99.6} & 92.8 & 98.1 & \textbf{97.0} & \textbf{99.3} & 58.0 & 64.2 & 54.2 & 55.2 & 80.0 & 82.6 \\
+        DDA & 95.9 & \underline{99.9} & \underline{96.5} & \textbf{100.0} & \underline{96.6} & \textbf{99.9} & \textbf{95.0} & \textbf{99.1} & 78.7 & 90.8 & \textbf{79.6} & \textbf{88.9} & \textbf{88.6} & \textbf{95.7} & \underline{83.1} & \underline{89.9} \\
+        \midrule
+        \textbf{Ours} & 95.9 & 98.9 & 94.9 & \underline{99.3} & 95.4 & \underline{99.6} & \underline{93.8} & \underline{98.7} & \underline{93.7} & \underline{98.6} & \underline{74.4} & \underline{84.1} & 57.7 & 72.2 & \textbf{86.6} & \textbf{95.0} \\
+        \bottomrule
+    \end{tabular}
+}
+
+\end{table*}
+
+\section{Experiment}
+
+\subsection{Experimental Setup}
+
+\textbf{Datasets.}
+\textbf{(1) Training Sets.} Following existing methods~\cite{CNNDet2020CVPR, DDA2025NIPS, Effort2025ICML, AIGI_li2025artificial}, we utilize SDv1.4~\cite{rombach2022high} (for Tables~\ref{tab:GenImage} and \ref{tab:CommGen15_R_F}), ProGAN~\cite{progan_karras2018progressive} (for Table~\ref{tab:UniversalFakeDetect}), and a combination of both (for Table~\ref{tab:AIGI}) as training data. Note that methods of B-Free~\cite{B_Free_guillaro2025bias} and DDA~\cite{DDA2025NIPS} are exceptions, as they require pairs of SDv2.1-generated samples and COCO images.  \textbf{(2) Testing Sets.} We evaluate generalization on three standard benchmarks: \textbf{GenImage}~\cite{zhu2023genimage}, \textbf{UniversalFakeDetect}~\cite{UnivFD2023CVPR}, and \textbf{AIGI}~\cite{AIGI_li2025artificial}. We further evaluate performance on our proposed \textbf{CommGen15} dataset, a balanced real/fake benchmark that contains high-fidelity generated samples from 15 commercial models, together with an equal number of real images sampled from COCO 2017~\cite{coco_lin2014microsoft}. Details are provided in Section~\ref{sec:CommGen15_dataset}.
+
+\textbf{Evaluation Baselines.} We benchmark PGC against 14 competitive detectors, categorized into:
+(1) Classic and Recent Baselines (2020-2023): We include widely cited methods such as CNNDet~\cite{CNNDet2020CVPR}, FreDect~\cite{FreDect_frank2020leveraging}, LGrad~\cite{LGrad2023CVPR}, UnivFD~\cite{UnivFD2023CVPR}, and PatchCraft~\cite{patchcraft_zhong2023}.
+(2) State-of-the-Art Methods (2024-2025): To demonstrate superiority over the latest techniques, we compare against FreqNet~\cite{FreqNet2024AAAI}, NPR~\cite{NPR2024CVPR}, FatFormer~\cite{FatFormer2024CVPR}, AIDE~\cite{AIDE2025ICLR}, CoD~\cite{COD_jia2025secret}, B-Free~\cite{B_Free_guillaro2025bias}, DDA~\cite{DDA2025NIPS}, Effort~\cite{Effort2025ICML}, and SAFE~\cite{SAFE2025KDD}.
+
+\textbf{Evaluation Metrics.} Following prior studies~\cite{Effort2025ICML, SAFE2025KDD}, we report Average Precision (AP) to measure the precision-recall trade-off, and Accuracy (Acc) computed with a fixed threshold of 0.5.
+
+\textbf{Implementation Details.} We employ DINOv2-Large \cite{dinov_oquab2023dinov2} with LoRA ($r=8$, $\alpha=1$) as the feature extractor. Input images are center-cropped to $224 \times 224$. The model is trained using AdamW with a batch size of 32 and a learning rate of $5 \times 10^{-5}$. For hyperparameters, we set $\tau$ to 0.5. Training takes [REDACTED] on [REDACTED].
+
+\subsection{Generalization Comparisons}
+
+\textbf{Evaluation on GenImage.} We first evaluate cross-generator generalization on the GenImage benchmark (Table~\ref{tab:GenImage}). PGC establishes a new state-of-the-art, achieving 98.3\% mean Acc and 100.0\% mean AP across 8 test subsets. Notably, our method surpasses the previous leading contender, CoD, by \textbf{+2.1\%} in mAcc (98.3\% vs. 96.2\%), demonstrating superior adaptability to unseen generators.
+
+\textbf{Evaluation on CommGen15.}
+To assess generalization in ``In-the-Wild" scenarios, we evaluate several state-of-the-art methods on our proposed CommGen15 benchmark (Table~\ref{tab:CommGen15_R_F}). The results expose a critical limitation in existing detectors: a severe performance imbalance between real and fake categories. For instance, while NPR achieves a high Fake Accuracy (F.Acc) of 81.8\%, its Real Accuracy (R.Acc) collapses to a mere 2.8\%, indicating a prediction bias where nearly all inputs are misclassified as fake. Conversely, methods like B-Free, AIDE, Effort, and DDA maintain high R.Acc (above 95.0\%) but exhibit limited performance in detecting commercial forgeries (F.Acc less than 73\%). This demonstrates that existing models struggle to generalize to the detection of high-fidelity forgeries produced by commercial models.
+
+In contrast, PGC bridges this gap by maintaining stability on real images while achieving significant accuracy on forged ones. This balanced performance stems from our calibration mechanism, which prevents the suppression of forgery signals by high-fidelity content. Ultimately, PGC achieves a state-of-the-art overall Acc of \textbf{97.9\%}, outperforming the nearest competitor (DDA) by a significant margin of \textbf{+12.3\%}.\footnote{Detailed Acc and AP are provided in Table~\ref{tab:CommGen15_Acc_AP} of Appendix~\ref{Appendix_sec:More_Experimental_Results}.}
+
+\textbf{Evaluation on AIGI.} To validate scalability and cross-domain robustness, we conduct experiments on AIGI, a large-scale dataset spanning 25 diverse generative models. As detailed in Table~\ref{tab:AIGI}, PGC demonstrates exceptional generalization, achieving a mean Acc of 86.6\% and a mean AP of 95.0\%. This represents a substantial improvement over the strongest baseline, DDA, surpassing it by \textbf{+3.5\%} in Acc and \textbf{+5.1\%} in AP.
+
+\textbf{Evaluation on UniversalFakeDetect.} We further extend our evaluation on the UniversalFakeDetect (Table~\ref{tab:UniversalFakeDetect}). PGC sets a new record with a mean AP\footnote{Detailed Acc results are provided in Table~\ref{tab:UniversalFakeDetect_Acc} of Appendix~\ref{Appendix_sec:More_Experimental_Results}.} of 98.0\%, exceeding the previous best (AIDE) by \textbf{+2.2\%}. Notably, while baseline methods exhibit performance degradation on specific unseen domains (e.g., AIDE on Deepfakes), our model exhibits consistent superiority across both traditional GAN architectures and modern diffusion models (e.g., LDM, Glide, DALL-E), underscoring its generalization capability.
+
+\begin{table*}[t]
+    \centering
+    \caption{
+    \textbf{Generalization Evaluation on UniversalFakeDetect (AP, \%).} The detectors are trained on ProGAN 4 classes.
+    }
+    \label{tab:UniversalFakeDetect}
+
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{@{}l | *{6}{c} | c | *{2}{c} | *{2}{c} | c | *{3}{c} | *{3}{c} | c | c @{}}
+        \toprule
+
+        \multirow{2}{*}{\textbf{Method}} & \multicolumn{6}{c|}{\textbf{GAN}} & \multirow{2}{*}{\textbf{\thead{Deep \\ fakes}}} & \multicolumn{2}{c|}{\textbf{Low level}} & \multicolumn{2}{c|}{\textbf{Perc. loss}} & \multirow{2}{*}{\textbf{Guided}} & \multicolumn{3}{c|}{\textbf{LDM}} & \multicolumn{3}{c|}{\textbf{Glide}} & \multirow{2}{*}{\textbf{Dalle}} & \multirow{2}{*}{\textbf{Mean}} \\
+
+        \cmidrule(lr){2-7} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){14-16} \cmidrule(lr){17-19}
+        & \textbf{\thead{Pro- \\ GAN}} & \textbf{\thead{Cycle- \\ GAN}} & \textbf{\thead{Big- \\ GAN}} & \textbf{\thead{Style- \\ GAN}} & \textbf{\thead{Gau- \\ GAN}} & \textbf{\thead{Star- \\ GAN}} & & \textbf{SITD} & \textbf{SAN} & \textbf{CRN} & \textbf{IMLE} & & \textbf{\thead{200 \\ steps}} & \textbf{\thead{200 \\ w/cfg}} & \textbf{\thead{100 \\ steps}} & \textbf{\thead{100 \\ 27}} & \textbf{\thead{50 \\ 27}} & \textbf{\thead{100 \\ 10}} & & \\
+        \midrule
+        CNNDet  & \textbf{100.0} & 93.5 & 84.5 & 99.5 & 89.5 & 98.2 & 89.0 & 73.8 & 59.5 & \textbf{98.2} & 98.4 & 73.7 & 70.6 & 71.0 & 70.5 & 80.7 & 84.9 & 82.1 & 70.6 & 83.6 \\
+        UnivFD   & \textbf{100.0} & 98.1 & 94.5 & 86.7 & 99.3 & \underline{99.5} & 91.7 & 78.5 & 67.5 & 83.1 & 91.1 & 79.2 & 95.8 & 79.8 & 95.9 & 93.9 & 95.1 & 94.6 & 88.5 & 90.1 \\
+        LGrad   & \textbf{100.0} & 94.0 & 90.7 & \underline{99.9} & 79.4 & \textbf{100.0} & 67.9 & 59.4 & 51.4 & 63.5 & 69.6 & 87.1 & 99.0 & 99.2 & 99.2 & 93.2 & 95.1 & 94.9 & 97.2 & 86.4 \\
+        FreqNet & \underline{99.9} & \underline{99.6} & 96.1 & \underline{99.9} & \underline{99.7} & 98.6 & \textbf{99.9} & 94.4 & 74.6 & 80.1 & 75.7 & 96.3 & 96.1 & \textbf{100.0} & 62.3 & \underline{99.8} & \underline{99.8} & 96.4 & 77.8 & 91.9 \\
+        NPR     & \textbf{100.0} & 99.5 & 94.5 & \underline{99.9} & 88.8 & \textbf{100.0} & 84.4 & \underline{98.0} & \textbf{100.0} & 50.2 & 50.2 & \underline{98.3} & \textbf{99.9} & \underline{99.9} & \textbf{99.9} & \textbf{99.9} & \textbf{99.9} & \textbf{99.9} & \underline{99.3} & 92.8 \\
+        DDA    & 97.7 & 72.3 & 88.0 & 84.2 & 95.2 & 66.7 & 79.8 & 77.5 & 97.7 & 67.6 & 91.4 & 96.8 & 96.0 & 97.3 & 95.6 & 86.6 & 84.7 & 92.4 & 64.9 & 85.9 \\
+        AIDE    & \textbf{100.0} & \textbf{99.9} & 94.4 & \textbf{100.0} & 97.7 & \textbf{100.0} & 76.2 & 77.9 & 90.3 & 91.2 & \textbf{100.0} & 97.6 & 99.3 & 99.1 & 99.3 & 99.3 & 99.3 & 99.2 & 99.0 & \underline{95.8} \\
+        B-Free & 98.6 & 86.9 & \underline{97.7} & 92.9 & 99.2 & 88.8 & 83.0 & \textbf{99.9} & \underline{99.2} & \underline{96.5} & 93.2 & 94.2 & \underline{99.5} & 99.7 & \underline{99.5} & 92.2 & 92.5 & 94.2 & 98.0 & 95.0 \\
+        \midrule
+        \textbf{Ours}    & 99.8 & \textbf{99.9} & \textbf{99.7} & 94.8 & \textbf{100.0} & 97.6 & \underline{94.3} & 84.9 & 99.0 & \underline{96.5} & \underline{99.3} & \textbf{99.6} & 98.7 & \underline{99.9} & \underline{99.8} & 99.6 & 99.6 & \underline{99.7} & \textbf{99.7} & \textbf{98.0} \\
+        \bottomrule
+    \end{tabular}
+    }
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{
+\textbf{Ablation study of key components on GenImage (Acc, \%).} ``PGCM" denotes our Peak-Guided Calibration Module.
+}
+\label{tab:ablation_component}
+
+\resizebox{\columnwidth}{!}{
+    \begin{tabular}{@{} c c c | c c c c c c c c c @{}}
+        \toprule
+
+        \raisebox{1.6em}{Res} & \raisebox{1.6em}{RGB} & \raisebox{1.6em}{PGCM} &
+        \rotatebox{70}{Midjourney} &
+        \rotatebox{70}{SDv1.4} &
+        \rotatebox{70}{SDv1.5} &
+        \rotatebox{70}{ADM} &
+        \rotatebox{70}{Glide} &
+        \rotatebox{70}{Wukong} &
+        \rotatebox{70}{VQDM} &
+        \rotatebox{70}{BigGAN} &
+        \rotatebox{70}{Mean} \\
+        \midrule
+
+        $\checkmark$ & $\times$     & $\times$     & 98.8  & 99.9  & 99.8  & 99.5  & 99.6  & 99.7  & 100.0 & 50.0  & 93.4  \\
+        $\times$     & $\checkmark$ & $\times$     & 83.3  & 99.6  & 99.4  & 69.6  & 95.3  & 96.8  & 85.7  & 90.9  & 90.1  \\
+        $\checkmark$ & $\checkmark$ & $\times$     & 96.5  & 96.7  & 96.6  & 96.7  & 96.8  & 96.5  & 96.9  & 60.5  & 92.1  \\
+        $\checkmark$ & $\checkmark$ & $\checkmark$ & 100.0 & 100.0 & 100.0 & 100.0 & 100.0  & 100.0 & 100.0 & 86.7  & \textbf{98.3}  \\
+        \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{
+\textbf{Impact of backbone scale on GenImage (Acc, \%).}
+Scaling from Base to Large yields significant gains, while further scaling to Giant does not improve and slightly degrades performance, validating our choice of DINOv2-Large.
+}
+\label{tab:ablation_dinov2}
+
+\resizebox{\columnwidth}{!}{
+    \begin{tabular}{@{} l| rrrrrrrrr @{}}
+        \toprule
+        \raisebox{1.6em}{Model} &
+        \rotatebox{70}{Midjourney} &
+        \rotatebox{70}{SDv1.4} &
+        \rotatebox{70}{SDv1.5} &
+        \rotatebox{70}{ADM} &
+        \rotatebox{70}{Glide} &
+        \rotatebox{70}{Wukong} &
+        \rotatebox{70}{VQDM} &
+        \rotatebox{70}{BigGAN} &
+        \rotatebox{70}{Mean} \\
+        \midrule
+
+        DINOv2-Base  & 99.8 & 100.0 & 99.9 & 99.9 & 99.9 & 100.0 & 100.0 & 66.6 & 95.8 \\
+        DINOv2-Large & 100.0& 100.0 & 100.0& 100.0& 100.0 & 100.0 & 100.0 & 86.7 & \textbf{98.3} \\
+        DINOv2-Giant & 99.8 & 100.0 & 99.9 & 99.8 & 99.8 & 100.0 & 100.0 & 84.0 & 97.9 \\
+        \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\begin{figure}
+\caption{
+    \textbf{Visualization of residual noise artifacts.} While real images exhibit uniform, natural noise distributions, samples from commercial generators reveal distinct, localized artifact patterns in the residual domain.
+    }
+\end{figure}
+
+\subsection{Ablation Study}
+
+\textbf{Impact of Key Components.}
+Table~\ref{tab:ablation_component} analyzes the contribution of each component. While the residual stream alone serves as a strong baseline (93.4\% mean Acc), the RGB stream is indispensable for specific generators like BigGAN (90.9\% vs. 50.0\%). However, a concatenation (Row 3) results in a performance drop to 92.1\%. This empirical evidence validates our central hypothesis: global representation allows the dominant, high-fidelity content to overshadow the discriminative traces found in the residuals. By introducing our PGCM, we successfully resolve this conflict. PGCM leverages the ``peak patches"—regions with the strongest trace responses—to recalibrate the global decision. This amplifies the discriminative signals, boosting the final performance to 98.3\%.
+
+\textbf{Impact of Backbone Scale.}
+Table~\ref{tab:ablation_dinov2} analyzes the scaling laws of our backbone. Scaling the model from DINOv2-Base to Large boosts the performance by 2.5\%. However, further scaling to the Giant variant yields diminishing returns (97.9\%). Consequently, we select DINOv2-Large to achieve an optimal trade-off between computational efficiency and detection performance.
+
+\subsection{Model Attribution and Robustness Analysis}
+
+\textbf{Visualization of residual noise.} We visualize the residual maps of real and generated images (Figure~\ref{fig:res_vis}). Real images exhibit uniform noise distributions. In contrast, generated images exhibit distinct local artifact-noise patterns in the residual domain. This observation aligns with our ``peak patch" assumption, confirming that forgery artifacts are not globally uniform but concentrated in specific regions.
+
+\textbf{Foreground-Background Attribution.}
+As visualized in Figure~\ref{fig:motivation_pgc_vis}, the detector's focus on AI-generated images is predominantly concentrated on background regions. To quantify this observation, we calculate the SHAP values for the ``fake'' logit and segment the images into foreground (FG) and background (BG) using SAM. To account for varying region sizes, we compute the area-normalized per-pixel average of the positive ($d^+$) and the magnitude of negative ($|d^-|$) SHAP values for each region. Here, positive values indicate evidence supporting the ``fake'' prediction, whereas negative values act as counter-evidence. Table~\ref{tab:shap_signed} reports two metrics: the positive evidence gap (Pos. Gap) between the background and foreground ($d^+_{\mathrm{BG}} - d^+_{\mathrm{FG}}$), and the net evidence (Net Evid.) within the foreground ($d^+_{\mathrm{FG}} - |d^-_{\mathrm{FG}}|$). Across seven representative generators, the positive gap remains consistently greater than zero (mean: 0.307), while the foreground net evidence is consistently negative (mean: $-$0.033). This confirms that backgrounds provide the primary supportive evidence for fake detection, whereas foregrounds contribute minimally to the decision and often serve as counter-evidence.
+
+\begin{table}[t]
+\centering
+\caption{
+\textbf{Signed SHAP evidence on foreground (FG) and background (BG) regions.} Here, $d^+$ and $d^-$ denote the per-pixel average of positive and negative SHAP values, respectively. The table reports the positive evidence gap ($d^+_{\mathrm{BG}} - d^+_{\mathrm{FG}}$) and the foreground net evidence ($d^+_{\mathrm{FG}} - |d^-_{\mathrm{FG}}|$).
+}
+\label{tab:shap_signed}
+
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{@{} l| rrrrrrrr @{}}
+\toprule
+\raisebox{1.6em}{Metric} &
+\rotatebox{70}{Doubao} &
+\rotatebox{70}{Akool} &
+\rotatebox{70}{Flux} &
+\rotatebox{70}{\shortstack{Google\\Imagen}} &
+\rotatebox{70}{Hailuo} &
+\rotatebox{70}{\shortstack{Nano\\Banana}} &
+\rotatebox{70}{\shortstack{Stable\\Diffusion}} &
+\rotatebox{70}{Mean} \\
+\midrule
+Pos. Gap
+& 0.244 & 0.244 & 0.275 & 0.409 & 0.273 & 0.290 & 0.411 & 0.307 \\
+Net Evid.
+& -0.045 & -0.027 & -0.033 & -0.034 & -0.015 & -0.039 & -0.039 & -0.033 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{Robustness Analysis.} We evaluate our method's robustness against baselines (DDA, Effort) under five types of perturbations. These include gaussian blur ($\sigma=2.0$), adjustments to brightness/contrast (factor of 1.15) and saturation (1.30), and shot noise, where we set the photon count scale to $p=15$ to simulate severe low-light granularity.\footnote{Detailed configurations are in Appendix~\ref{Appendix_subsec:robustness_Analysis}.} As shown in Figure~\ref{fig:robust_bar}, while baselines like DDA suffered significant performance drops—falling below 75\% Acc under shot noise—our method remained remarkably stable, consistently maintaining over 97\% Acc. This demonstrates its superior robustness and feature extraction capabilities.
+
+\begin{figure}
+\caption{
+    \textbf{Robustness comparison under degradations.}
+    }
+\end{figure}
+
+\noindent\textbf{Adversarial Robustness.}
+Beyond common image degradations, we further evaluate the robustness of PGC against transfer-based black-box adversarial attacks on CommGen15. We adopt Effort~\cite{Effort2025ICML}, a strong state-of-the-art detector trained on the same SDv1.4 dataset, as the surrogate model. Specifically, adversarial examples are generated on Effort using 40-step PGD and then directly transferred to attack our detector, with perturbation budgets $\epsilon \in \{0.3, 0.4, 0.5\}$. As shown in Table~\ref{tab:pgd_effort}, PGC maintains 98.1\% mAcc under $\epsilon=0.3$, which is nearly unchanged compared with the clean setting. Even when $\epsilon$ increases to 0.4 and 0.5, PGC still achieves 95.0\% and 89.5\% mAcc, respectively. These results demonstrate that our method is robust to strong transfer-based black-box PGD attacks.
+
+\begin{table}[t]
+\centering
+\caption{
+\textbf{Transfer-based black-box adversarial robustness on CommGen15 under 40-step PGD attacks.}
+Effort is used as the surrogate model. We report Acc (\%).
+}
+\label{tab:pgd_effort}
+
+\resizebox{\columnwidth}{!}{
+    \begin{tabular}{@{} c| rrrrrrrr @{}}
+        \toprule
+        \raisebox{1.7em}{Epsilon ($\epsilon$)} &
+        \rotatebox{65}{Akool} &
+        \rotatebox{65}{ChatGPT} &
+        \rotatebox{65}{Doubao} &
+        \rotatebox{65}{Flux} &
+        \rotatebox{65}{\shortstack{Google\\Imagen}} &
+        \rotatebox{65}{Hailuo} &
+        \rotatebox{65}{Hunyuan} &
+        \rotatebox{65}{Ideogram} \\
+        \midrule
+        0   & 98.0 & 99.5 & 99.5 & 98.5 & 97.5 & 99.5 & 100.0 & 98.5 \\
+        0.3 & 99.0 & 98.5 & 98.5 & 98.5 & 98.5 & 98.5 & 99.0  & 96.5 \\
+        0.4 & 95.0 & 95.5 & 96.0 & 95.5 & 94.0 & 96.0 & 96.0  & 94.0 \\
+        0.5 & 89.0 & 90.0 & 86.5 & 92.0 & 90.5 & 91.5 & 90.5  & 86.5 \\
+        \bottomrule
+    \end{tabular}
+}
+
+\resizebox{\columnwidth}{!}{
+    \begin{tabular}{@{} c| rrrrrrrr @{}}
+        \toprule
+        \raisebox{1.7em}{Epsilon ($\epsilon$)} &
+        \rotatebox{65}{Kling} &
+        \rotatebox{65}{Lexica} &
+        \rotatebox{65}{Midjourney} &
+        \rotatebox{65}{\shortstack{Nano\\Banana}} &
+        \rotatebox{65}{Sora} &
+        \rotatebox{65}{\shortstack{Stable\\Diffusion}} &
+        \rotatebox{65}{Veo} &
+        \rotatebox{65}{Mean} \\
+        \midrule
+        0   & 100.0 & 97.0 & 96.5 & 89.5 & 100.0 & 99.0 & 99.5 & 98.2 \\
+        0.3 & 99.0  & 97.5 & 98.0 & 98.0 & 97.5  & 96.0 & 98.5 & 98.1 \\
+        0.4 & 95.5  & 93.0 & 95.5 & 97.0 & 94.0  & 93.0 & 94.5 & 95.0 \\
+        0.5 & 89.0  & 88.5 & 91.5 & 89.0 & 88.5  & 89.0 & 90.5 & 89.5 \\
+        \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\appendix
+\section{Appendix Organization}
+\label{Appendix:Organization}
+
+This appendix provides supplementary technical details and comprehensive experimental analyses to support the main paper. The content is structured as follows:
+\textbf{Section~\ref{Appendix_sec:PGCM_Details}} elaborates on the detailed architecture of the Peak-Guided Calibration Module (PGCM).
+\textbf{Section~\ref{Appendix_sec:Details_of_CommGen15}} describes the construction of the proposed CommGen15 benchmark, including data sources and preprocessing pipelines.
+\textbf{Section~\ref{Appendix_sec:Experimental_Setup_and_Details}} outlines the experimental settings and training datasets.
+\textbf{Section~\ref{Appendix_sec:More_Experimental_Results}} presents more experimental results, covering expanded generalization metrics, hyperparameter sensitivity analysis, robustness analysis under perturbations, and qualitative visualizations.
+Finally, \textbf{Section~\ref{Appendixsec:Limitation_and_Future_Work}} discusses the limitations and future research directions.
+
+\section{Detailed Architecture of the Peak-Guided Calibration Module (PGCM)}
+\label{Appendix_sec:PGCM_Details}
+
+The PGCM is designed to capture localized forgery artifacts by treating the input image as a grid of local instances. A critical design characteristic of our framework is the distinct spatial partitioning strategies employed by the RGB and Residual streams, tailored to their respective feature extraction backbones.
+
+In the RGB stream, the spatial partitioning is determined by the tokenization process of the Vision Transformer (DINOv2). The input image $\mathbf{I} \in \mathbb{R}^{H \times W \times 3}$ is partitioned into a sequence of non-overlapping patches. In our standard implementation, we adopt a patch size of $p \times p$ with $p=14$. Consequently, for an input resolution of $224 \times 224$, the image is partitioned into a grid of $16 \times 16$, yielding a total of $N=256$ patch tokens. These tokens are subsequently projected to a scalar anomaly score vector $\bm{S}^{\text{rgb}} \in \mathbb{R}^{N}$, where each element represents the forgery likelihood of a specific $14 \times 14$ pixel region. This explicit partitioning allows the model to leverage the global semantic attention of ViT while maintaining local sensitivity.
+
+Conversely, the residual stream is implemented as a fully convolutional encoder that produces a dense spatial score map. Unlike ViT tokenization with explicit non-overlapping patches, the residual stream defines its local instances by the network’s cumulative downsampling stride. Specifically, the residual encoder stacks three $3\times3$ convolutional blocks, each with stride 2 and padding 1, resulting in an overall output stride of $2^3=8$. Therefore, for an input of $224\times224$, the feature map resolution becomes $112\times112 \rightarrow 56\times56 \rightarrow 28\times28$ (i.e., $H/8 \times W/8$ when (H,W) are multiples of 8). Each spatial location on this map corresponds to an input sampling step (``effective stride'') of 8 pixels. Importantly, the receptive field of each feature location is larger than $8\times8$: with three $3\times3$ strided convolutions, the receptive field size is approximately $15\times15$ pixels in the input (BatchNorm/ReLU do not change it). A subsequent $1\times1$ convolutional prediction head collapses the channel dimension and produces the residual anomaly score map $\mathbf{S}^{\text{res}}\in\mathbb{R}^{H/8 \times W/8}$, where each score evaluates local residual artifacts within its receptive field.
+
+To unify these multi-granularity local evaluations into a cohesive decision, we devise a soft peak-focusing mechanism. Let $\mathcal{S} = \{s_i\}_{i=1}^N$ denote the set of local anomaly scores extracted from either stream, where $s_i$ represents the score of the $i$-th instance (patch or feature point) and $N$ is the total number of instances. The aggregated global score $Z$ is computed as Eq.~(\ref{eq:smooth_approximation}). This formulation acts as an approximation of the max operator. Crucially, it ensures that the gradient flow is dominated by the patches with the highest artifact scores (the ``peaks''), guiding the model to focus on the most discriminative regions. This aggregation strategy effectively decouples the global decision from the specific spatial resolution of the feature maps, enabling the flexible integration of the $14 \times 14$ based semantic tokens and the $8 \times 8$ based noise patterns.
+
+\begin{figure}
+\caption{
+\textbf{Illustration of visual examples in CommGen15.} The dataset includes high-fidelity images and video frames from 15 leading commercial platforms, exhibiting diverse semantic content and visual styles.
+}
+\end{figure}
+
+\begin{table*}[t]
+  \centering
+  \caption{
+  \textbf{Detailed Statistics of CommGen15.} We collect data from 15 commercial models. \textbf{Count} denotes the number of images or extracted video frames (with source video count in parentheses). URLs are available as of May 16, 2026, except for Sora, whose web and app services were discontinued on April 26, 2026.
+}
+  \label{tab:CommGen15_dataset_statistics}
+
+  \resizebox{\textwidth}{!}{
+
+    \begin{tabular}{@{}l l c l l l@{}}
+      \toprule
+
+      \textbf{Type} & \textbf{Platform Name} & \textbf{Count} & \textbf{Original Format} & \textbf{Platform Link} & \textbf{Data Source} \\
+      \midrule
+
+      \multirow{9}{*}{\rotatebox{90}{Image}} & ChatGPT & 355 & PNG, JPEG & \url{https://chatgpt.com/images} & \url{https://prompthero.com/chatgpt-image-prompts} \\
+      & Flux & 2106 & PNG, JPG & \url{https://bfl.ai/models} & \url{https://prompthero.com/flux-prompts} \\
+      & Google Imagen & 1942 & PNG, JPG & \url{https://deepmind.google/models/imagen/} & \url{https://prompthero.com/search?model=Google+Imagen} \\
+      & Ideogram & 1120 & PNG & \url{https://ideogram.ai/} & \url{https://prompthero.com/Ideogram-prompts} \\
+      & Lexica & 9525 & WEBP & \url{https://lexica.art/} & \url{https://lexica.art/} \\
+      & Midjourney & 1106 & PNG & \url{https://www.midjourney.com/} & \url{https://prompthero.com/midjourney-prompts} \\
+      & Nano Banana & 388 & JPG, PNG & \url{https://gemini.google.com/app} & \url{https://prompthero.com/nano-banana-prompts} \\
+      & Sora & 1275 & PNG & -- & \url{https://prompthero.com/sora-prompts} \\
+      & Stable Diffusion & 1655 & PNG, JPG & \url{https://stability.ai/stable-image} & \url{https://prompthero.com/stable-diffusion-prompts} \\
+      \midrule
+      \multirow{6}{*}{\rotatebox{90}{Video}} & Akool & 2615 (358) & MP4 & \url{https://akool.com/zh-cn} & \url{https://akool.com/zh-cn/community} \\
+      & Doubao & 2187 (729) & MP4 & \url{https://www.doubao.com/chat/} & \url{https://www.volcengine.com/} \\
+      & Hailuo & 3776 (1390) & MP4 & \url{https://hailuoai.com/} & \url{https://prompthero.com/hailuo-prompts} \\
+      & Hunyuan & 240 (49) & MP4 & \url{https://hunyuan.tencent.com/} & \url{https://prompthero.com/hunyuan-prompts} \\
+      & Kling & 3932 (2184) & MP4 & \url{https://klingai.com/} & \url{https://prompthero.com/kling-prompts} \\
+      & Veo & 1172 (420) & MP4 & \url{https://deepmind.google/models/veo/} & \url{https://prompthero.com/veo-prompts} \\
+      \bottomrule
+    \end{tabular}
+  }
+\end{table*}
+
+\section{Details of CommGen15}
+\label{Appendix_sec:Details_of_CommGen15}
+
+To address the limitations of existing benchmarks in capturing the complexity of modern proprietary generators, we introduce the \textbf{CommGen15} benchmark. Figure~\ref{fig:Illustration_examples_CommGen15} presents representative examples.
+
+\textbf{Dataset Composition.}
+CommGen15 spans two modalities—\emph{images} and \emph{videos}—generated by 15 diverse commercial models (9 for images and 6 for videos). The raw data formats include \texttt{PNG}, \texttt{JPG}, \texttt{JPEG}, \texttt{WEBP}, and \texttt{MP4}.
+In total, the dataset comprises \textbf{33394} generated samples, consisting of 19472 synthetic images and 13922 extracted video frames. To construct a balanced benchmark, we sourced an equivalent number of \textbf{33394} authentic images from the MS COCO dataset, resulting in a grand total of \textbf{66788} samples. Detailed statistics are summarized in Table~\ref{tab:CommGen15_dataset_statistics}.
+
+\textbf{Standardization Pipeline.} To mitigate confounding factors arising from heterogeneous resolutions and compression artifacts, we implement a unified preprocessing pipeline. For video platforms, we apply a fixed-interval frame sampling strategy to ensure temporal diversity: \textit{Hunyuan} is sampled at a rate of 1 frame per 30 frames, while all other platforms are sampled at 1 frame per 60 frames. All raw images and extracted frames are center-cropped to $320 \times 320$ pixels and stored in lossless \texttt{PNG} format. This standardization compels detectors to focus on intrinsic generative artifacts rather than superficial cues such as aspect ratios or codec signatures.
+
+\subsection{Image Platforms}
+\label{Appendix_subsec:Image_Platforms}
+
+\textbf{ChatGPT (GPT-4o; OpenAI).}
+Image generation and editing in ChatGPT are powered by \textit{GPT-4o}, supporting text-to-image synthesis, iterative refinement conditioned on conversational context, and image-based editing (including localized modifications and inpainting). Outputs are provided in \texttt{PNG/JPEG}, with typical resolutions of $1024 \times 1024$, $1792 \times 1024$, and $1024 \times 1792$.
+
+\textbf{Flux (FLUX.1 / FLUX.1.1; Black Forest Labs).}
+Flux corresponds to the FLUX model family, including \textit{FLUX.1 [Pro/Dev/Schnell]} and \textit{FLUX.1.1 [Pro/Ultra]}. The primary interface is text prompting, while certain versions/APIs additionally support image-conditioned controls (e.g., image-to-image, inpainting/outpainting, and multi-reference constraints). Outputs are in \texttt{PNG/JPG}, with common resolutions spanning diverse aspect ratios and pixel scales such as $1024 \times 1024$, $1344 \times 768$, and $2048 \times 2048$.
+
+\textbf{Google Imagen (Imagen 4; Google DeepMind).}
+Google Imagen employs \textit{Imagen 4} for text-to-image generation, covering both photorealistic and artistic styles. Outputs are in \texttt{PNG/JPG}, with resolutions up to the 2K scale.
+
+\textbf{Ideogram (Ideogram-v3-quality / Ideogram v2 Turbo / Ideogram v2).}
+Ideogram is a text-to-image platform specialized for high-fidelity text rendering and layout-centric visual generation, making it suitable for design scenarios with explicit textual and compositional constraints. CommGen15 includes \textit{ideogram-v3-quality}, \textit{Ideogram v2 Turbo}, and \textit{Ideogram v2}. Outputs are primarily \texttt{PNG}, with typical resolutions of $736 \times 1312$, $1104 \times 1968$, and $1024 \times 1024$.
+
+\textbf{Lexica (Aperture Max).}
+Lexica is a Stable Diffusion ecosystem platform combining generation and retrieval, supporting prompt-based synthesis (including negative prompts) and a searchable gallery to encourage stylistic diversity. The CommGen15 Lexica subset is generated by \textit{Aperture Max}. Outputs are predominantly \texttt{WEBP} at $1664 \times 2496$.
+
+\textbf{Midjourney.}
+Midjourney is a text-to-image platform that supports parameterized control over aspect ratio and style strength, and optionally leverages reference images in certain workflows. Outputs are \texttt{PNG}; typical base generations are around $1024 \times 1024$, with support for alternative aspect ratios and higher-resolution upscales (e.g., $2048 \times 2048$ or above depending on mode and configuration).
+
+\textbf{Nano Banana (Nano Banana (Pro); Google Gemini).}
+Nano Banana is an image generation and editing model family in the Gemini ecosystem, comprising \textit{Nano Banana} and \textit{Nano Banana Pro}. It supports instruction-driven synthesis and context-aware editing conditioned on input images. Outputs are provided in \texttt{PNG/JPG}, with typical resolutions ranging from $1024 \times 1024$ to $4096 \times 4096$, including commonly used settings such as $800 \times 1280$ and $2048 \times 2048$.
+
+\textbf{Sora (Sora v1; OpenAI).}
+Sora is primarily a video generation system, and also supports text-to-image and reference-conditioned image generation; the image samples in CommGen15 mainly correspond to \textit{Sora v1}. Outputs are in \texttt{PNG}, with a typical resolution of $1024 \times 1536$.
+
+\textbf{Stable Diffusion (Stable Diffusion 1.5; Stability AI).}
+Stable Diffusion is an open-source diffusion model family; the CommGen15 image subset uses \textit{Stable Diffusion 1.5}. Outputs are in \texttt{JPG/PNG}, with a canonical base resolution of $512 \times 512$, and additional non-square outputs such as $512 \times 768$, $512 \times 760$, and $688 \times 1032$.
+
+\begin{table}[htbp]
+
+\centering
+\caption{
+    \textbf{Summary of existing datasets used in our experiments.}
+}
+\label{tab:dataset_summary}
+
+\resizebox{0.47\textwidth}{!}{
+\begin{tabular}{c|ccc}
+\toprule
+\textbf{Bench.} & \textbf{Models} & \textbf{Quantity} & \textbf{Resolution} \\
+
+\midrule
+
+\multirow{8}{*}{\rotatebox{90}{\textbf{GenImage}}} &
+Midjourney~\cite{midjourney_v1_62024}& 12000& 512$\times$512\\
+&SDv1.4~\cite{rombach2022high}&12000 & 512$\times$512\\
+&SDv1.5~\cite{rombach2022high}&16000 & 512$\times$512\\
+&ADM~\cite{dhariwal2021diffusion}& 12000&256$\times$256 \\
+&Glide~\cite{nichol2021glide}&12000 &256$\times$256 \\
+&Wukong~\cite{mindspore2022wukong}&12000 &512$\times$512 \\
+&VQDM~\cite{gu2022vector}& 12000& 256$\times$256 \\
+&BigGAN~\cite{brocklarge}&12000 &128$\times$128 \\
+
+\midrule
+
+\multirow{25}{*}{\rotatebox{90}{\textbf{AIGI}}} &
+ProGAN~\cite{progan_karras2018progressive} & 8000 & 256$\times$256 \\
+&R3GAN~\cite{R3GAN_huang2024gan}&9000 & 256$\times$256\\
+&StyleGAN3~\cite{StyleGAN3_karras2021alias}&9000 &512-1024 \\
+&StyleGAN-XL~\cite{sauer2022stylegan}&9000 & 1024$\times$1024\\
+&StyleSwin~\cite{zhang2022styleswin}&9000 & 1024$\times$1024\\
+&WFIR~\cite{WFIR_WestBergstrom2019WFR} & 2000 & 1024$\times$1024 \\
+&BlendFace~\cite{shiohara2023blendface}&9000 &256$\times$256 \\
+&E4S~\cite{liu2023fine}&9000 & 256$\times$256\\
+&FaceSwap~\cite{marek2020faceswap}& 9000& 256$\times$256\\
+&InSwap~\cite{wang2023inswap}&8900 & 256$\times$256\\
+&SimSwap~\cite{chen2020simswap}&9000 & 256$\times$256\\
+&FLUX1-dev~\cite{flux_blackforestlabs2024}&9000 & 1024$\times$1024\\
+&Midjourney-V6~\cite{midjourney_v1_62024} & 6000 & 2048$\times$2048 \\
+&Glide~\cite{nichol2021glide} & 9000 & 256$\times$256 \\
+&DALLE-3~\cite{OpenAI2024Dalle3} & 8000 & 1024$\times$1024 \\
+&Imagen3~\cite{imagen3_deepmind2024}&9000 & 1024$\times$1024\\
+&SD3~\cite{sd_3_esser2024scaling}&9000 & 1024$\times$1024\\
+&SDXL~\cite{sdxl_podellsdxl} & 9000 & 1024$\times$1024 \\
+&BLIP~\cite{li2022blip}&9000 &512$\times$512 \\
+&Infinite\_ID~\cite{wu2024infinite}&9000 & 1024$\times$1024\\
+&InstantID~\cite{wang2024instantid}&9000 & 1280$\times$1280\\
+&IP\_Adapter~\cite{ye2023ip}&9000 & 1024$\times$1024\\
+&PhotoMaker~\cite{li2024photomaker}&9000 & 1024$\times$1024\\
+&SocialRF~\cite{AIGI_li2025artificial} & 6000 & 448$\times$832 - 3840$\times$2160 \\
+&CommunityAI~\cite{AIGI_li2025artificial} & 12000 & 450$\times$656 - 1536 $\times$2688 \\
+
+\midrule
+
+\multirow{19}{*}{\rotatebox{90}{\textbf{UniversalFakeDetect}}} & ProGAN~\cite{progan_karras2018progressive}&8000 & 256$\times$256 \\
+& CycleGAN~\cite{zhu2017unpaired}&2642 &256$\times$256 \\
+&BigGAN~\cite{brocklarge}& 4000 &  256$\times$256\\
+&StyleGAN~\cite{karras2019style}&11982 & 256$\times$256 - 512$\times$384\\
+&GauGAN~\cite{park2019semantic}&10000 & 256$\times$256\\
+&StarGAN~\cite{choi2018stargan}&3998 & 256$\times$256\\
+&Deepfakes~\cite{rossler2019faceforensics++}&5405 & 256$\times$256 - 434$\times$438\\
+&SITD~\cite{chen2018learning}&360 & 4256$\times$2848 - 6030$\times$4032\\
+&SAN~\cite{dai2019second}& 438 & 228 $\times$ 256  1280$\times$1200\\
+&CRN~\cite{chen2017photographic}& 12764 & 512$\times$256\\
+&IMLE~\cite{li2019diverse}&12764 &512$\times$256 \\
+&Guided~\cite{nichol2021glide}& 2000& 256$\times$256\\
+&LDM (200 steps)~\cite{rombach2022high}& 2000& 256$\times$256\\
+&LDM (200 steps w/cfg)~\cite{rombach2022high}& 2000& 256$\times$256\\
+&LDM (100 steps)~\cite{rombach2022high}& 2000& 256$\times$256\\
+&Glide (100-27)~\cite{nichol2021glide}& 2000& 256$\times$256\\
+&Glide (50-27)~\cite{nichol2021glide}& 2000& 256$\times$256\\
+&Glide (100-10)~\cite{nichol2021glide}&2000 & 256$\times$256\\
+&Dalle~\cite{ramesh2021zero} & 2000 & 256$\times$256\\
+
+\bottomrule
+\end{tabular}}
+
+\end{table}
+
+\subsection{Video Platforms}
+
+\textbf{Akool.}
+Akool is a generative content platform supporting image-to-video generation and identity-centric editing capabilities (e.g., face swapping and digital-human workflows). Outputs are \texttt{MP4}, with typical resolutions including 720p and $1920 \times 1080$, and optional exports up to 4K depending on configuration.
+
+\textbf{Doubao (Volcengine).}
+Doubao-related video functionality is accessed via the Volcengine interface, using the Doubao-Seedance-1.0-pro model. Outputs are \texttt{MP4}, and the resolution varies with API configuration, commonly exported in high-definition profiles on the platform side.
+
+\textbf{Hailuo (MiniMax).}
+Hailuo supports text-to-video generation as well as reference-conditioned image-to-video synthesis. Outputs are \texttt{MP4}, typically at 720p with multiple aspect ratios, including $720 \times 1280$, $720 \times 944$, $720 \times 720$, and $720 \times 1248$.
+
+\textbf{Hunyuan (Tencent).}
+Hunyuan supports multimodal generation, including video synthesis. Outputs are \texttt{MP4}, with resolutions such as $512 \times 512$, $704 \times 1280$, and $960 \times 1280$, depending on the model and mode configuration.
+
+\textbf{Kling (v1.6).}
+Kling AI (v1.6) supports multimodally conditioned video generation and enhancement. Outputs are \texttt{MP4}, with typical resolutions including $1088 \times 1888$, $1440 \times 1440$, and $1920 \times 1080$.
+
+\textbf{Veo (Veo-2 / Veo-3; Google DeepMind).}
+The Veo series supports text- and reference-conditioned video generation. Outputs are \texttt{MP4}, with common resolutions including $1280 \times 720$ and $1920 \times 1080$.
+
+\begin{table*}[!ht]
+    \centering
+
+    \caption{
+    \textbf{Comparison with state-of-the-art methods on the proposed CommGen15 dataset.} All methods are evaluated by Acc and AP (\%). Following existing methods~\cite{DDA2025NIPS, Effort2025ICML}, we use SDv1.4 from GenImage~\cite{zhu2023genimage} as the training set.
+    }
+    \label{tab:CommGen15_Acc_AP}
+
+    \resizebox{\textwidth}{!}{
+        \begin{tabular}{@{}l l | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+            \toprule
+            \multirow{2}{*}{\textbf{Method}} & \multirow{2}{*}{\textbf{Ref}} & \multicolumn{2}{c}{\textbf{Akool}} & \multicolumn{2}{c}{\textbf{ChatGPT}} & \multicolumn{2}{c}{\textbf{Doubao}} & \multicolumn{2}{c}{\textbf{Flux}} & \multicolumn{2}{c}{\textbf{Google Imagen}} & \multicolumn{2}{c}{\textbf{Hailuo}} & \multicolumn{2}{c}{\textbf{Hunyuan}} & \multicolumn{2}{c}{\textbf{Ideogram}} \\
+            \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){13-14} \cmidrule(lr){15-16} \cmidrule(lr){17-18}
+            & & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP \\
+            \midrule
+            NPR     & CVPR 2024 & 51.3 & 79.3 & 40.3 & 35.9 & 51.6 & 77.3 & 44.0 & 36.7 & 42.3 & 36.2 & 48.4 & 60.5 & 47.5 & 60.7 & 40.9 & 34.6 \\
+            B-Free & CVPR 2025 & 75.0 & 90.5 & 66.1 & 81.6 & 65.2 & 81.7 & 79.2 & 92.0 & 78.9 & 91.2 & 83.5 & 93.8 & 74.0 & 93.3 & 83.3 & 93.3 \\
+            AIDE    & ICLR 2025 & 66.8 & \underline{97.8} & 67.2 & 97.1 & \underline{72.0} & \underline{98.9} & 73.4 & 98.3 & 71.4 & 98.1 & 65.6 & 97.6 & 68.1 & \underline{98.9} & 67.0 & 98.3 \\
+            Effort  & ICML 2025 & 64.0 & 92.1 & \underline{91.1} & \underline{98.0} & 66.1 & 91.1 & \underline{93.9} & \underline{98.7} & \underline{93.9} & \underline{98.4} & 69.9 & 95.0 & 66.7 & 95.6 & \underline{96.7} & 99.0 \\
+            DDA    & NeurIPS 2025 & \underline{80.9} & 97.0 & 67.9 & 89.2 & 59.3 & 90.7 & 88.2 & 98.3 & 87.1 & 98.0 & \underline{96.5} & \underline{99.6} & \underline{89.0} & \underline{98.9} & 93.4 & \underline{99.1} \\
+            \midrule
+            \textbf{Ours}  & \multicolumn{1}{c|}{--} & \textbf{98.8} & \textbf{99.9} & \textbf{98.2} & \textbf{99.5} & \textbf{98.3} & \textbf{100.0} & \textbf{98.6} & \textbf{99.5} & \textbf{98.0} & \textbf{99.1} & \textbf{98.8} & \textbf{99.9} & \textbf{100.0} & \textbf{100.0} & \textbf{98.4} & \textbf{99.5} \\
+            \bottomrule
+        \end{tabular}
+    }
+
+    \resizebox{\textwidth}{!}{
+        \begin{tabular}{@{}l l | c c | c c | c c | c c | c c | c c | c c | c c @{}}
+            \toprule
+            \multirow{2}{*}{\textbf{Method}} & \multirow{2}{*}{\textbf{Ref}} & \multicolumn{2}{c}{\textbf{Kling}} & \multicolumn{2}{c}{\textbf{Lexica}} & \multicolumn{2}{c}{\textbf{Midjourney}} & \multicolumn{2}{c}{\textbf{Nano Banana}} & \multicolumn{2}{c}{\textbf{Sora}} & \multicolumn{2}{c}{\textbf{Stable Diffusion}} & \multicolumn{2}{c}{\textbf{Veo}} & \multicolumn{2}{c}{\textbf{Mean}} \\
+            \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){13-14} \cmidrule(lr){15-16} \cmidrule(lr){17-18}
+            & & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP & Acc & AP \\
+            \midrule
+            NPR     & CVPR 2024 & 48.4 & 55.0 & 33.3 & 35.9 & 39.6 & 36.1 & 44.9 & 47.9 & 10.9 & 30.9 & 41.0 & 36.2 & 50.3 & 69.2 & 42.3 & 48.8 \\
+            B-Free & CVPR 2025 & 68.3 & 83.0 & 96.2 & 99.3 & 79.3 & 91.1 & 62.4 & 77.7 & 67.6 & 83.2 & 83.6 & 93.4 & 76.6 & 90.1 & 75.9 & 89.0 \\
+            AIDE    & ICLR 2025 & 65.1 & 97.7 & 76.7 & 98.9 & 67.0 & 97.2 & 66.1 & \textbf{97.5} & 72.0 & \underline{98.1} & 66.8 & 97.1 & 65.7 & 96.7 & 68.7 & \underline{97.9} \\
+            Effort  & ICML 2025 & 72.4 & 94.7 & 95.7 & 99.3 & \underline{96.3} & \textbf{99.4} & \underline{87.1} & \underline{96.3} & \underline{89.9} & 98.0 & 87.0 & 97.7 & 64.4 & 93.4 & 82.3 & 96.4 \\
+            DDA    & NeurIPS 2025 & \underline{86.1} & \underline{97.9} & \textbf{99.0} & \textbf{100.0} & 83.6 & 96.4 & 79.0 & 94.0 & 85.2 & 97.3 & \underline{95.7} & \underline{99.5} & \underline{92.8} & \underline{98.8} & \underline{85.6} & 97.0 \\
+            \midrule
+            \textbf{Ours}  & \multicolumn{1}{c|}{--} & \textbf{99.2} & \textbf{99.9} & \underline{97.2} & \underline{99.6} & \textbf{96.8} & \underline{98.7} & \textbf{88.0} & 90.3 & \textbf{99.8} & \textbf{99.9} & \textbf{98.6} & \textbf{99.6} & \textbf{99.2} & \textbf{100.0} & \textbf{97.9} & \textbf{99.0} \\
+            \bottomrule
+        \end{tabular}
+    }
+\end{table*}
+
+\begin{table*}[t]
+    \centering
+
+    \caption{
+    \textbf{Comparison with state-of-the-art methods on the UniversalFakeDetect dataset.} All methods are evaluated by Acc (\%). We follow ForenSynths~\cite{CNNDet2020CVPR} and use the ProGAN-generated images from four categories, namely \textit{car, cat, chair}, and \textit{horse} as the training set while others as the testing sets.
+    }
+    \label{tab:UniversalFakeDetect_Acc}
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{@{}l | *{6}{c} | c | *{2}{c} | *{2}{c} | c | *{3}{c} | *{3}{c} | c | c @{}}
+        \toprule
+
+        \multirow{2}{*}{\textbf{Method}} & \multicolumn{6}{c|}{\textbf{GAN}} & \multirow{2}{*}{\textbf{\thead{Deep \\ fakes}}} & \multicolumn{2}{c|}{\textbf{Low level}} & \multicolumn{2}{c|}{\textbf{Perc. loss}} & \multirow{2}{*}{\textbf{Guided}} & \multicolumn{3}{c|}{\textbf{LDM}} & \multicolumn{3}{c|}{\textbf{Glide}} & \multirow{2}{*}{\textbf{Dalle}} & \multirow{2}{*}{\textbf{mAcc}} \\
+
+        \cmidrule(lr){2-7} \cmidrule(lr){9-10} \cmidrule(lr){11-12} \cmidrule(lr){14-16} \cmidrule(lr){17-19}
+        & \textbf{\thead{Pro- \\ GAN}} & \textbf{\thead{Cycle- \\ GAN}} & \textbf{\thead{Big- \\ GAN}} & \textbf{\thead{Style- \\ GAN}} & \textbf{\thead{Gau- \\ GAN}} & \textbf{\thead{Star- \\ GAN}} & & \textbf{SITD} & \textbf{SAN} & \textbf{CRN} & \textbf{IMLE} & & \textbf{\thead{200 \\ steps}} & \textbf{\thead{200 \\ w/cfg}} & \textbf{\thead{100 \\ steps}} & \textbf{\thead{100 \\ 27}} & \textbf{\thead{50 \\ 27}} & \textbf{\thead{100 \\ 10}} & & \\
+        \midrule
+        CNNDet  & \textbf{100.0} & 85.2 & 70.2 & 85.7 & 79.0 & 91.7 & 53.5 & 66.7 & 48.7 & 86.3 & 86.3 & 60.1 & 54.0 & 55.0 & 54.1 & 60.8 & 63.8 & 65.7 & 55.6 & 69.6 \\
+        UnivFD   & \textbf{100.0} & \underline{98.5} & \underline{94.5} & 82.0 & \textbf{99.5} & 97.0 & 66.6 & 63.0 & 57.5 & 59.5 & 72.0 & 70.0 & 94.2 & 73.8 & 94.4 & 79.1 & 79.9 & 78.1 & 86.8 & 81.4 \\
+        LGrad   & \underline{99.8} & 85.4 & 82.9 & 94.8 & 72.5 & 99.6 & 58.0 & 62.5 & 50.0 & 50.7 & 50.8 & 77.5 & 94.2 & 95.9 & 94.8 & 87.4 & 90.7 & 89.6 & 88.4 & 80.3 \\
+        FreqNet & 97.9 & 95.8 & 90.5 & \underline{97.6} & 90.2 & 93.4 & \textbf{97.4} & \underline{88.9} & 59.0 & 71.9 & 67.4 & 86.7 & 84.6 & \textbf{99.6} & 65.6 & 85.7 & \underline{97.4} & 88.2 & 59.1 & 85.1 \\
+        NPR     & \underline{99.8} & 95.0 & 87.6 & 96.2 & 86.6 & \underline{99.8} & 76.9 & 66.9 & \textbf{98.6} & 50.0 & 50.0 & 84.6 & \underline{97.7} & 98.0 & \underline{98.2} & 96.3 & 97.2 & \underline{97.4} & 87.2 & 87.6 \\
+        DDA    & 84.7 & 61.3 & 76.3 & 72.7 & 88.1 & 61.6 & 73.5 & 83.3 & 92.7 & 72.7 & 80.7 & 87.2 & 76.6 & 77.7 & 76.0 & 70.6 & 70.3 & 74.7 & 56.1 & 75.6 \\
+        AIDE    & \textbf{100.0} & \underline{98.5} & 84.0 & \textbf{99.6} & 73.2 & \textbf{99.9} & 54.0 & 69.4 & 70.8 & 60.8 & 60.9 & \textbf{88.6} & \textbf{98.2} & 97.4 & \textbf{98.4} & \textbf{98.1} & \textbf{98.4} & \textbf{97.8} & \textbf{97.5} & 86.6 \\
+        B-Free & 95.5 & 74.5 & 91.5 & 81.3 & 96.6 & 84.8 & 75.2 & \textbf{98.9} & \underline{95.9} & \textbf{91.7} & \textbf{90.5} & 81.9 & 93.8 & 94.0 & 93.9 & 84.3 & 85.8 & 87.3 & 91.7 & \underline{88.9} \\
+        \midrule
+        \textbf{Ours} & 97.3 & \textbf{99.1} & \textbf{96.7} & 77.2 & \underline{98.6} & 90.7 & \underline{77.2} & 54.4 & 91.1 & \underline{88.1} & \underline{88.4} & \underline{87.5} & 92.7 & \underline{98.1} & 97.6 & \underline{97.0} & 96.7 & 97.0 & \underline{97.0} & \textbf{90.6} \\
+        \bottomrule
+    \end{tabular}
+    }
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{
+
+\textbf{Impact of varied patch sizes on GenImage (Acc, \%).}
+}
+\label{tab:patch_size_analysis}
+
+\resizebox{\columnwidth}{!}{
+    \begin{tabular}{@{} c c c | c c c c c c c c c @{}}
+        \toprule
+
+        \raisebox{1.6em}{Patch Size} &
+        \raisebox{1.6em}{Grid} &
+        \raisebox{1.6em}{Token} &
+
+        \rotatebox{70}{Midjourney} &
+        \rotatebox{70}{SDv1.4} &
+        \rotatebox{70}{SDv1.5} &
+        \rotatebox{70}{ADM} &
+        \rotatebox{70}{Glide} &
+        \rotatebox{70}{Wukong} &
+        \rotatebox{70}{VQDM} &
+        \rotatebox{70}{BigGAN} &
+        \rotatebox{70}{Mean} \\
+        \midrule
+
+        14$\times$14 & 16$\times$16 & 256 & 100.0 & 100.0 & 100.0 & 100.0 & 100.0  & 100.0 & 100.0 & 86.7 & \textbf{98.3} \\
+        28$\times$28 & 8$\times$8   & 64  & 96.6  & 99.6  & 99.7  & 88.3  & 99.2  & 99.5  & 98.0  & 89.8 & 96.3 \\
+        56$\times$56 & 4$\times$4   & 16  & 93.6  & 99.4  & 99.4  & 82.9  & 98.6  & 99.0  & 96.5  & 91.1 & 95.0 \\
+        112$\times$112 & 2$\times$2 & 4   & 89.7  & 99.5  & 99.5  & 77.0  & 98.1  & 98.9  & 94.5  & 79.4 & 92.1 \\
+
+        \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{
+\textbf{Impact of different \(\tau\) values on GenImage (Acc, \%).}
+}
+\label{tab:tau_acc_comparison}
+\resizebox{\columnwidth}{!}{
+    \begin{tabular}{@{} l| rrrrrrrrr @{}}
+        \toprule
+        \raisebox{1.6em}{\(\tau\)} &
+        \rotatebox{70}{Midjourney} &
+        \rotatebox{70}{SDv1.4} &
+        \rotatebox{70}{SDv1.5} &
+        \rotatebox{70}{ADM} &
+        \rotatebox{70}{Glide} &
+        \rotatebox{70}{Wukong} &
+        \rotatebox{70}{VQDM} &
+        \rotatebox{70}{BigGAN} &
+        \rotatebox{70}{Mean} \\
+        \midrule
+
+        0.25 & 91.5 & 99.3 & 99.4 & 83.3 & 98.6 & 99.2 & 97.5 & 91.6 & 95.1 \\
+        0.50 & 100.0& 100.0& 100.0& 100.0& 100.0 & 100.0& 100.0& 86.7 & \textbf{98.3} \\
+        1.00 & 96.2 & 99.5 & 99.5 & 89.5 & 99.2 & 99.4 & 98.3 & 89.8 & 96.4 \\
+
+        \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\section{Experimental Setup and Details}
+\label{Appendix_sec:Experimental_Setup_and_Details}
+
+\subsection{Datasets}
+\label{Appendix_subsec:Datasets}
+
+\textbf{Training Datasets.}
+For the detector trained on images generated by ProGAN~\cite{progan_karras2018progressive}, we use the training split released by ForenSynths~\cite{CNNDet2020CVPR}. The dataset includes ProGAN-generated images from four categories, namely \textit{car, cat, chair}, and \textit{horse}, together with real images sampled from LSUN~\cite{yu2015lsun}. In total, 144,000 images are used for training. For the detector trained on images generated by SDv1.4, we adopt the training set from GenImage~\cite{zhu2023genimage}. This dataset contains 324,000 images with a resolution of $512 \times 512$, where the real images are sourced from ImageNet~\cite{deng2009imagenet}.
+
+\textbf{Evaluation Benchmarks.}
+We evaluate generalization across three established benchmarks—\textbf{GenImage}~\cite{zhu2023genimage}, \textbf{AIGI}~\cite{AIGI_li2025artificial}, and \textbf{UniversalFakeDetect}~\cite{UnivFD2023CVPR}—in addition to our proposed \textbf{CommGen15}. Table~\ref{tab:dataset_summary} summarizes the statistics of the existing benchmarks used in this paper.
+
+\section{More Experimental Results}
+\label{Appendix_sec:More_Experimental_Results}
+
+\subsection{Expanded Generalization Analysis}
+\label{Appendix_subsec:Expanded_Generalization_Analysis}
+
+  This reinforces our method's generalizability across both GAN-based and Diffusion-based architectures.
+
+\subsection{Hyperparameter Sensitivity Analysis}
+\label{Appendix_subsec:hyperparam_analysis}
+
+We investigate the impact of key hyperparameters to validate our design choices. Specifically, we analyze the patch resolution for the RGB stream and the smoothing temperature $\tau$ for the peak aggregation.
+
+\textbf{Impact of Patch Resolution ($p$).}
+To determine the optimal spatial configuration, we varied the patch size $p$ from $14$ to $112$. Given the input resolution of $224 \times 224$, a smaller patch size yields a denser feature grid (e.g., $p=14$ results in $16 \times 16$ tokens).
+As shown in Table~\ref{tab:patch_size_analysis}, there is a clear inverse correlation between patch size and detection accuracy. The standard $14 \times 14$ setting achieves the best performance (98.3\%), while increasing $p$ to 112 degrades accuracy to 92.1\%. This confirms that a fine-grained grid is essential for capturing localized forgery traces, validating our choice of the $14 \times 14$ configuration.
+
+\textbf{Impact of Smoothing Parameter ($\tau$).}
+The temperature $\tau$ in Eq.~\ref{eq:smooth_approximation} controls the sharpness of the peak aggregation. Table~\ref{tab:tau_acc_comparison} reports the results across different $\tau$ values. We observe that setting $\tau=0.25$ approximates the max operator too aggressively, making the model sensitive to local noise (95.1\% Acc). Conversely, a large $\tau=1.00$ overly smooths the aggregation, causing subtle artifacts to be submerged by the background (96.4\% Acc). The model achieves optimal performance at $\tau=0.5$ (98.3\% Acc), striking the best balance between highlighting salient anomalies and maintaining gradients.
+
+\begin{figure}
+\caption{
+\textbf{Visualization of Robustness Perturbations.} We apply 12 types of common corruptions to the CommGen15 dataset to evaluate detector stability. Shown here are clean samples alongside their perturbed counterparts.
+}
+\end{figure}
+
+\subsection{Robustness Analysis}
+\label{Appendix_subsec:robustness_Analysis}
+
+     The definitions and parameter settings of each perturbation are detailed:
+\textbf{Brightness \& Contrast \& Gamma:} Scaling factors $[0.95, 0.90, 1.05, 1.10, 1.15]$.
+
+\textbf{Motion Blur:} Kernel lengths $[3 \dots 11]$ with random angles.
+
+\textbf{Resizing (Pixelate \& Rescale):} Downsampling ratios $[0.98 \dots 0.90]$ and $[0.90 \dots 0.65]$. Simulates resolution reduction and upscaling artifacts.
+
+\begin{figure}
+\caption{
+\textbf{Robustness on CommGen15 under common image perturbations.} We train our detector on SDv1.4 and report its Acc on CommGen15 under 12 families of test-time perturbations with increasing severity. ``Clean'' denotes evaluation on the unperturbed inputs. For each perturbation, we sweep five severity levels following the parameter settings described in Sec.~\ref{Appendix_subsec:robustness_Analysis} (e.g., scaling factors for brightness/contrast/saturation and gamma, blur radius or standard deviation for defocus/gaussian blur, kernel length for motion blur, hue offsets in HSV space, replacement ratio for impulse noise, downsampling ratios for pixelation/rescaling, and rotation magnitudes with center cropping). Overall, the Acc curves remain largely stable as the perturbation strength increases, indicating strong robustness to typical capture degradations and mild post-processing.}
+\end{figure}
+
+\subsection{Visualization of PGCM}
+
+\textbf{Observation.} A consistent behavioral divergence is observed: \textbf{Real Images:} The model's attention (and selected peak patches) aligns with \textit{semantic foregrounds} (e.g., Horse, objects), which contain the most complex natural high-frequency statistics.
+
+\begin{figure}
+\caption{
+\textbf{Visualization of PGC (Part 1/2).} We visualize the selected ``peak patches" (red boxes) and decision heatmaps. Note the consistent shift: Real images trigger responses on the semantic foreground, while generated images (across diverse platforms like Akool, ChatGPT, Flux) trigger responses in the background/peripheral regions.
+}
+\end{figure}
+
+\section{Limitations and Future Work}
+\label{Appendixsec:Limitation_and_Future_Work}
+
+The core contribution of this work is the PGC framework, which effectively addresses the critical challenge where subtle forgery traces are masked by high-fidelity content. Through extensive experiments on our proposed CommGen15 benchmark and standard datasets, PGC has demonstrated superior generalization and robustness against commercial model forgeries compared to existing state-of-the-art methods.
+However, a potential limitation of our current framework lies in its binary training objective, which unifies all diverse forgery types into a single ``Fake" category. While this approach simplifies the decision boundary, it may inadvertently overlook the fine-grained artifact fingerprints specific to different generative architectures, potentially underutilizing the unique spectral or statistical discrepancies inherent to specific synthesis methods.
+
+In the future, we plan to extend the ``peak-guided" philosophy from the spatial domain to the temporal domain. Given that video generation models (e.g., Sora, Veo) are rapidly emerging, we aim to design a temporal PGC module that identifies ``peak flickering" or localized motion inconsistencies across frames, thereby addressing the growing threat of AI-generated videos. Furthermore, we hope our strategy of explicitly isolating local anomalies can inspire applications in broader fields, such as medical image anomaly detection and face anti-spoofing.

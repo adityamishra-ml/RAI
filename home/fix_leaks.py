@@ -771,10 +771,10 @@ def write_summary(path: str, sums: list, args):
 
 def main():
     ap = argparse.ArgumentParser(description="Remove compute leaks from input.tex (fixer LLM + checker LLM loop).")
-    ap.add_argument("--dataset", required=True, help="root with <paper>/input.tex")
-    ap.add_argument("--out-dataset", default=, help="edited copy (default: <dataset>-leakfixed)")
+    ap.add_argument("--dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex", help="root with <paper>/input.tex")
+    ap.add_argument("--out-dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex-fixed", help="edited copy (default: <dataset>-leakfixed)")
     ap.add_argument("--in-place", action="store_true", help="edit --dataset itself (originals kept in leakfix/)")
-    ap.add_argument("--report", default=None, help="check_leaks.py report: seeds round 1 of each paper")
+    ap.add_argument("--report", default="/home/aditya.m11/tcs/p1_rai/code/leaks.txt", help="check_leaks.py report: seeds round 1 of each paper")
     ap.add_argument("--papers", nargs="*", help="only these paper ids")
     ap.add_argument("--only-reported", action="store_true", help="only papers the report lists with leaks")
     ap.add_argument("--fixer", default="gpt-5.6-sol")

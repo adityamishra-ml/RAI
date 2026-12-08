@@ -1,0 +1,669 @@
+% paper_id: 2410.07173
+% compute information is masked as [REDACTED]
+\title{Better Language Models Exhibit Higher Visual Alignment}
+
+\begin{abstract}
+
+ We present a systematic evaluation of this question by incorporating frozen representations of various language models into a discriminative vision-language framework and measuring zero-shot generalization to novel concepts. We find that decoder-based models exhibit stronger visual alignment than encoders, even when controlling for model and dataset size.
+
+Leveraging these insights, we propose \textit{ShareLock}\@\xspace, a lightweight method for fusing frozen vision and language backbones.
+With just 563k image-caption pairs and under [REDACTED] of training, it reaches 51\% accuracy on ImageNet.
+\end{abstract}
+
+\section{Introduction} \label{sec:introduction}
+
+Large Language Models (LLMs) are solely pretrained on unimodal textual data, yet are increasingly incorporated into systems that perceive and interact with the natural world \citep{Ahn2022DoAI, driess_palme_2023, wayve_lingo_2023}.
+
+Do these models merely regurgitate visually relevant factual knowledge from their training corpus, or do they form internal representations that correspond to real-world phenomena?
+Despite their successful integration into large-scale Vision-Language Models (VLMs), judging the visual capabilities already inherent to LLMs is difficult.
+This stems not only from differences in training recipes and proprietary data, but especially from fine-tuning with \textit{paired} image–text data, which blends with the visual knowledge already embedded in text-only models.
+
+To this end, we assess visual alignment—the degree to which language model representations structurally and semantically correspond to those of vision models—through the task of zero-shot open-vocabulary image classification, as popularized by CLIP~\citep{radford_learning_2021}.
+This involves learning a projection of language embeddings into the vision manifold and selecting the label whose representation is most similar to a given image.
+
+For example, \citet{xu2023metaclip} find significant conceptual overlap between CLIP's training and evaluation datasets.
+
+ In particular, features from modern generative LLMs outperform classic encoder-based embeddings such as BERT \citep{devlin-bert-2019}.
+This advantage of decoder-based models persists when controlling for pretraining data and parameter count across architectures.
+
+Even off-the-shelf LLMs without embedding-specific fine-tuning exhibit strong visual representation abilities.
+
+ Despite using only a fraction of the data and learnable parameters, our method approaches the performance of fully optimized CLIP models trained on orders of magnitude more paired data. By capitalizing on the broad pretraining of modern LLMs, \textit{ShareLock}\@\xspace achieves remarkable cross-lingual zero-shot generalization to non-English languages, outperforming CLIP's performance of $1.4\%$ with $38.7\%$ for Chinese.
+Our results highlight the considerable extent to which language representations capture visual structure and semantics, enabling highly efficient alignment with vision embeddings using limited supervision and parameterization.
+
+\begin{itemize}
+    \item Our analysis highlights modern decoder-based LLMs as effective sources of visual knowledge, with semantically meaningful representations extractable from their internal states.
+    \item With \textit{ShareLock}\@\xspace, we incorporate frozen LLMs with high intrinsic visual alignment into a lightweight VLM, resulting in improved robustness and generalization on various classification, retrieval, multi-lingual understanding, and compositional reasoning tasks.
+\end{itemize}
+
+\begin{figure}
+\caption{
+    \textbf{Comparison of training modes.}
+    \textit{(Left)} Web-scale VLMs training lacks concept control, weakening generalization claims and resulting in erratic drops for rare categories.
+    \textit{(Center)} Our visual alignment probing protocol enforces strict concept separation to assess \emph{true} generalization.
+    \textit{(Right)} Our ShareLock method uses lightweight projections to align frozen unimodal models via CLIP-style contrastive learning and zero-shot evaluation.
+    }
+\end{figure}
+
+\section{Probing LLMs for Visual Alignment} \label{sec:methodology_sec}
+
+This section details our methodology for quantitatively assessing the visual alignment of language models. We introduce the zero-shot evaluation protocol, describe the architecture aligning frozen vision and language backbones, and summarize implementation details to ensure reproducibility.
+
+\subsection{Zero-Shot Generalization}
+
+We determine the visual aptitude of language models by drawing on traditional zero-shot learning methodology (cf. \citet{lampert_learning_2009}) and consider how their representations facilitate generalization to novel concepts.
+To rigorously assess \textit{true} generalization performance without concept leakage from supervision with arbitrary web-scraped image-captions pairs, we split image classification datasets into \emph{aligned} classes ${\mathbb{A}}$ (training stage) and \emph{unaligned} classes ${\mathbb{U}}$ (testing stage) with ${\mathbb{A}}\cap{\mathbb{U}}=\emptyset$ (see Figure \ref{fig:method-overview}, center).
+In the absence of image-specific captions, text-based class representations $\boldsymbol f(y_i)$ are used as supervision signals during training and for zero-shot transfer during inference.
+Crucially, this implies that the performance to discriminate novel concepts is contingent on the validity and cross-modal continuity of the class representations.
+Therefore, this setup allows us to assess the degree to which language models encode visual knowledge and semantics.
+
+\subsection{Shared Vision-Language-Locked Tuning}
+
+To map textual inputs into visual latent spaces, we draw inspiration from late-fusion architectures in CLIP-like models.
+Texts are first encoded using a language model $\phi_\text{txt}(\cdot)$ and subsequently projected into the $d$-dimensional latent space of the vision encoder $\phi_\text{img}(\cdot)$ via a learnable projection network $\textbf{p}_\text{txt}(\cdot)$.
+The latent representation for a given input image $\textbf{x}_i$ or caption $\textbf{t}_i$ is therefore computed by $\textbf{z}_\text{img}=\phi_\text{img}(\textbf{x}_i)\in\mathbb{R}^d$ and $\textbf{z}_\text{txt}=\textbf{p}_\text{txt}(\phi_\text{txt}(\textbf{t}_i))\in\mathbb{R}^d$, respectively.
+Their similarity $\text{sim}(\textbf{z}_\text{img}, \textbf{z}_\text{txt})$ is computed as the cosine similarity, given by the dot product of the normalized embeddings.
+
+During training, only the lightweight projection network $\textbf{p}_\text{txt}(\cdot)$ is optimized, while the pretrained vision and language backbones remain frozen. A contrastive loss encourages alignment by pulling textual representations closer to their corresponding image embeddings while pushing them away from non-matching ones, as in~\citep{radford_learning_2021}. For an image-text pair $i$ in a batch with $N$ items, it is given by
+\begin{equation}
+    \mathcal{L}(i) =
+    - \log\frac{\exp \big(\text{sim}(\textbf{z}^i_\text{m}, \textbf{z}^i_\text{n})/\tau \big)}{\sum^{N}_{j=1}\exp(\text{sim}(\textbf{z}^i_\text{m}, \textbf{z}^j_\text{n})/\tau)}, \label{eqn:loss}
+\end{equation}
+for both alternated modalities pairings $(m,n) \in \{(\mathrm{txt, img}), (\mathrm{img,txt}) \}$ and with $\tau$ being a fixed temperature parameter.
+Given a set of classes ${\mathbb{C}}$ and their corresponding textual class representations $\boldsymbol f(\cdot)$, the predicted class $\hat{c}$ for a sample $\textbf{x}_i$ is obtained via
+\begin{equation}
+\textstyle \hat{c} = \underset{c\in\mathcal{C}}{\operatorname{arg\,max}}\; \text{sim}( \textbf{z}_\text{img}, \textbf{p}_\text{txt}(\phi_\text{txt}(\boldsymbol f(c)))).
+\end{equation}
+
+\subsection{Experimental Setup} \label{sec:alignment_setup}
+
+\paragraph{Datasets.}
+
+For a comprehensive evaluation, we select four datasets: AWA2~\citep{xian_good_bad_ugly_2017}, CUB~\citep{Wah_CUB_200_2011}, FGVCAircraft~\citep{maji_FGVCAircraft_2013}, and ImageNet$^+$\@\xspace, spanning natural and human-made artifacts, coarse and fine-grained categories, and varying scales ($40 \leq |{\mathbb{A}}| \leq 1000$).
+ImageNet$^+$\@\xspace treats ImageNet-1k~\citep{imagenet} classes as aligned concepts and the 500 most populated ImageNet-21k classes as unaligned ones. For AWA2 and CUB, we use splits by \citet{xian_good_bad_ugly_2017} while randomly dividing aircraft types into 50 aligned and 20 unaligned classes.
+We report the average per-class classification accuracy on unaligned classes $c{\mathbb{A}}$ across the datasets as a measure of visual generalization ability facilitated by the language embeddings.
+
+Besides the class-name-based templates proposed by \citet{radford_learning_2021} (e.g., \texttt{"a photo of a <class>"}), we generate more comprehensive Wikipedia-style descriptions with an LLM and acquire human-curated information from Wikipedia to be used as class representations (details in \ref{apdx:class_representations}).
+
+\paragraph{Pretrained Unimodal Backbones.}
+Given its strong performance, broad pretraining regime, and popularity, the ViT-L/14 variant of the self-supervised DINOv2 model family \citep{oquab_dinov2_2023} is the default vision backbone. Global image embeddings are obtained through the \texttt{CLS} token.
+Language representations are extracted from encoder-based models through mean token pooling or directly via the \texttt{CLS} token if fine-tuned on sentence-level representation tasks.
+For decoder-based LLMs other than NV-Embed \citep{lee_nv-embed_2024}, features are extracted through last-token pooling (details in Appendix).
+Frozen vision and language model features are initially precomputed and stored for direct re-use in subsequent epochs.
+
+\paragraph{Training.}
+Given the data-constrained setting, we optimize a linear projection network using Adam~\citep{Kingma_Adam_2014} with a learning rate following a cosine schedule with a maximum value of $10^{-3}$. Gradient clipping to a global norm of $1$ and weight decay of $10^{-4}$ are applied. The loss of Eqn.~\ref{eqn:loss}  is applied with $\tau=0.07$, and models are trained until convergence on a randomly chosen validation split or for a maximum of $3.5$k steps with a batch size of $16{,}384$ and five different initialization seeds. Dropout~\citep{dropout} with $p=0.2$ is applied during training.
+
+\section{Language-driven Visual Generalization} \label{sec:preliminary_analyses}
+
+Utilizing the zero-shot evaluation methodology outlined, we investigate critical factors that promote the generalization of language representations to illuminate language models' visual capabilities.
+
+\paragraph{LLM representations encode visual knowledge.}
+The class-wise supervision and limited concept diversity of conventional image classification datasets can impede vision-language alignment but permit more sophisticated semantic class representations beyond simple template-based targets as typically used with CLIP-like models \citep{radford_learning_2021, clip_benchmark}.
+We thus examine how the nature and information content of different textual class representations\footnote[2]{Details about the characteristics and acquisition of these class representations are elaborated in Appendix \ref{apdx:class_representations}} impact generalization performance.
+The results are summarized in Table~\ref{tab:input_data}.
+As a naive language-free baseline, we also construct one-hot-encoded class representations. Unsurprisingly, the lack of semantic continuity connecting aligned and unaligned concepts results in a near-random generalization score of $4.5\%$ and demonstrates that generalization in the proposed evaluation protocol is fundamentally dependent on the semantic alignment of vision and language embeddings.
+
+\begin{table}[tb]
+
+\footnotesize
+\centering
+\setlength{\tabcolsep}{3mm}
+
+\caption{\textbf{Visual generalization scores of various language models.} We benchmark visual alignment of models for different class representations. Decoder-based language models outperform popular encoder-based architectures across all types of input data. Llama-3 8B (Instr.) is used for LLM generated Wikipedia articles.}
+\label{tab:input_data}
+\resizebox{0.8\linewidth}{!}{
+\begin{tabular}{clcccc}
+\toprule
+&& Class  & LLM   & original \\
+\textbf{} & \textbf{Language Model [\# Parameters]} & Names  & Wikip. & Wikip. \\
+\toprule
+\multirow{6}{*}{\rotatebox[origin=c]{90}{\textbf{Enc.}}} & {BERT-Large [336M]} \citep{devlin-bert-2019} & $14.2$ & $16.4$ & $24.0$ \\
+& {ModernBERT [395M]} \citep{nussbaum_modernbert-embed_2024} & $28.9$ & $23.9$ & $24.8$ \\
+& {all-roberta-v1 [355M]} \citep{Liu_roberta_2019} & $31.0$ & $34.5$ & $41.7$ \\
+& {SentenceT5-XL} [1B] \citep{ni_sentenceT5_2022} & $32.8$ & $36.1$ & $39.6$ \\
+& {SentenceT5-XXL [5B]} \citep{ni_sentenceT5_2022} & $36.6$  & $39.1$ & $42.8$ \\
+& {Flan-UL2 [10B]} \citep{tay_flan_ul2_2024} &    $37.9$ &                 $41.0$ &              \underline{$44.0$} \\
+
+\midrule
+\multirow{3}{*}{\rotatebox[origin=c]{90}{\textbf{Dec.}}}
+& {NV-Embed-v2 [8B]} \citep{lee_nv-embed_2024} & $39.4$  & $42.1$ & $43.6$ \\
+& {Llama-3 [8B]} \citep{dubey2024llama} &    \underline{$39.8$} &                \underline{$43.9$} &              \boldmath$44.5$  \\
+& {Gemma-2 [9B]} \citep{team2024gemma} &  \boldmath$42.8$ & \boldmath$45.0$ &   \boldmath$44.5$ \\
+\bottomrule
+\end{tabular}
+
+}
+\end{table}
+
+We find that the addition of auxiliary information, such as Wikipedia articles, results in improved performance for most language models, reflecting insights from previous studies \citep{pratt_what_2023, menon_visual_2022, yang_language_2023, saha_improved_2024}.
+We also find that LLM-generated articles describing a class in the style of Wikipedia (``LLM Wikip.'' in Table~\ref{tab:input_data}) can provide strong targets during multi-modal alignment, achieving the best overall performance of $45.0\%$.
+Interestingly, relying on strictly human-curated data in the form of actual Wikipedia articles tends only to provide marginal benefits, for example, from $43.9\% \rightarrow 44.5\%$ and $42.1\% \rightarrow 43.6\%$ for Llama-3 and NV-Embed.
+Thus, LLMs can effectively absorb and interpolate substantial amounts of factual information from their training data, positioning them as valuable sources of visually relevant knowledge.
+
+\paragraph{Decoders excel in visual concept representation.}
+A new insight resulting from our analysis is the competitiveness of decoder-based language models in representing visual concepts. Compared to language encoders commonly used in vision tasks, we find that representing inputs with decoders can result in higher performance, mirroring a recently emerging trend in the language domain~\citep{lee_nv-embed_2024, springer2024repetition}.
+However, results in Table~\ref{tab:input_data} confound factors such as model and dataset size with the different pretraining tasks. To isolate the impact of architecture, we conducted controlled comparisons with the Ettin model family~\citep{weller_ettin_2025} that only varies attention patterns and training objectives while unifying data and parameter count for encoder- and decoder-based models. Figure~\ref{fig:enc_vs_dec} reveals that decoders outperform encoders by an average of $2.7$ percentage points across model sizes, suggesting that autoregressive next-token prediction gives rise to more vision-aligned representations compared to masked language modeling in encoder models. Beyond this intrinsic advantage, decoder models are often pretrained on larger-scale data and comprise more parameters, leading to more capable models in addition to architectural benefits. For instance, Gemma-2 9B achieves the highest score of $45.0\%$ across our evaluated input types, outperforming the strongest and similarly sized encoder model, Flan-UL2, which reaches $41.0\%$ on the same input data. Other decoders like LLaMA and NV-Embed perform on par with Gemma, whereas encoder models such as T5- and BERT-based variants lag considerably behind.
+These findings suggest that decoder-based LLMs can offer both architectural and practical advantages for visual representation and alignment tasks.
+
+\begin{figure}
+\caption{
+    \textbf{Encoder- \textit{vs} decoder-based language models.} The models are trained on identical data with matched model size, isolating the effects of their pretraining objectives. Decoders demonstrate higher visual alignment across all model sizes compared to encoder models.
+    }
+\end{figure}
+
+\paragraph{LLM and its visual performance are correlated.}
+In Figure~\ref{fig:scaling-laws-llms}, we compare various LLMs by the visual generalization ability they possess, as well as their MMLU-Pro~\citep{mmlu_pro} score taken from the Open LLM Leaderboard~\citep{open-llm-leaderboard-v2}, a common metric to measure LLM performance.
+We find that the general capability of language models is strongly correlated with their ability to perform well on the visual tasks (Pearson coefficient $r$: $0.768$).
+Within and across model families, we see improved visual generalization as the capacity and capabilities of models increase.
+Since models steadily improve in the language domain, our evaluation protocol will be helpful in assessing whether the trend of increasing visual understanding will continue in future LLM models.
+If this holds, VLMs that incorporate LLMs can piggyback off developments in the language modeling domain.
+
+\begin{figure}
+\caption{\textbf{Our \textit{ShareLock} \textit{vs} previous methods.} Compared to CLIP and LiT,~\textit{ShareLock}\@\xspace~utilizes frozen pretrained representations for both modalities, allowing extremely efficient training. Using this framework, we assess how ``visual'' frozen language models' text representations are by how strong the resulting model can generalize to entirely novel categories.
+    We find decoder-only LLMs to yield strong performances for zero-shot generalization and hence incorporate them as the text backbones.
+    }
+\end{figure}
+
+\section{LLMs for General-Purpose VLMs}
+
+The previous section demonstrated that LLMs trained for textual next-token prediction encode visually-aligned semantics in their representations.
+Next, we investigate whether this inherent visual alignment can be leveraged to obtain effective and efficient multimodal models by integrating off-the-shelf LLMs directly into CLIP-like VLMs.
+For this, we relax the strict zero-shot setup and utilize larger-scale image-caption datasets (see Figure \ref{fig:method-overview}, left) to explore the benefits and limitations of general-purpose VLMs that fuse existing frozen foundation models with minimal data and compute.
+
+\subsection{Experimental Setup}
+\label{sec:experimental_setup}
+
+\paragraph{Methodology.}
+
+    We propose integrating LLMs into a CLIP-like framework through ``\textbf{Share}d Vision-Language-\textbf{Lock}ed Tuning`` (\textit{ShareLock}\@\xspace), extending the architecture and training setup introduced in Section \ref{sec:methodology_sec}. As illustrated in Figure \ref{fig:model-schematic}, this design places a LLM at the core of the model and maps its expressive representations into the feature space of a frozen vision model.
+    If not noted otherwise, Llama-3 8B \citep{dubey2024llama} and DINOv2-L \citep{oquab_dinov2_2023} are used as frozen backbones.
+    Given the greater availability of training data compared to the strict zero-shot setting, we expand the projection network $\textbf{p}_\text{txt}(\cdot)$ applied on top of the frozen language features to four layers with a hidden dimension of $4096$. The additional parameters, combined with ReLU activations between layers, enhance \textit{ShareLock}\@\xspace’s ability to capture complex, non-linear cross-modal correspondences. Additionally, the maximum number of optimization steps is increased to 5000.
+
+\paragraph{Datasets.}
+    Our investigation focuses on leveraging LLMs with minimal additional paired data and explores how unimodal embeddings can drive robust multimodal performance with minimal supervision and alignment. As a result, our evaluation is limited to comparably small paired datasets.
+    \textbf{COCO Captions.}
+    COCO Captions \citep{chen2015microsoftcococaptionsdata} contains 83k images with multiple human-written captions per image, from which we randomly sample during training.
+    \textbf{CC3M.}
+    Conceptual Captions \citep{sharma-conceptual-captions-2018} comprises 2.8M filtered web-scraped image-alt-text pairs.
+    We also utilize a smaller subset with more balanced concept coverage designed for LLaVA \citep{liu_visual_2023}.
+    \textbf{CC12M.} CC12M \citep{changpinyo_CC12M_2021} expands CC3M by 12M image-text pairs, enabling evaluation at larger scales. Due to expired links, our version contains about 8.5M  samples. If not noted otherwise, CC3M is used to compare design choices.
+
+\paragraph{Computational efficiency and storage.}
+    Precomputing features for the CC3M-Llava subset (563k pairs) using Llama-3 8B requires around {[REDACTED]} on [REDACTED]. Extracting DINOv2 features and optimizing the MLP-based projection network take [REDACTED] each, totaling [REDACTED]. This is paired with a significant storage reduction from over 80GB for the raw data to just 12GB for precomputed features. For classification at inference, language targets are computed once per label set and [REDACTED]. Consequently, CLIP, LiT, and ShareLock have comparable FLOPs and [REDACTED] when using the same backbone architecture (e.g., ViT-L/14@224x224: $\approx160$ GFLOPs), despite ShareLock's larger LLM.
+
+\paragraph{Evaluation.}
+
+    We employ a comprehensive suite of evaluations to assess \textit{ShareLock}\@\xspace's capabilities across a wide range of tasks.
+    Based on the publicly available CLIP Benchmark \citep{clip_benchmark}, we gauge the models' zero-shot classification abilities across diverse datasets:
+    ImageNet-1k ~\citep{imagenet}, ImageNet-R(endition)~\citep{hendrycks2021many}, ImageNet-A(dversarial)~\citep{hendrycks2021nae}, ImageNet-S(ketch)~\citep{wang2019learning}, Oxford-IIIT Pets~\citep{pets_dataset}, Oxford Flowers~\citep{flower_dataset}, Stanford Cars~\citep{stanford_cars}, and FGVCAircraft \citep{maji_FGVCAircraft_2013}.
+    We also provide qualitative text-to-image retrieval results on ImageNet for CC3M-trained models.
+    Moreover, the challenging compositionality Winoground task~\citep{Thrush_Winoground_2022} is explored.
+
+\paragraph{Baselines and comparisons.}
+    We compare our straightforward and economical way of incorporating LLMs into VLMs to more conventional CLIP-like methods, particularly emphasizing data-efficient alignment approaches.
+    Alongside the original ViT-B/16 variant of CLIP~\citep{radford_learning_2021}, we test against several CLIP-like models trained on public datasets of different scales and with modified learning objectives that all share the standard dual-encoder architecture where both image and text encoders are trained from scratch with a contrastive loss (Fig. \ref{fig:model-schematic}, left) \citep{fan2023improving, datacomp, mu_slip_2022}.
+    Leveraging pretrained models, we evaluate how \textit{ShareLock}\@\xspace compares to LiT~\citep{zhai_lit_2022} and ASIF~\citep{norelli_asif_2023} by reproducing these methods on smaller-scale datasets.
+    LiT corresponds to the partially frozen setup in Figure~\ref{fig:model-schematic} (center), where the vision encoder is locked but the text tower and projection are fine-tuned. \textit{ShareLock}\@\xspace follows the fully frozen setup in Figure~\ref{fig:model-schematic} (right), freezing both vision and language encoders and learning only lightweight projection networks. For LiT baselines, we initialize the language encoder with pretrained BERT-Base weights~\citep{devlin-bert-2019}, following \citet{zhai_lit_2022}.
+    When comparing \textit{ShareLock}\@\xspace with LiT and ASIF, the same precomputed features (except for LiT's language inputs) are used.
+
+\subsection{Comparison to Conventional VLMs} \label{sec:experimental_results}
+
+\begin{table*}[t]
+\footnotesize
+\centering
+\caption{\textbf{Open-vocabulary zero-shot classification accuracy on various datasets.} Especially in low-data regimes, the frozen LLM features (Llama-3 8B) utilized by \textit{ShareLock}\@\xspace enable it to outperform CLIP, LiT and ASIF baselines and achieves performances competitive with models trained on significantly more paired data, such as \underline{C}ommon\underline{Pool}-L (384M).}
+\label{tab:classification}
+\resizebox{1.\textwidth}{!}{
+\begin{tabular}{@{}llrrrrrrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{Dataset} & \textbf{Size} & \textbf{IN-1k} & \textbf{IN-R} & \textbf{IN-A} & \textbf{IN-S} & \multicolumn{1}{r}{\textbf{Pets}} & \multicolumn{1}{r}{\textbf{Flowers}} & \multicolumn{1}{r}{\textbf{Cars}} & \multicolumn{1}{r}{\textbf{Aircraft}} & \textbf{Avg} \\ \midrule
+LiT & COCO & 83k & $21.4$ & $35.5$ & $21.4$ & $18.9$ & $23.5$ & $7.0$ & $2.0$ & $2.1$ & $16.5$ \\
+ASIF & COCO & 83k & $9.4$ & $14.4$ & $8.8$ & $6.9$ & $7.0$ & $1.6$ & $1.3$ & $2.8$ & $6.5$ \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace} & COCO & 83k & \boldmath$36.9$ & \boldmath$49.0$ & \boldmath$37.0$ & \boldmath$29.8$ & \boldmath$34.5$ & \boldmath$10.5$ & \boldmath$4.4$ & \boldmath$7.9$ & \boldmath$26.2$ \\ \midrule
+LiT & CC3M Subset & 563k & $44.5$ & $70.0$ & $58.3$ & $39.5$ & $25.5$ & $34.4$ & $2.5$ & $2.4$ & $34.6$ \\
+ASIF & CC3M Subset & 563k & $21.6$ & $27.7$ & $24.4$ & $14.9$ & $11.7$ & $6.4$ & $2.3$ & $2.1$ & $13.9$ \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace} & CC3M Subset & 563k & \boldmath$51.5$ & \boldmath$71.9$ & \boldmath$63.6$ & \boldmath$43.2$ & \boldmath$33.0$ & \boldmath$39.2$ & \boldmath$5.1$ & \boldmath$6.5$ & \boldmath$39.2$ \\ \midrule
+CLIP & CC3M & 2.8M & $16.0$ & $17.6$ & $3.6$ & $6.4$ & $13.0$ & $10.8$ & $0.8$ & $1.4$ & $8.7$ \\
+SLIP & CC3M & 2.8M & $23.5$ & $26.8$ & $6.8$ & $12.1$ & $17.0$ & $13.5$ & $1.2$ & $1.3$ & $12.8$ \\
+LaCLIP & CC3M & 2.8M & $21.3$ & $23.5$ & $5.0$ & $10.6$ & $15.8$ & $15.7$ & $1.6$ & $1.6$ & $11.9$ \\
+LiT & CC3M & 2.8M & $46.8$ & $72.8$ & $59.4$ & $40.8$ & $31.1$ & \boldmath$42.4$ & $3.7$ & $2.6$ & $37.4$ \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace} & CC3M & 2.8M & \boldmath$54.5$ & \boldmath$74.7$ & \boldmath$65.9$ & \boldmath$46.0$ & \boldmath$36.0$ & $38.9$ & \boldmath$7.5$ & \boldmath$6.7$ & \boldmath$41.3$ \\
+DataComp & CPool-S & 3.84M & $3.0$ & $4.4$ & $1.5$ & $1.3$ & $4.0$ & $1.8$ & $1.6$ & $1.4$ & $2.4$ \\ \midrule
+CLIP & CC12M & 12M & $41.6$ & $52.6$ & $10.7$ & $28.8$ & $64.2$ & $36.7$ & $24.1$ & $2.5$ & $32.6$ \\
+SLIP & CC12M & 12M & $41.7$ & $55.2$ & $13.8$ & $30.7$ & $56.7$ & $34.1$ & $22.4$ & $3.0$ & $32.2$ \\
+LaCLIP & CC12M & 12M & $49.0$ & $63.8$ & $14.7$ & $39.4$ & $72.5$ & $43.2$ & \boldmath$36.2$ & $5.5$ & $40.5$ \\
+LiT & CC12M & 8.5M & $59.9$ & \boldmath$79.9$ & $68.2$ & $50.6$ & \boldmath$76.8$ & $51.9$ & $13.5$ & $6.0$ & $50.8$ \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace} & CC12M & 8.5M & \boldmath$62.0$ & $78.5$ & \boldmath$70.1$ & \boldmath$51.6$ & $71.3$ & \boldmath$56.3$ & $15.0$ & \boldmath$10.9$ & \boldmath$52.0$ \\ \midrule
+\color[HTML]{656565} DataComp & \color[HTML]{656565} CPool-M & \color[HTML]{656565} 38.4M & \color[HTML]{656565} $23.0$ & \color[HTML]{656565}$28.0$ & \color[HTML]{656565}$4.3$ & \color[HTML]{656565}$15.1$ & \color[HTML]{656565}$29.9$ & \color[HTML]{656565}$22.4$ & \color[HTML]{656565}$22.0$ & \color[HTML]{656565}$1.7$ & \color[HTML]{656565}$18.3$ \\
+\color[HTML]{656565} DataComp & \color[HTML]{656565} CPool-L & \color[HTML]{656565} 384M & \color[HTML]{656565} $55.3$ & \color[HTML]{656565}$65.0$ & \color[HTML]{656565}$20.2$ & \color[HTML]{656565}$43.2$ & \color[HTML]{656565}$77.8$ & \color[HTML]{656565}$53.3$ & \color[HTML]{656565}$67.7$ & \color[HTML]{656565}$7.1$ & \color[HTML]{656565}$48.7$ \\
+\color[HTML]{656565} CLIP & \color[HTML]{656565} Proprietary & \color[HTML]{656565} 400M & \color[HTML]{656565} $68.4$ & \color[HTML]{656565}$77.6$ & \color[HTML]{656565}$50.1$ & \color[HTML]{656565}$48.2$ & \color[HTML]{656565}$89.0$ & \color[HTML]{656565}$71.2$ & \color[HTML]{656565}$64.7$ & \color[HTML]{656565}$24.4$ & \color[HTML]{656565}$61.7$ \\
+\bottomrule
+\end{tabular}
+}
+
+\end{table*}
+
+\paragraph{Classification.}
+
+LLMs can directly be leveraged profitably in vision-centric tasks and outperform conventional models trained on similar small-scale datasets as demonstrated by the IN-1k accuracies in Table \ref{tab:classification}.
+\textit{ShareLock}\@\xspace's $54.5\%$ accuracy on CC3M substantially exceeds both CLIP ($16.0\%$) and LiT ($46.8\%$), despite the latter using the same vision features and fully fine-tuning the language component.
+Even with larger datasets like CC12M, where full fine-tuning becomes more viable, minimal transformations on top of LLM representations maintain a competitive advantage of $3\%-15\%$ over LiT and CLIP.
+Compared to the training-free ASIF, optimizing a small number of parameters proves advantageous and forgoes the reliance on large and diverse reference datasets and extensive compute during inference.
+
+Beyond competitive performance on general-purpose classification, leveraging strong representations from pretrained models enables increased robustness to out-of-distribution image inputs as seen in columns ``IN-R`` to ``IN-A`` of Table \ref{tab:classification}, surpassing the robustness of the original CLIP model despite being exposed to a fraction of the training data (8.5M vs. 400M).
+
+The fine-grained nature of certain classification problems (cols. ``Pet`` to ``Aircraft`` in Tab. \ref{tab:classification}) demands larger-scale datasets with more diverse and nuanced concepts included as minute visual differences may be insufficiently captured in the text space.
+Consequently, low performance on small datasets can be observed across all methods. Nonetheless, the LLM representations still contain visually valuable signals, enabling \textit{ShareLock}\@\xspace to surpass other methods trained on the same data in 15/16 cases and demonstrating effective utilization of intrinsic LLM knowledge to generalize to truly novel concepts.
+
+\paragraph{Multilingual Understanding.}
+Most popular multimodal datasets consist primarily of English captions. Consequently, VLMs like CLIP and LiT experience significant performance drops when performing inference in other languages, as shown in Table \ref{tab:model_multilingual} on multilingual ImageNet \cite{clip_benchmark}. In contrast, the broader and typically multilingual pretraining of LLMs enables \textit{ShareLock}\@\xspace to harness cross-linguistic image-text consistencies, greatly mitigating the performance loss in non-English languages. Even with substantially fewer training samples, \textit{ShareLock}\@\xspace surpasses the original CLIP model, achieving an accuracy of $38.7\%$ versus $1.4\%$ for Chinese and $19.8\%$ versus $4.1\%$ for Japanese. In comparison, both LiT and CLIP models similarly trained on CC12M demonstrate near-random performance in these languages.
+This transfer of capabilities makes the inclusion of LLMs especially attractive for low-resource languages with little available or high-quality multimodal data.
+
+\begin{table}[t]
+
+\footnotesize
+\centering
+\caption{\textbf{Multilingual zero-shot classification accuracy.} Leveraging extensive pretraining and consistent representations, \textit{ShareLock}\@\xspace allows cross-lingual transfer on ImageNet without extra alignment.}
+\label{tab:model_multilingual}
+\resizebox{0.55\linewidth}{!}{
+\setlength{\tabcolsep}{1.3mm}
+\begin{tabular}{llrrrrrrrr}
+\toprule
+\textbf{Model} & \textbf{Dataset} & \textbf{[Size]} & \textbf{EN} & \textbf{CN} & \textbf{JP} & \textbf{IT} \\
+ \toprule
+LiT & COCO & 83k  & $21.4$ & $0.2$ & $0.2$ & $3.6$ \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace} & COCO & 83k & \boldmath$36.9$ & \boldmath$20.0$ & \boldmath$11.2$ & \boldmath$15.8$ \\
+\midrule
+CLIP & CC12M & 12M & $41.6$ & $0.1$& $0.1$ & $7.9$ \\
+LiT & CC12M & 8.5M &  $59.9$ & $0.2$ & $0.1$ & $12.9$ \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace} & CC12M & 8.5M & \boldmath$62.0$ & \boldmath$38.7$ & \boldmath$19.8$ & \boldmath$39.3$ \\
+
+\midrule
+{\color[HTML]{656565} DataComp} & {\color[HTML]{656565} CPool-M} & {\color[HTML]{656565} 38.4M} & {\color[HTML]{656565} $23.0$} & {\color[HTML]{656565} $0.2$} & {\color[HTML]{656565} $0.3$} & {\color[HTML]{656565} $4.7$} \\
+{\color[HTML]{656565} DataComp} & {\color[HTML]{656565} CPool-L} & {\color[HTML]{656565} 384M} & {\color[HTML]{656565} $55.3$} & {\color[HTML]{656565} $0.7$} & {\color[HTML]{656565} $1.5$} & {\color[HTML]{656565} $15.2$} \\
+{\color[HTML]{656565} CLIP} & {\color[HTML]{656565} Proprietary} & {\color[HTML]{656565} 400M} & {\color[HTML]{656565} $68.4$} & {\color[HTML]{656565} $1.4$} & {\color[HTML]{656565} $4.1$} & {\color[HTML]{656565} $21.7$} \\
+
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{Compositionality.}
+
+Late-fusion VLMs often struggle with nuanced textual and fine-grained compositional differences, as seen in benchmarks like Winoground \citep{Thrush_Winoground_2022} and SugarCrepe \citep{hsieh2023sugarcrepe}.
+Despite the intriguing linguistic and generative abilities of LLMs, their representations fail to adequately reflect fine linguistic differences in the vision-language contrastive setting.
+While \textit{ShareLock}\@\xspace improves image scores over CLIP ($12.5$ vs. $10.8$) and thus more reliably selects the correct image given a textual description, it still falls short of significant above-random performance and remains far from human-level capability.
+However, the low performance on compositionality tasks might partly be an architectural limitation, as recent works \citep{zhang_SAIL_2024, jose_dinotxt_2024} have indicated limitations of solely aligning language representation to the vision space, as suggested by \citet{zhai_lit_2022}.
+Thus, also applying transformations on top of vision features can be beneficial, especially in retrieval and detail-oriented settings.
+
+\begin{table}[t]
+
+\footnotesize
+\centering
+\caption{\textbf{Compositional reasoning on Winoground [Accuracy].} Strong frozen language features alone do not address systemic shortcomings inherent to contrastive alignment approaches when it comes to spatial or conceptual relationships, but enable \textit{ShareLock}\@\xspace to outperform all alternative methods on image selection.}
+\label{tab:model_compositionality}
+\begin{tabular}{llrrrrrrr}
+\toprule
+ \textbf{Model }& \textbf{Dataset} & \textbf{[Size]} & \textbf{Text} & \textbf{Image} & \textbf{Group} \\
+
+ \toprule
+Human &  &  & \boldmath$89.5$ & $88.5$ & $85.5$  \\
+Chance &  &  & \boldmath$25.0$ & $25.0$ & $16.7$ \\
+ \midrule
+LiT & COCO & 83k & \boldmath$21.3$ & $7.3$ & $3.5$ \\
+ASIF  & COCO& 83k & $18.8$ & $9.0$ & $5.3$  \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace}  & COCO & 83k & $20.5$ & \boldmath$12.5$ & \boldmath$6.5$  \\
+\midrule
+CLIP  & CC12M& 12M & $22.3$ & $9.5$ & $5.3$  \\
+LiT  & CC12M & 8.5M& $22.0$ & $6.5$ & $4.0$  \\
+\rowcolor{green!20}\textbf{\textit{ShareLock}\@\xspace}  & CC12M & 8.5M & \boldmath$25.0$ & \boldmath$12.5$ & \boldmath$9.5$ \\
+
+\midrule
+{\color[HTML]{656565} DataComp}  & {\color[HTML]{656565} CPool-M} & {\color[HTML]{656565} 38.4M}& {\color[HTML]{656565} $25.0$} & {\color[HTML]{656565} $8.3$} & {\color[HTML]{656565} $6.3$} \\
+{\color[HTML]{656565} DataComp}  & {\color[HTML]{656565} CPool-L} & {\color[HTML]{656565} 384M} & {\color[HTML]{656565} $27.0$} & {\color[HTML]{656565} $9.5$} & {\color[HTML]{656565} $7.0$} \\
+{\color[HTML]{656565} CLIP} & {\color[HTML]{656565} Propriatary} & {\color[HTML]{656565} 400M} & {\color[HTML]{656565} $30.8$} & {\color[HTML]{656565} $10.8$} & {\color[HTML]{656565} $8.3$}\\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Data scaling.}
+
+\begin{figure}
+\caption{\textbf{Scaling of image-text dataset size.} \textit{ShareLock}\@\xspace outperforms other models despite using notably fewer datapoints.}
+\end{figure}
+
+Figure~\ref{fig:scaling-laws-data} illustrates that \textit{ShareLock}\@\xspace achieves comparable performance to CLIP and DataComp models while using orders of magnitude less data.
+Utilizing frozen LLM features is especially effective in low-data regimes, consistently outperforming conventional CLIP-like models, further underlining their visually-relevant semantic content and capacity to facilitate generalization.
+Additionally, tuning far fewer parameters enables substantially larger batch sizes (see Table \ref{tab:batch_sizes}), which has been shown to improve contrastive learning performance \citep{zhai_lit_2022}. Frozen backbones also enables the integration of large-scale LLMs into CLIP-like architectures while maintaining training efficiency.
+
+\subsection{Qualitative Results} \label{sec:qualitative-results}
+
+\subsection{Component Analysis} \label{sec:ablations}
+
+\paragraph{Choice of language model}
+As the nature and quality of the frozen language features are of great significance in the proposed architecture, we examine the choice of language model on the CC3M dataset. Reflecting the insights from our investigation in Section \ref{sec:preliminary_analyses}, Table \ref{tab:language_ablations} highlights the potential of decoder-based models for vision-language tasks.
+Although BERT encoders serve as the starting point in LiT models, they perform poorly without fine-tuning. Similarly, all-roberta-v1~\citep{Liu_roberta_2019} improves significantly but remains inferior to LLM-based representations, despite being highlighted by \citet{maniparambil_alignment_2024} for its high inherent visual alignment. In contrast, frozen decoder-based representations consistently surpass BERT-based ones, with gains of $40\%$ to $350\%$, showcasing the richness of strong LLM representations from the more extensive pretraining and larger parameter counts.
+Even naive last-token-pooling is suitable for extracting visual information from LLMs and the more sophisticated multi-token embedding approach of NV-Embed \citep{lee_nv-embed_2024} fails to materialize in consistent and notable performance gains over off-the-shelf Llama and Gemma models.
+
+\begin{table}[t]
+    \footnotesize
+    \centering
+    \caption{\textbf{Comparison of unimodal backbones.} Strong and comprehensive features rule generalization.}
+    \begin{subtable}[t]{0.48\textwidth}
+        \centering
+        \caption{\textbf{Comparison of language backbones.} Decoder-based LLMs facilitate generalization most. Popular encoders lag behind when not tuned.
+        }
+        \label{tab:language_ablations}
+        \resizebox{\linewidth}{!}{
+        \begin{tabular}{@{}llrrrrr@{}}
+        \toprule
+        \textbf{} & \textbf{Lang. Model} & \textbf{IN1k} &\textbf{IN-R} & \textbf{IN-A} & \textbf{Pets} & \textbf{Cars} \\%& \textbf{Aircraft} \\
+        \midrule
+        \multirow{2}{*}{\rotatebox[origin=c]{90}{\textbf{Enc.}}} & BERT-Base & $44.3$ & $71.7$ & $59.6$ & $18.3$ & $2.2$\\%& $4.1$ \\
+        & all-roberta-v1 & $49.5$ & $72.7$ & $61.5$ & $27.4$ & $4.3$\\%& $3.0$ \\
+
+        \midrule
+        \multirow{3}{*}{\rotatebox[origin=c]{90}{\textbf{Dec.}}} & Llama-3 8B & $54.5$ & $74.7$ & $65.9$ & $36.0$ & $7.5$\\%& $6.7$ \\
+        & Gemma-2 9B & $56.4$ & \boldmath$76.0$ & \boldmath$68.1$ & \boldmath$49.9$ & $6.9$\\%& \boldmath$9.3$ \\
+        & NV-Embed-v2 & \boldmath$57.0$ & $75.9$ & $66.9$ & $46.3$ & \boldmath$8.0$\\%& $9.0$ \\
+        \bottomrule
+        \end{tabular}
+        }
+    \end{subtable}
+    \hfill
+    \begin{subtable}[t]{0.48\textwidth}
+        \centering
+        \caption{\textbf{Comparison of vision backbones.} Self-supervised backbones transfer best across dataset and benefit from increased model capacity.}
+        \label{tab:vision_ablations}
+        \resizebox{\linewidth}{!}{
+        \begin{tabular}{@{}llrrrrr@{}}
+        \toprule
+        \textbf{} & \textbf{Vision Model} & \textbf{IN1k} &\textbf{IN-R} & \textbf{IN-A} & \textbf{Pets} & \textbf{Cars} \\%& \textbf{Aircraft} \\
+        \midrule
+
+        \multirow{2}{*}{\rotatebox[origin=c]{90}{\textbf{Sup.}}} & ResNet101  & $44.6$ & $5.1$ & $34.1$ & $28.4$ & $4.7$\\%& $3.6$ \\
+        &ConvNextV2-L & \boldmath$64.7$ & $60.6$ & $54.9$ & $28.8$ & \boldmath$8.4$\\%& $4.3$ \\
+        &ViT-L & $55.0$ & $38.0$ & $16.0$ & $29.3$ & $6.1$\\%& $3.1$ \\
+        \midrule
+
+        \multirow{2}{*}{\rotatebox[origin=c]{90}{\textbf{Self-sup.}}} &DINOv2-S & $45.6$ & $49.7$ & $27.8$ & $33.3$ & $5.4$\\%& $7.6$ \\
+        &\phantom{DINOv2}-B  & $52.1$ & $64.1$ & $50.9$ & \boldmath$43.1$ & $4.4$ \\%& $7.2$  \\
+        &\phantom{DINOv2}-L & $54.5$ & $74.7$ & $65.9$ & $36.0$ & $7.5$ \\%& $6.7$ \\
+        &\phantom{DINOv2}-G  & $56.3$ & \boldmath$77.7$ & \boldmath$69.9$ & $36.2$ & $6.6$ \\%& \boldmath$7.8$  \\
+
+        \bottomrule
+        \end{tabular}
+        }
+    \end{subtable}
+\end{table}
+
+\paragraph{Choice of vision encoder}
+
+As \textit{ShareLock}\@\xspace is agnostic to the utilized vision encoder, we compare variants with differing architectures and supervision regimes in Table \ref{tab:vision_ablations}.
+Since language embeddings map to the vision space, encoder choice is a crucial factor, as reflected in notable performance differences. Unlike DINOv2, the other models were only trained on ImageNet and exhibit lower robustness and generality on other datasets, highlighting the benefits of broad pretraining across diverse concepts -- even without explicit supervision.
+
+One advantage of CLIP is its favorable scaling characteristics when increasing the size of the vision encoder \citep{radford_learning_2021}.
+To validate if comparable trends are present in \textit{ShareLock}\@\xspace, we vary DINOv2-based backbones ranging from \textit{Small} to \textit{Giant} vision transformers (cf. Tab. \ref{tab:vision_ablations}).
+Indeed, \textit{ShareLock}\@\xspace also profits from scaling up the vision backbones with the average scores increasing by $33\%$ and $11\%$, when moving from the \textit{Small} to the \textit{Base} and from the \textit{Base} to the \textit{Large} DINOv2 models, respectively.
+However, the benefits of scale start to level off thereafter, and only marginal differences are present when utilizing representations from the \textit{Giant} vision encoder.
+
+\paragraph{Choice of projection network depth.}
+
+As the only learnable parameters, the choice of the projection networks $\textbf{p}_\text{txt}$ and $\textbf{p}_\text{img}$ is crucial for aligning the backbones and generalizing across downstream tasks. Table \ref{tab:ablations_architecture_mlp} reveals that projecting vision features into the language embedding space consistently underperforms compared to the reverse direction. This suggests that the vision embedding space is more semantically coherent and continuous, allowing the model to better approximate the latent concept manifold, particularly in low-data regimes. Conversely, language embeddings appear to encode non-semantic, visually irrelevant information (e.g., syntactic features), which are difficult to predict solely from visual inputs.
+Similarly, introducing projection layers atop both backbones and thereby removing the fixed reference space leads to reduced performance and signs of overfitting.
+
+\begin{table}[ht]
+\footnotesize
+\centering
+\caption{\textbf{Architectural choices of projection network.}
+Generalization is best with sufficient transformative power (i.e., MLP layers) on top of the language backbone and direct projection into the vision space.}
+\label{tab:ablations_architecture_mlp}
+\resizebox{0.65\linewidth}{!}{
+\begin{tabular}{ccrrrrrr}
+\toprule
+$\lvert\textbf{p}_\text{txt}\rvert$ & $\lvert\textbf{p}_\text{img}\rvert$ & \textbf{IN1k}   & \textbf{IN-R}   & \textbf{IN-A}   & \textbf{Pets}   & \textbf{Cars}  & \textbf{Aircraft} \\
+\midrule
+-                 & 2                & $23.8$ & $23.7$ & $33.4$ & $10.0$ & $2.8$ & $2.0$    \\
+-                 & 4                & $22.4$ & $22.4$ & $29.1$ & $7.2$  & $2.3$ & $1.8$    \\
+2                 & -                &    $52.8$    &    $74.1$    &  $65.2$      &     $33.8$   &    $7.2$   &      $8.2$    \\
+\rowcolor{green!20} 4                 & -                & $54.5$ & \boldmath$74.7$ & \boldmath$65.9$ & \boldmath$36.0$ & $7.5$ & $6.7$    \\
+6                  &      -            &      \boldmath$55.1$   &    $74.0$    &     $65.8$   &    $35.8$    &     \boldmath $8.5$  &    $7.8$      \\
+2                 & 2                & $48.4$ & $46.8$ & $57.0$ & $20.2$ & $6.6$ & \boldmath$9.7$    \\
+4                 & 4                & $43.7$ & $41.1$ & $48.6$ & $13.7$ & $7.1$ & $6.6$ \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\appendix
+\section{Reproducibility Statement}
+\label{apdx:reproducability}
+
+We acknowledge and emphasize the importance of reproducibility in our work and take active measures to facilitate reproducibility efforts.
+Besides providing comprehensive documentation of our methods throughout the main paper, with additional details in the supplementary materials, we will publish source code for the proposed \textit{ShareLock}\@\xspace model.
+
+Our use of existing models aligns with their intended purpose and is carried out in an academic setting. Any data used follows its original access conditions, and all artifacts produced are intended for research purposes only. Only publicly available resources and scientific artifacts are used.
+
+\section{Limitations}
+\label{apdx:limitations}
+
+While we compare a wide range of publicly available encoder- and decoder-based language models, attributing concrete performance differences on mainly architectural differences is not possible due to the different pretraining objectives, training datasets, and number of parameters used in these models.
+As the primary focus of this work is on highlighting the visual alignment inherent to unimodal language models and their incorporation into data- and compute-efficient vision-language models, our investigation is limited to datasets with up to 12M image-caption pairs. Scaling \textit{ShareLock}\@\xspace to larger datasets for further performance improvements is left for future work.
+Although pre-computing features only once is possible due to locked vision and language backbones, using LLMs with billions of parameters significantly increases computational costs of forward passes compared to smaller conventional encoder architectures.
+
+\section{Acquisition of Textual Class Representations} \label{apdx:class_representations}
+
+Besides the template-based targets proposed by \citet{radford_learning_2021} that solely substitute the respective class names, we generate more comprehensive auxiliary information about classes (e.g., Wikipedia-style articles) using the instruction-tuned version of the Llama-3-8B model and acquire human-curated information from Wikipedia (details provided in \ref{apdx:class_representations}).
+
+Class representations are essential for facilitating the knowledge transfer between classes in the traditional definition of zero-shot learning.
+Compared to attributes or other forms of class semantics, language-based class representations are more conveniently accessible at various scales and may come in diverse manifestations.
+The advent of LLMs adds further possibilities for generating and obtaining such auxiliary information.
+The following paragraphs specify the respective properties and acquisition process.
+Here, all LLM-based class representations are generated using the instruct-tuned version of LLama-3 8B.
+
+\paragraph{Class Names.}
+A set of 80 human-engineered prompt templates in the style of \texttt{"a photo of a <class name>"} are adopted from \citet{radford_learning_2021}.
+
+\paragraph{Wikipedia Page.}
+Being a comprehensive and mostly factually correct source of information, Wikipedia constitutes an interesting source of auxiliary information in the context of zero-shot classification.
+To obtain class-article correspondences, class names are automatically matched with page names, after which additional manual quality checks are performed.
+Nonetheless, an ideal match does not always exist due to high class specificity or generality, in which case superordinate articles are considered or template-based fallbacks are employed.
+
+\paragraph{LLM-based Wikipedia Style Articles.}
+Despite being specifically prompted for articles mimicking Wikipedia, the Llama-3-generated texts tend to show significant differences in style compared to their real counterparts.
+
+As the lengthy nature of Wikipedia(-style) articles might dilute the information content captured by the language embeddings, the texts are split into individual sentences, which are used as targets during training.
+For all types of class representations, predictions are made by aggregating class scores through averaging over all individual class-specific texts.
+
+\section{In-Depth Analysis of Visual LLM Generalization}
+
+As outlined in Section \ref{sec:preliminary_analyses}, we find that the general capability of language models is strongly correlated with their ability to perform well on visual tasks. While this is also true for members of the Phi-3 family of models, their absolute visual generalization scores are notably lower compared to models of similar size and capability, as seen in Figure \ref{fig:scaling-laws-llms-apdx}.
+This discrepancy likely illustrates the effects of the extensive data curation and synthetic data creation utilized in Phi-3, which might remove visual information to favor tokens that promote reasoning abilities.
+Thus, a lack of exposure to sufficient factual knowledge about real-world conditions may impede the formation of visually informed representations.
+
+\begin{figure}
+\caption{
+    \textbf{Visual generalization performance relative to MMLU-Pro scores.}
+    Model capability on language tasks is predictive of visual transfer performance of LLMs (Pearson-$r$: $0.768$ and $0.523$ (excl./incl. Phi-3 models)). Dot size is proportional to the LLM's parameter count.
+    }
+\end{figure}
+
+As seen in Figure \ref{fig:scaling-laws-llms-apdx} and Table \ref{tab:llm_scaling_apdx}, the text encoder taken from the CLIP ViT-B/16 model constitutes a strong baseline that is not yet reached by any of the current state-of-the-art LLMs.
+However, considering the explicit vision alignment on 400M image-text pairs makes the strong generalization abilities unsurprising.
+On the contrary, obtaining a score of $44.9$ as the best performing unimodal model, Gemma-2 9B \citep{team2024gemma} is close to CLIP's $46.7$ despite no multimodal exposure.
+This further underscores the remarkable degree of visual alignment inherent to decoder-based language models.
+
+LLMs are often subject to additional task-specific fine-tuning.
+Table \ref{tab:benchmark_model_types} compares different models and their derivatives tuned on instruction and multimodal data.
+While vision-tuned variants are available for Phi-3 \citep{abdin_phi3_2024}, Qwen2~\citep{Qwen2VL}, and Vicuna v1.5~\citep{zheng2023judging}, XTuner's LLaVA model~\citep{2023xtuner} constitutes the source for the visual Llama-3 variant.
+Across all models, with the exception of Llama-3, the impact of fine-tuning is minor, typically shifting performance by only a few decimal points in the case of Phi-3 and Vicuna.
+Interestingly, Llama-3's performance declines significantly after fine-tuning ($-1.7$ and $-10.4$ for instruction and visual tuning), contrasting with the generally stable results of other models.
+Neither instruction-based nor visual fine-tuning shows a clear and consistent advantage in improving overall performance. These insights are also reflected in Figure \ref{fig:scaling-laws-llms-apdx} and Table \ref{tab:llm_scaling_apdx}.
+Ultimately, the base model's architecture and training regime are more significant in determining performance than post-hoc fine-tuning strategies.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Visual generalization ability of different fine-tuning regimes.} Fine-tuning has minimal impact on visual alignment of LLM representations. Llama-3 is a notable exception with a significant performance decrease for instruct- and vision-tuned variants.}
+\label{tab:benchmark_model_types}
+\footnotesize
+\setlength{\tabcolsep}{1mm}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & Llama-3 8B & Phi-3 Mini & Qwen2 7B & Llama-2/Vicuna 7B  \\ \midrule
+\textbf{None} & \textbf{44.4} & n/a & 40.2 & 42.5 \\
+\textbf{Instruct} & 42.7 & 36.9 & \textbf{41.8} & 42.3 \\
+\textbf{Visual} & 34.0 & \textbf{37.0} & 40.3 & \textbf{42.6} \\ \bottomrule
+\end{tabular}
+\end{table}
+
+\section{Additional Ablations and Comparisons} \label{apdx:ablations}
+\subsection{Projection Network Architecture} \label{apdx:projection_network}
+
+\begin{figure}
+\caption{\textbf{Text features.} We obtain the final text features by processing the last caption token with an MLP. This allows avoiding expensive forward passes of the LLM during training by precomputing and storing the features ($\textcolor{blue}{\times}$). }
+\end{figure}
+
+The multi-layer perceptron (MLP) projection networks of \textit{ShareLock}\@\xspace as introduced in Section \ref{sec:methodology_sec} are conceivably simple.
+As these are the only unfrozen and tunable parts of the model architecture and thus responsible for aligning vision and language inputs, they are of particular significance to aptly process and transform the inputs.
+Following \citet{zhai_lit_2022}, no transformation to the vision inputs is applied for any of the architectures. With a hidden size of 4096 and four layers, the MLP processing the language features comprises approximately 53M parameters.
+
+In addition to the straightforward MLP-based networks, also more sophisticated Transformer-based architectures are inspired by recent works.
+First introduced as part of the BLIP-2 model \citep{li_blip-2_2023}, the Q-Former is a lightweight Transformer-based model that extracts features from an input modality using cross-attention with learnable query tokens. Similarly, albeit introduced in a different context, NV-Embed \citep{lee_nv-embed_2024} uses a latent attention layer to pool language tokens and receive a global embedding. Slight adjustments are made to both baseline architectures to better suit late-fusion vision-language modeling, which we will denote as \textit{Q-Transformer} and \textit{NV-Transformer}. While features are extracted via last-token-pooling (see Figure \ref{fig:apdx-llm-rep}) when used with MLP projection networks, all tokens of the input sequence are considered for the alternative architectures. The hyperparameters were selected based on the implementation details suggested in the original publications and to approximately match the MLP baseline in learnable parameter count. Both the Q-Transformer and the NV-Transformer projection networks have a token dimension of 1024 in the Transformer parts of the models, eight learnable queries (Q-Transformer), and key/values (NV-Transformer). Whereas the Q-Transformer consists of 3 blocks and 4 attention heads, NV-Transformer comprises a total of four layers with eight cross-attention heads each.
+
+The choice of projection network architecture is compared in Table \ref{tab:ablations_architecture}. The evaluated models use DINOv2-ViT-B/14 as their vision backbone.
+While no single architecture consistently scores best, the MLP-based \textit{ShareLock}\@\xspace configuration performs competitively compared to NV-Transformer and Q-Transformer throughout the evaluation datasets. Additionally, Transformer-based architectures entail increased computational complexity due to the more evolved attention mechanism and processing of more tokens, making MLPs an attractive choice from an efficiency perspective as well.
+These results suggest that the additional information contained across all tokens of an input is not significantly more adjuvant compared to solely considering the last token representation as is done with the MLP.
+
+\begin{table}[ht]
+\footnotesize
+\centering
+\caption{\textbf{Comparisons of the projection network architectures tuned as part of \textit{ShareLock}\@\xspace training.} Simple MLPs perform competitively compared to more advanced Transformer-based architectures.}
+\label{tab:ablations_architecture}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Architecture} & \textbf{IN1k} &\textbf{IN-R} & \textbf{IN-A} & \textbf{Pets} & \textbf{Cars} & \textbf{ESAT} \\
+\midrule
+NV-Transformer & $44.2$ & $55.8$ & $42.1$ & $25.4$ & $4.7$& $30.3$ \\
+Q-Transformer & $51.8$ & $61.3$ & $48.1$ & $36.8$ & \boldmath$7.2$& \boldmath$36.7$ \\
+\rowcolor{green!20} MLP & \boldmath$52.1$ & \boldmath$64.1$ & \boldmath$50.9$ & \boldmath$43.1$ & $4.4$ & $27.9$  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Loss Function} \label{apdx:loss_function}
+The use of the Sigmoid Loss (SigLIP) has unlocked further efficiency and performance enhancements in the standard CLIP regime \citep{zhai_siglip_2023}.
+However, no substantial gains are found when using SigLIP in the \textit{ShareLock}\@\xspace framework as presented in Table~\ref{tab:ablations_loss}.
+
+\begin{table}[ht]
+\footnotesize
+\centering
+\caption{\textbf{Comparison of the loss function used in \textit{ShareLock}\@\xspace training.} The vanilla CLIP loss trumps the sigmoidal SigLIP loss.}
+\label{tab:ablations_loss}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Loss Function} & \textbf{IN1k} &\textbf{IN-R} & \textbf{IN-A} & \textbf{Pets} & \textbf{Cars} & \textbf{ESAT} \\
+\midrule
+SigLIP Loss & $49.5$ & $61.6$ & $49.5$ & $30.8$ & \boldmath$6.0$& \boldmath$31.4$ \\
+\rowcolor{green!20} CLIP Loss & \boldmath$52.1$ & \boldmath$64.1$ & \boldmath$50.9$ & \boldmath$43.1$ & $4.4$ & $27.9$  \\
+\bottomrule
+\end{tabular}
+
+\end{table}
+
+\section{Extended Visual Generalization Results}
+
+Due to limited space, the reported results on visual generalization in Table \ref{tab:input_data} and Figure \ref{fig:scaling-laws-llms} of the main paper are averaged accuracies across five seeds and four datasets (AWA2 \citep{xian_good_bad_ugly_2017}, CUB \citep{Wah_CUB_200_2011}, FGVCAircraft \citep{maji_FGVCAircraft_2013}, and ImageNet$^+$\@\xspace).
+For increased transparency, the results are presented without dataset-level aggregation in Tables \ref{tab:input_data_apdx} and \ref{tab:llm_scaling_apdx}.
+
+In addition to last token aggregation for decoder-based models, we also evaluate applying the same mean pooling across all tokens as utilized for encoders.
+
+\begin{table*}[tb]
+
+\footnotesize
+\centering
+\caption{\textbf{Visual generalization capability of various language models.} Decoder-based language models outperform encoder-based architectures across all types of input data. Llama-3 8B is used for LLM generated Wikipedia articles.}
+\label{tab:input_data_apdx}
+\resizebox{1.\linewidth}{!}{
+\begin{tabular}{llllllll}
+\toprule
+\textbf{Class Repr.} & \textbf{Type} & \textbf{Language Model} &    \textbf{AWA2} &     \textbf{CUB} & \textbf{Aircraft} & \textbf{IN}\boldmath$^+$ & \textbf{Avg} \\
+\midrule
+\multirow[t]{11}{*}{\textbf{Class Names}} & \multirow[t]{5}{*}{\textbf{Dec}} & \textbf{Llama-3 8B} & $50.1 \pm 8.3$ & $42.7 \pm 4.1$ & $29.7 \pm 5.5$ & $36.7 \pm 1.1$ & $39.8$ \\
+\textbf{} & \textbf{} & \textbf{Llama-3.1 8B} & $51.1 \pm 6.3$ & $44.2 \pm 2.3$ & $33.0 \pm 2.9$ & $36.3 \pm 0.8$ & $41.2$ \\
+\textbf{} & \textbf{} & \textbf{Gemma 7B} & $53.4 \pm 6.0$ & $42.4 \pm 3.2$ & $31.4 \pm 2.3$ & $37.0 \pm 0.6$ & $41.0$ \\
+\textbf{} & \textbf{} & \textbf{Gemma-2 9b} & $52.0 \pm 5.5$ & $45.7 \pm 3.7$ & $34.6 \pm 4.6$ & $39.0 \pm 1.2$ & $42.8$ \\
+\textbf{} & \textbf{} & \textbf{NV-Embed-v2} & $48.9 \pm 3.7$ & $42.9 \pm 4.9$ & $33.8 \pm 5.3$ & $32.2 \pm 0.4$ & $39.4$ \\
+\cline{2-8}
+\textbf{} & \multirow[t]{6}{*}{\textbf{Enc}} & \textbf{T5-3b} & $47.0 \pm 7.6$ & $33.6 \pm 2.7$ & $22.6 \pm 5.7$ & $27.9 \pm 1.8$ & $32.8$ \\
+\textbf{} & \textbf{} & \textbf{BERT-Large} & $26.5 \pm 18.5$ & $13.2 \pm 6.5$ & $9.3 \pm 8.5$ & $7.8 \pm 2.8$ & $14.2$ \\
+\textbf{} & \textbf{} & \textbf{Flan-UL2} & $52.6 \pm 5.8$ & $39.4 \pm 3.1$ & $26.1 \pm 4.5$ & $33.4 \pm 0.9$ & $37.9$ \\
+\textbf{} & \textbf{} & \textbf{ModernBERT-embed} & $38.5 \pm 4.1$ & $31.9 \pm 3.4$ & $25.6 \pm 4.6$ & $19.6 \pm 1.7$ & $28.9$ \\
+\textbf{} & \textbf{} & \textbf{sentence-t5-xxl} & $60.5 \pm 6.1$ & $33.4 \pm 2.4$ & $24.1 \pm 4.3$ & $28.4 \pm 1.1$ & $36.6$ \\
+\textbf{} & \textbf{} & \textbf{all-roberta-v1} & $44.3 \pm 8.8$ & $31.9 \pm 1.8$ & $22.8 \pm 2.0$ & $25.1 \pm 2.3$ & $31.0$ \\
+\cline{1-8} \cline{2-8}
+\multirow[t]{11}{*}{\textbf{LLM Wiki Page}} & \multirow[t]{5}{*}{\textbf{Dec}} & \textbf{Llama-3 8B} & $62.4 \pm 6.6$ & $39.2 \pm 3.0$ & $37.5 \pm 3.1$ & $36.4 \pm 0.7$ & $43.9$ \\
+\textbf{} & \textbf{} & \textbf{Llama-3.1 8B} & $59.0 \pm 5.1$ & $41.6 \pm 3.5$ & $36.7 \pm 3.1$ & $36.5 \pm 0.6$ & $43.4$ \\
+\textbf{} & \textbf{} & \textbf{Gemma 7B} & $58.3 \pm 9.6$ & $41.7 \pm 2.7$ & $34.1 \pm 5.0$ & $37.1 \pm 0.8$ & $42.8$ \\
+\textbf{} & \textbf{} & \textbf{Gemma-2 9b} & $60.8 \pm 6.7$ & $43.1 \pm 2.6$ & $39.2 \pm 4.9$ & $36.8 \pm 0.7$ & $45.0$ \\
+\textbf{} & \textbf{} & \textbf{NV-Embed-v2} & $51.2 \pm 2.1$ & $47.1 \pm 1.3$ & $36.4 \pm 2.8$ & $33.5 \pm 0.6$ & $42.1$ \\
+\cline{2-8}
+\textbf{} & \multirow[t]{6}{*}{\textbf{Enc}} & \textbf{T5-3b} & $48.4 \pm 9.4$ & $31.7 \pm 3.0$ & $32.4 \pm 4.1$ & $31.9 \pm 1.3$ & $36.1$ \\
+\textbf{} & \textbf{} & \textbf{BERT-Large} & $25.2 \pm 9.7$ & $10.4 \pm 2.5$ & $16.7 \pm 4.6$ & $13.2 \pm 2.3$ & $16.4$ \\
+\textbf{} & \textbf{} & \textbf{Flan-UL2} & $57.7 \pm 12.0$ & $36.3 \pm 3.0$ & $34.3 \pm 3.7$ & $35.6 \pm 0.6$ & $41.0$ \\
+\textbf{} & \textbf{} & \textbf{ModernBERT-embed} & $43.1 \pm 5.9$ & $22.6 \pm 2.6$ & $9.3 \pm 4.8$ & $20.6 \pm 0.6$ & $23.9$ \\
+\textbf{} & \textbf{} & \textbf{sentence-t5-xxl} & $58.0 \pm 5.6$ & $37.4 \pm 2.0$ & $28.7 \pm 5.4$ & $32.1 \pm 2.6$ & $39.1$ \\
+\textbf{} & \textbf{} & \textbf{all-roberta-v1} & $46.2 \pm 6.5$ & $36.9 \pm 1.4$ & $29.4 \pm 7.2$ & $25.3 \pm 0.8$ & $34.5$ \\
+\cline{1-8} \cline{2-8}
+\multirow[t]{11}{*}{\textbf{Wikipedia}} & \multirow[t]{5}{*}{\textbf{Dec}} & \textbf{Llama-3 8B} & $62.4 \pm 7.8$ & $41.5 \pm 2.1$ & $41.3 \pm 3.2$ & $32.8 \pm 0.5$ & $44.5$ \\
+\textbf{} & \textbf{} & \textbf{Llama-3.1 8B} & $57.8 \pm 7.8$ & $40.2 \pm 2.8$ & $40.7 \pm 3.0$ & $32.6 \pm 0.4$ & $42.8$ \\
+\textbf{} & \textbf{} & \textbf{Gemma 7B} & $60.3 \pm 4.6$ & $41.5 \pm 3.3$ & $39.2 \pm 5.6$ & $33.0 \pm 0.3$ & $43.5$ \\
+\textbf{} & \textbf{} & \textbf{Gemma-2 9b} & $56.2 \pm 8.4$ & $43.5 \pm 3.2$ & $44.3 \pm 3.9$ & $34.0 \pm 0.5$ & $44.5$ \\
+\textbf{} & \textbf{} & \textbf{NV-Embed-v2} & $58.2 \pm 5.7$ & $47.9 \pm 2.1$ & $35.6 \pm 3.5$ & $32.5 \pm 0.4$ & $43.6$ \\
+\cline{2-8}
+\textbf{} & \multirow[t]{6}{*}{\textbf{Enc}} & \textbf{T5-3b} & $60.4 \pm 9.3$ & $34.8 \pm 3.8$ & $34.2 \pm 3.9$ & $29.0 \pm 1.6$ & $39.6$ \\
+\textbf{} & \textbf{} & \textbf{BERT-Large} & $47.0 \pm 16.3$ & $8.0 \pm 2.7$ & $27.7 \pm 6.1$ & $13.1 \pm 1.7$ & $24.0$ \\
+\textbf{} & \textbf{} & \textbf{Flan-UL2} & $64.5 \pm 9.2$ & $42.9 \pm 3.1$ & $35.9 \pm 3.9$ & $32.5 \pm 0.5$ & $44.0$ \\
+\textbf{} & \textbf{} & \textbf{ModernBERT-embed} & $37.6 \pm 4.7$ & $21.5 \pm 2.6$ & $15.4 \pm 6.4$ & $18.3 \pm 0.6 $ & $23.2$ \\
+\textbf{} & \textbf{} & \textbf{sentence-t5-xxl} & $63.4 \pm 4.7$ & $43.0 \pm 2.4$ & $33.4 \pm 6.7$ & $31.4 \pm 2.2$ & $42.8$ \\
+\textbf{} & \textbf{} & \textbf{all-roberta-v1} & $53.3 \pm 5.0$ & $39.0 \pm 2.8$ & $32.8 \pm 4.6$ & $31.8 \pm 0.5$ & $39.23$ \\
+\cline{1-8} \cline{2-8}
+\end{tabular}
+
+}
+
+\end{table*}
+
+\begin{table*}[tb]
+
+\footnotesize
+\centering
+\caption{\textbf{Decoder vs. encoder language models.} Using the Ettin model family~\citep{weller_ettin_2025}, we compare the effects of pretraining objectives on visual alignment with consistent training data and model sizes. In these experiments, decoder-based models consistently outperform encoders.}
+\label{tab:enc_vs_dec_apdx}
+\begin{tabular}{llrrrrr}
+\toprule
+\# Params. [M] & Language Model & AWA2 & CUB & FGVCAircraft & ImageNet$^+$ & Average \\
+\midrule
+\multirow[t]{3}{*}{\textbf{17}} & \textbf{Decoder (Avg)} & $24.2$ & $31.2$ & $16.0$ & $12.3$ & $20.9$ \\
+\textbf{} & \textbf{Decoder (Last)} & $35.7$ & $29.7$ & $10.6$ & $12.6$ & $22.1$ \\
+\textbf{} & \textbf{Encoder (Avg)} & $20.6$ & $27.7$ & $16.7$ & $12.4$ & $19.4$ \\
+\multirow[t]{3}{*}{\textbf{32}} & \textbf{Decoder (Avg)} & $26.7$ & $29.4$ & $16.0$ & $14.2$ & $21.6$ \\
+\textbf{} & \textbf{Decoder (Last)} & $36.5$ & $24.3$ & $9.9$ & $14.6$ & $21.3$ \\
+\textbf{} & \textbf{Encoder (Avg)} & $20.4$ & $30.9$ & $16.5$ & $13.8$ & $20.4$ \\
+\multirow[t]{3}{*}{\textbf{68}} & \textbf{Decoder (Avg)} & $32.0$ & $27.6$ & $19.9$ & $16.9$ & $24.1$ \\
+\textbf{} & \textbf{Decoder (Last)} & $37.5$ & $21.5$ & $20.7$ & $17.8$ & $24.4$ \\
+\textbf{} & \textbf{Encoder (Avg)} & $21.1$ & $30.2$ & $18.5$ & $14.7$ & $21.1$ \\
+\multirow[t]{3}{*}{\textbf{150}} & \textbf{Decoder (Avg)} & $38.3$ & $29.0$ & $16.6$ & $19.3$ & $25.8$ \\
+\textbf{} & \textbf{Decoder (Last)} & $39.8$ & $26.5$ & $24.4$ & $20.6$ & $27.8$ \\
+\textbf{} & \textbf{Encoder (Avg)} & $33.1$ & $30.5$ & $16.3$ & $17.8$ & $24.5$ \\
+\multirow[t]{3}{*}{\textbf{400}} & \textbf{Decoder (Avg)} & $36.9$ & $32.1$ & $21.3$ & $21.7$ & $28.0$ \\
+\textbf{} & \textbf{Decoder (Last)} & $37.4$ & $28.2$ & $26.4$ & $24.3$ & $29.1$ \\
+\textbf{} & \textbf{Encoder (Avg)} & $35.3$ & $30.0$ & $17.8$ & $19.6$ & $25.7$ \\
+\multirow[t]{3}{*}{\textbf{1000}} & \textbf{Decoder (Avg)} & $48.4$ & $32.8$ & $21.9$ & $25.5$ & $32.1$ \\
+\textbf{} & \textbf{Decoder (Last)} & $46.8$ & $31.7$ & $20.4$ & $29.3$ & $32.1$ \\
+\textbf{} & \textbf{Encoder (Avg)} & $41.8$ & $32.3$ & $19.2$ & $25.3$ & $29.6$ \\
+\bottomrule
+\end{tabular}
+
+\end{table*}

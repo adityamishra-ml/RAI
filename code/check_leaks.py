@@ -263,7 +263,7 @@ def main():
     ap.add_argument("--ids", nargs="*", help="only these arxiv ids")
     ap.add_argument("--model", default="gpt-5.6-sol")
     ap.add_argument("--overwrite", action="store_true", help="re-check papers that already have leaks.json")
-    ap.add_argument("--workers", type=int, default=8, help="parallel API calls")
+    ap.add_argument("--workers", type=int, default=16, help="parallel API calls")
     ap.add_argument("--chunk-chars", type=int, default=150_000, help="split longer input.tex into chunks")
     ap.add_argument("--max-tokens", type=int, default=16_000, help="max_completion_tokens (incl. reasoning)")
     ap.add_argument("--reasoning-effort", default="high", help="low|medium|high|none")

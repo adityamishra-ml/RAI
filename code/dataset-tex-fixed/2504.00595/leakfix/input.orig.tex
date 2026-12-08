@@ -1,0 +1,302 @@
+% paper_id: 2504.00595
+% compute information is masked as [REDACTED]
+\title{Open-Qwen2VL: Compute-Efficient Pre-Training of Fully-Open Multimodal LLMs on Academic Resources}
+
+\begin{center}
+
+\end{center}
+
+\section{Introduction}
+
+ Different from conventional Vision-Language Models (VLMs)~\citep{clip,ALIGN}, trained on image-text caption data from scratch with small model size, the MLLMs are typically constructed on a well-trained text-only LLM and then continually pre-trained on diverse large-scale multimodal data.  In Table~\ref{tab:openness}, we compare the openness of recent SOTA MLLMs of VILA~\citep{lin2024vila}, MM1~\citep{mm1.5}, Ideflics~\citep{idefics2}, BLIP-3~\citep{blip3}, Llama-3.2-Vision~\citep{llama3}, Phi-3.5-Vision~\citep{abdin2024phi}, and Qwen2VL~\citep{qwen2vl}. Even if most of the SOTA MLLMs release their base or instruction-tuned model checkpoints, their killer secrets of data filtering techniques, sequence packing scripts, pre-training data, training codebase, etc are completely close-source, in which they even hide such technical details in their technical reports.
+
+In this work, we introduce \emph{Open-Qwen2VL}, a 2B-parameter MLLM which outperforms close-source Qwen2-VL-2B on various multimodal benchmarks and achieves outstanding compute efficiency. \emph{Open-Qwen2VL} is pre-trained on approximately 5B well-curated high-quality caption data tokens, which is 0.36\% of 1.4T multimodal tokens of Qwen2-VL~\citep{qwen2vl} pre-training. Such remarkable data-efficiency enables us to perform the pre-training on academic-level computing resources of 8*[REDACTED]-40G [REDACTED]. In addition, we conduct compressive visual projector~\citep{yao2024deco} to scale-down 729 image patches to 144 visual tokens and perform multimodal sequence packing to further enhance the pre-training efficiency.
+
+We perform comprehensive ablation studies on pre-training data mixture strategies and data filtering models. The best pre-training data consists of CC3M-CC12M-SBU~\citep{sbu,cc12m} caption dataset curated by CLIP and DataComp-Medium caption dataset curated by both the DFN-CLIP and MLM-Filter. Adopting efficient MLLM as the data filtering model significantly enhances the model capabilities on various benchmarks. Additionally, we scale up the visual supervised fine-tuning (SFT) data to 10M level~\citep{mammothvl} to further enhance the model capabilities.
+
+We open-source everything to the community to help easy and convenient reproductions to our model \emph{Open-Qwen2VL}, including the data filtering details, sequence packing scripts, pre-training data in webdataset format, training codebase based on FSDP, and both base model and instruction-tuned model checkpoints. Meanwhile, our open-source codebase is the first comprehensive solution that supports all stages of Multimodal Large Language Model training, including large-scale caption data preparation, quality score generation, data filtering, multimodal sequence packing, pre-training, supervised fine-tuning, and evaluations on multimodal benchmarks. We redefine "fully open" for multimodal LLMs as the complete release of: 1) the training codebase, 2) detailed data filtering techniques, and 3) all pre-training and supervised fine-tuning data used to develop the model. We wish to demonstrate that the research on pre-training is not only a game for giant tech companies and encourage the academic community to work on pre-training data and pipeline research even with very limited computing resources.
+
+\section{Compute-Efficient Multimodal Pre-Training}
+
+\subsection{Dataset Choices and High-Quality Data Filtering}
+
+The current advanced multimodal LLMs are continually pre-trained on a large-scale image-text caption dataset. In addition to image-text caption dataset, some of latest MLLMs like VILA\citep{lin2024vila}, MM1\citep{mckinzie2024mm1}, DeepSeek-VL2~\citep{deepseekvl2} also mix the image-text interleaved data with caption data for multimodal pre-training. Mixing image-text caption data and interleaved data will enhance the multimodal in-context learning and multi-image reasoning capabilities of MLLMs. However, MM1~\citep{mckinzie2024mm1} demonstrates introducing image-text interleaved documents into pre-training data will reduce the zero-shot single-image reasoning and understanding capabilities of base MLLMs. Thus, to control the scale of pre-training data and ensure the pre-training efficiency, \emph{Open-Qwen2VL} focuses on the pre-training paradigm on image-text caption data only.
+
+To motivate the easy reproduction to our work from the community, we choose 4 most popular image-text caption datasets shown in Table~\ref{tab:image-text-caption-data}, which are widely used in open-source vision-language model pre-training. BLIP-1~\citep{blip} releases the high-quality caption data curated from a combination of CC3M-CC12M-SBU (CCS) using CLIP-based~\citep{clip,hessel2021clipscore} filtering. LAION-400M~\citep{laion400m} implements a strict 0.3 threshold based on CLIP image-text cosine similarity to curate its high-quality dataset of 400M image-text caption pairs. We download the CCS and LAION caption datasets based on the release image-urls using img2dataset~\citep{beaumont-2021-img2dataset} tool. We only download 15M LAION data to perform controlled-size data mixture ablation studies in Section~\ref{sec:ablation-data-mix}.
+
+Secondly, we choose DataComp-Medium-128M~\citep{datacomp} as another pre-training data choice. Based on the leaderboard of DataComp medium filtering track performance, Data-Filtering-Network (DFN)~\citep{dfn} is the top-1 independent data filter on the leaderboard\footnote{\url{https://www.datacomp.ai/dcclip/leaderboard.html}}. We successfully download 99.8M out of 128M original released 128M DataComp-Medium data. Then we adopt the official resharder script\footnote{\url{https://github.com/mlfoundations/datacomp/blob/main/resharder.py}} to select the DFN-curated high-quality subset based on the released top-15\% data uids from DFN\footnote{\url{https://huggingface.co/datasets/apf1/datafilteringnetworks\_2b/blob/main/datacomp_medium_dfn_20m_inds.npy}}. It is worth noting that the DFN only releases the top-15\% curated data rather than the DFN model checkpoint. Thus, it is impossible to change the retained data fraction based on the quality scores generated by DFN-model. For DataComp-DFN high-quality dataset, finally we get 15M image-text caption data.
+
+The MLLM-based data filtering method emerges since the introduction of MLM-Filter~\citep{mlm-filter}, in which these methods adopt efficient MLLM as the high-quality data filter instead of CLIP model. MLM-Filter provides four distinct image-text data quality metric for high-quality data filtering, including image-text matching (ITM), object detail fulfillment (ODF), caption text quality (CTQ), and semantic understanding (SU). Based on the conclusions from ATIQE~\citep{atiqe}, the Semantic Understanding (SU) quality metric yields the best performance for MLLMs trained on the high-quality data curated from such metric. Thus, we generate the SU quality scores for DataComp-Medium data using \texttt{mlm-filter-qwen2.5-1.5b-gpt4o}\footnote{\url{https://huggingface.co/weizhiwang/mlm-filter-qwen2.5-1.5b-gpt4o}} data filtering model and set filtering score threshold as 85 out of 100. With such threshold, We get 8M MLM-Filter curated data and union them with DFN-15M. After deduplication, we get 19.9M high-quality data.
+
+\begin{table*}[tb]
+
+\centering
+\small
+
+\scalebox{0.85}{
+\begin{tabular}{lllll}
+\hline
+\toprule
+\multirow{2}{*}{\textbf{ID}} &
+\multirow{2}{*}{\textbf{Dataset}}
+& \multirow{2}{*}{\begin{tabular}[l]{@{}l@{}}\textbf{Filtering} \\ \textbf{Model}\end{tabular}}
+& \multirow{2}{*}{\begin{tabular}[l]{@{}l@{}}\textbf{\#Image-Text} \\ \textbf{Pairs}\end{tabular}}
+& \multirow{2}{*}{\textbf{Resources}}  \\
+& & & \\
+\midrule
+1 & CCS & CLIP & 8.5M & \url{https://github.com/salesforce/BLIP} \\
+2 & DataComp & DFN & 15M & huggingface:apf1/datafilteringnetworks\_2b \\
+3 & LAION & CLIP & 15M &  \url{https://github.com/salesforce/BLIP} \\
+4 & DataComp & MLMFilter \& DFN & 19.9M & huggingface:weizhiwang/Open-Qwen2VL-Data \\
+\bottomrule
+\hline
+\end{tabular}
+}
+
+\caption{Image-Text Caption Datasets for \emph{Open-Qwen2VL} pre-training.}
+
+\label{tab:image-text-caption-data}
+\end{table*}
+
+\subsection{Model Architecture with Low-to-High Image Resolution}
+We adopt a simple architecture with Qwen2.5-1.5B-Instruct LLM Backbone~\citep{qwen2.5}, Adaptive Average-Pooling Visual Projector~\citep{yao2024deco}, and SigLIP-SO-400M Vision Encoder~\citep{siglip}. Specifically, the Adaptive Average-Pooling Visual Projector contains an Adaptive Average-Pooling layer followed by a two-layer MLP. With the Adaptive Average-Pooling layer, we can scale the 729 output visual patches from SigLIP to any resolution. We adopt 144 visual tokens for representing an image in the pre-training stage and scale up the resolution to vanilla 729 visual tokens in SFT stage. Such low-to-high image resolution significantly enhances the MLLM pre-training efficiency and does not hurt the high-resolution image understanding of the final MLLM after SFT stage.
+
+\emph{Open-Qwen2VL} does not adopt advanced designs of 2d-Multimodal RoPE~\citep{qwen2vl} and naive dynamic resolution~\citep{qwen2vl} to save computes and ensure the training efficiency. Moreover, for academic computing resources, downloading images and saving in original resolution require huge disk space, which is unavailable in most of academic institutions. During our data downloading process with \texttt{img2dataset}~\citep{beaumont-2021-img2dataset}, we resize the smaller side of the image to 512 pixels and keep the aspect ratio, which makes us not able to adopt naive dynamic resolution in the pre-training stage.
+
+For both the pre-training and SFT stages, we freeze the parameters of vision encoder and make the parameters of projector and LLM backbone trainable to save more computes. However, recent studies~\citep{qwen2vl,mm1.5} demonstrate that making the vision encoder trainable can further enhance the visual understanding capabilities of the MLLMs. We leave it as an ablation study for investigations.
+
+\begin{figure}
+% [figure omitted]
+\end{figure}
+
+\begin{algorithm}[!htb]
+\small
+\caption{Multimodal Sequence Packing}
+\begin{algorithmic}[1]
+\Require
+\State $\mathcal{D}$: Set of image-text caption data
+\State $L$: Maximum context length
+\State $p$: Padding token
+\Ensure Packed sequences within context length $L$
+\Function{PackSequences}{$\mathcal{D}, L, p$}
+\State $I \gets \emptyset$ \Comment{Initialize items dictionary}
+\ForAll{$d \in \mathcal{D}$}
+\State $(T_d, V_d) \gets \text{ProcessCaption}(d)$ \Comment{Get text tokens and visual tokens}
+\State $len_d \gets |T_d| + |V_d|$ \Comment{$|V_d|=144$}
+\State $I[d] \gets len_d$
+\EndFor
+
+\State $I \gets \text{SortByLength}(I)$ \Comment{Sort in descending order}
+\State $B \gets \emptyset$ \Comment{Initialize bins}
+
+\ForAll{$(d, len_d) \in I$}
+    \State $placed \gets \text{false}$
+    \ForAll{$bin \in B$}
+        \If{$\sum_{(d', len') \in bin} len' + len_d \leq L$}
+            \State $bin.\text{append}((d, len_d))$
+            \State $placed \gets \text{true}$
+            \State \textbf{break}
+        \EndIf
+    \EndFor
+    \If{$\neg placed$}
+        \State $B.\text{append}(\{(d, len_d)\})$
+    \EndIf
+\EndFor
+
+\State $P \gets \emptyset$ \Comment{Initialize packed sequences}
+\ForAll{$bin \in B$}
+    \State $T_{bin} \gets \emptyset$ \Comment{Concatenated text tokens}
+    \State $V_{bin} \gets \emptyset$ \Comment{Concatenated PIL images}
+    \ForAll{$d \in bin$}
+        \State $T_{bin}.\text{append}(T_d)$
+        \State $V_{bin}.\text{append}(V_d)$
+    \EndFor
+
+    \If{$|T_{bin}| < L$}
+        \State $T_{bin}.\text{pad}(p, L)$ \Comment{Pad to context length}
+    \EndIf
+
+    \State $P.\text{append}((T_{bin}, V_{bin}))$
+\EndFor
+
+\Return $P$
+\EndFunction
+\end{algorithmic}
+\label{algo:sequence-packing}
+\end{algorithm}
+
+\subsection{Multimodal Sequence Packing}
+Because the large-scale image-text data are varied in its length, simply batchfying a set of examples based on similar length and padding them to the longest sequence will lead to a large portion of padding tokens in each training batch. Such a large amount of padding tokens will result in heavy compute-waste and training inefficiency. Thus, we introduce multimodal sequence packing to regroup the image-text caption data into sequence groups closest to 4096 context length.
+
+The algorithm for the multimodal sequence packing is presented in Algorithm~\ref{algo:sequence-packing}. Since we download and pack all image-text caption data into webdataset format and each webdataset tar file contains exactly 10k image-text caption data, the proposed multimodal sequence packing intends to regroup such 10k pairs into a set of multimodal sequences with 4096 context length.
+
+The multimodal sequence packing involves three major steps: computing the multimodal length of each image-text caption sample, regroup data into several bins in which the total length of each bin is closest to 4096, and concatenate the input\_ids vectors and pillow-format images. We adopt First-fit-decreasing (FFD) bin packing algorithm~\citep{johnson1973near} to pack each image-text caption data into several bins. We also follows LLaVA to insert an <image> placeholder token at the beginning of each image-text caption. We use the default end-of-sequence token, <|im\_end|> token as the separator between each image caption text.
+
+We store each packed multimodal sequence to a pickle file, because pickle support storing data in different formats like pillow-image and torch input\_ids tensor in one file. Finally, each pickle file contains the following dictionary for each packed multimodal sequence:
+\begin{itemize}
+
+    \item ``images``: a list of pillow image objects;
+    \item ``input\_ids``: torch Long Tensor with image placeholder token;
+    \item ``lengths``: a list of integers to record the multimodal length of each image-text caption data.
+\end{itemize}
+
+\subsection{Training Infrastructure and Codebase}
+We develop our training codebase based on Prismatic-VLM~\citep{karamcheti2024prismatic}. The original codebase only supports SFT on single-image instructions and we heavily modify its dataloader and batch preparation to support the multimodal packed sequences with multiple-images in one sequence. We retain its Fully-Sharded Distributed Parallel (torch-FSDP) trainer, which we find that it significantly accelerates the training compared with LLaVA codebase using DeepSpeed-Zero3. Although FSDP and DeepSpeed-Zero3 utilize the same model sharding algorithm, our FSDP-based implementation achieves approximately 17\% faster for each training step than the DeepSpeed implementation, consistent with findings reported by~\citet{karamcheti2024prismatic}.
+
+\begin{table*}[t]
+
+\small
+\centering
+\begin{tabular}{l | cccc}
+\hline
+\toprule
+\multirow{3}{*}{\textbf{Benchmark}} & \multicolumn{4}{c}{\textbf{Data Mixture}}  \\
+& 1 + 2 & 1 + 3 & 1 + 2 + 3 & 1 + 4 \\
+& (23.5M) & (23.5M) & (38.5M) & (28.4M) \\
+\midrule
+\multicolumn{5}{c}{\textit{General Benchmark}} \\
+\midrule
+$\rm MMMU_{val}$ &\bf 38.9 & 37.2 & 36.7 & 38.0 \\
+$\rm MMBench_{dev}$ & 75.6 & 75.9 & 75.9 &\bf 77.3 \\
+$\rm SEEDBench-Img_{dev}$ & 68.9 &\bf 69.6 & 68.9 & 68.7 \\
+MMStar & 39.6 &\bf 41.7 &\bf 41.7 & 41.3 \\
+\midrule
+\multicolumn{5}{c}{\textit{OCR VQA}} \\
+\midrule
+$\rm AI2D_{test}$ & 56.3 & 55.5 &\bf 57.3 & 56.8 \\
+$\rm TextVQA_{val}$ & 55.1 &\bf 57.4 &\bf 57.4 & 57.0 \\
+\midrule
+\multicolumn{5}{c}{\textit{Math Reasoning}} \\
+\midrule
+$\rm MathVista_{testmini}$ & 28.6 & 28.1 &\bf 28.7 & 28.6 \\
+\midrule
+\multicolumn{5}{c}{\textit{Hallucination}} \\
+\midrule
+POPE & 79.2 &\bf 80.1 & 77.7 &\bf 80.1 \\
+\midrule
+Average & 55.3 & 55.4  & 55.5 &\bf 56.0 \\
+\bottomrule
+\hline
+\end{tabular}
+\caption{Benchmark performance of MLLMs pre-trained on different pre-train data mixture and fine-tuned on controlled LLaVA-665k instructions. Remarks for each dataset: 1: CCS-CLIP; 2: DataComp-DFN; 3: LAION-CLIP; 4: DataComp-MLM-Filter \& DFN.}
+\label{tab:mllm_pretrain_datamixture}
+
+\end{table*}
+
+\subsection{Ablations on the Data Mixture}
+\label{sec:ablation-data-mix}
+After preparing and sequentially-packing the 4 image-text caption dataset, we conduct ablation studies to investigate the effects of different data mixtures to the performance of final MLLMs. Since there is 16 combinations between the four datasets, we only consider 4 combinations. The CCS-CLIP data is fixed and we incrementally add other three datasets with it. For each dataset group, we pre-train the MLLM for one epoch on packed multimodal sequences and then fine-tune the base MLLM on LLaVA-665k instruction dataset~\citep{llava2}. The training details and hyperparameters are available in Appendix Table~\ref{tab:mllmsetting}. Then we evaluate each model ablations on multimodal benchmarks of AI2D-test~\citep{ai2d}, TextVQA-val~\citep{singh2019textvqa}, POPE~\citep{pope}, MMMU-val~\citep{yue2024mmmu}, MMBench-v1.0-dev~\citep{mmbench}, SEEDBench-imge-dev~\citep{seedbench}, MMStar~\citep{mmstar}, and MathVista-test-mini~\citep{lu2023mathvista}.
+
+\paragraph{Results.} The benchmark results of each pre-trained and fine-tuned MLLM using different data mixtures are presented in Table~\ref{tab:mllm_pretrain_datamixture}. Since the DataComp-DFN and LAION are both web-crawled data and adopt similar CLIP-based data filtering techniques, the data mixtures of these two dataset with CCS achieves very similar model performance.   We suppose that MLLM-based data filter may introduce a different data distribution into the pre-training set, which brings new knowledge for enhancing the MLLM capabilities.
+
+Finally, the pre-training of Open-Qwen2VL on the best data mixture takes about [REDACTED]-40G [REDACTED] hours, and the SFT on LLaVA-665k instructions takes [REDACTED]-40G [REDACTED] hours.
+
+\section{Scaling-Up Supervised Fine-Tuning}
+
+\subsection{SFT Dataset}
+After the ablation studies on the pre-training mixture, we further scale-up the visual SFT data from LLaVA-665k~\citep{llava2} to MAmmoTH-VL-10M~\citep{mammothvl} to further enhance the understanding and reasoning capabilities of MLLM. We only use the 10M single-image subset for visual SFT and do not include the additional LLaVA-OneVision-2M for further SFT on mixed image and video data. The MAmmoth-VL-10M data requires over 200GB CPU memory if the original LLaVA-style dataloader is adopted to load the full 10M json file data into memory in distributed multi-process. To comply with the limited CPU memory of our server, we store each data sample in the 10M full json data into single json file, and meanwhile generate a 10M-indices file for loading into the memory. Each index contains the path to the data sample json, the boolean value of text-only or image-text data, and the pre-computed image-text data length for batchfying. The SFT hyperparameters also follow Appendix Table~\ref{tab:mllmsetting}.
+
+\begin{figure}
+% [figure omitted]
+\end{figure}
+
+\begin{table*}[ht]
+
+\centering
+\small
+\setlength{\tabcolsep}{1.0mm}{
+\scalebox{0.96}{
+\begin{tabular}{l c c c c}
+\hline
+\toprule
+\textbf{Models} & \textbf{InternVL2.5-2B-MPO} & \textbf{DeepSeekVL-2-Tiny} & \textbf{Qwen2-VL-2B-Ins} & \textbf{\emph{Open-Qwen2VL}} \\
+\midrule
+\# Pretrain Tokens & 277B & 8.1T & 1.4T &  5B   \\
+\midrule
+\multicolumn{5}{c}{\textit{General Benchmark}} \\
+\midrule
+$\rm MMMU_{val}$ & \textbf{41.2} & 39.6 & \underline{41.1} & 39.8 \\
+$\rm MMBench_{dev}$ & \underline{72.5} & 68.3 & 68.8 & \textbf{80.9} \\
+$\rm SEEDBench_{dev}$ & \textbf{73.2} & \underline{72.5} & 72.0 & \underline{72.5} \\
+MMStar & \textbf{54.3} & \underline{49.9} & 46.3 & \underline{49.7} \\
+\midrule
+\multicolumn{5}{c}{\textit{OCR VQA}} \\
+\midrule
+$\rm AI2D_{test}$ & \textbf{75.3} & \underline{74.6} & 72.3 & 66.3 \\
+$\rm TextVQA_{val}$ & 77.2 & \textbf{80.5} & \underline{78.8} & 63.3 \\
+\midrule
+\multicolumn{5}{c}{\textit{Math Reasoning}} \\
+\midrule
+$\rm MathVista_{testmini}$ & \textbf{55.3} & \underline{54.5} & 48.0 & 53.1 \\
+\midrule
+\multicolumn{5}{c}{\textit{Hallucination}} \\
+\midrule
+POPE & \textbf{89.8} & \underline{88.8} & 87.6 & 84.4 \\
+\bottomrule
+\hline
+\end{tabular}
+}
+}
+\caption{Benchmarks performance of \emph{Open-Qwen2VL} and other 2B-parameter state-of-the-art MLLMs.}
+
+\label{tab:mllm_sft_final}
+\end{table*}
+
+\subsection{Scaling Effects and Results}
+We save the checkpoints for every 2M sft instructions, which is 15625 steps under the batch size of 128. We illustrate the benchmark performance of each saved checkpoint in Figure~\ref{fig:scaling_sft}. We can conclude that scaling-up SFT remarkably improves model performance on various multimodal benchmarks. Most of the benchmarks like POPE, MMMU, MMBench, and SEEDBench performance converges at the SFT scale of 8M instructions and do not improve for the final 2M data. The curves of TextVQA and MathVista performance vary from others, which present a steady improvement over the data scale. It might be caused by the lack of such pre-training math or OCR data in our curated pre-training caption dataset, making the visual math reasoning and text-based VQA become out-of-distribution tasks. For the general-pupose knowledge-based benchmarks of MMMU, SEEDBench, and MMStar, we even observe the slight performance degradation in the final 6M instruction tuning data.
+
+We compare the final \emph{Open-Qwen2VL} model with the state-of-the-art partially-open MLLMs of InternVL2.5-2B-MPO~\citep{internvl-2.5-mpo}, DeepSeekVL-2-Tiny~\citep{deepseekvl2}, and Qwen2-VL-2B-Instruct~\citep{qwen2vl} on a set of general multimodal benchmarks, OCR VQA datasets, multimodal math reasoning benchmark, and hallucination benchmark. Concluded from the results in Table~\ref{tab:mllm_sft_final}, \emph{Open-Qwen2VL} demonstrates competitive performance across benchmarks compared to other 2B-parameter state-of-the-art MLLMs. It particularly excels in MMBench, achieving the highest score of 80.9, while maintaining comparable performance in SEEDBench and MMStar benchmarks.   This is because the pre-training data of \emph{Open-Qwen2VL} does not include the OCR-specific caption dataset like SynthDoG~\citep{synthdog} or LAIONCOCO-OCR~\citep{laioncoco-ocr}. Simply introducing such OCR-related pre-training data will significantly enhance the OCR-VQA task performance of MLLMs.
+
+\section{Analysis}
+
+\subsection{Impacts of Sequence Packing on Multi-Image In-Context Learning and Reasoning. } Flamingo~\citep{flamingo} proposes MultiModal MassiveWeb (M3W) dataset to construct pseudo interleaving data structure using caption data to elicit the multimodal in-context learning capabilities of MLLMs. The multimodal sequence packing also constructs similar pseudo image-text interleaving data strcture. Thus, we conduct experiments to evaluate the few-shot multimodal in-context learning capabilities of the pre-trained base MLLM trained on packed multimodal sequences. We evaluate the base non-sft MLLM trained on the caption data mixture of CCS-CLIP and DataComp-MLM-Filter \& DFN on GQA, VQA-v2, VizWiz, OKVQA, and Text-VQA datasets. This base model is the best model we get based on the ablation studies on the pre-training data mixture in Table~\ref{tab:mllm_pretrain_datamixture}. We select 5 random seeds for the 8-shot multimodal in-context learning experiments and report the average performance over the 5 random seeds. The results in Table~\ref{tab:mmicl} demonstrate that the base MLLM trained with packed multimodal sequences can learn from multimodal demonstration examples for completing the task well. The 8-shot in-context learning can gain +3\% to +12\% performance improvements on VQA dataset compared with 0-shot reasoning. This also demonstrates the necessity and significance of performing multimodal sequence packing as it can enhance the multimodal in-context learning capabilities of the MLLMs.
+
+\subsection{Impact of Unfreezing Vision Encoder Parameters.}
+Most of the state-of-the-art MLLMs like InternVL-2.5~\citep{internvl-2.5} demonstrate that making the vision encoder trainable during the SFT stages will enhance the multimodal understanding capabilities of MLLMs. Therefore, we perform such ablation studies on our base non-sft MLLM pre-trained on CCS+DataComp-MLM-Filter\&DFN data mixture. We use the LLaVA-665k data as the visual SFT dataset and evaluate the two SFT-ed MLLMs with frozen and trainable vision encoder during the SFT stage. The results in Table~\ref{tab:ablation-frozen-vision-encoder} demonstrates that make the vision encoder parameters trainable during SFT stage can achieve better average performance while there is significant performance degradation on MMMU benchmark.
+
+\appendix
+\section{Training Settings of MLLM Pre-Training}
+\label{appendix:details}
+The training details and hyperparameters for MLLM pre-training are presented in Tab.~\ref{tab:mllmsetting}. The pre-training is only one-stage process. We do not follow Qwen-VL or DeepSeek-VL to split the MLLM pre-training into two stages of VL alignment and VL pre-training.
+
+\begin{table}[h]
+\begin{center}
+\small
+
+\begin{tabular}{l|cc}
+\hline
+\toprule
+\textbf{Details}  & Pre-Training & Visual SFT \\
+\midrule
+Vision Encoder & SigLIP-so400m-384px & SigLIP-so400m-384px \\
+Visual Projector & 2d Adaptive Average Pooling + MLP & MLP \\
+LLM Backbone & Qwen2.5-1.5B-Instruct & Qwen2.5-1.5B-Instruct  \\
+\# Tokens per Image & 144 & 729 \\
+Context Length & 4096 & 4096 \\
+Sequence Packing & Yes & No \\
+\midrule
+Precision & \texttt{BF16} & \texttt{BF16} \\
+Global Batch Size & 256 & 128 \\
+\# Training Epoch & 1 & 1 \\
+\# GPUs & [REDACTED]-40G & [REDACTED]-40G \\
+Peak LR & 5e-5 & 2e-5 \\
+\# Warmup Steps Ratio & 3\% & 3\% \\
+LR Scheduler & linear-warmup+cosine-decay & linear-warmup+cosine-decay \\
+Weight Decay & 0.01 & 0.1  \\
+\bottomrule
+\hline
+\end{tabular}
+\caption{Training details and hyper-parameters for MLLM pre-training and visual supervised fine-tuning.}
+\label{tab:mllmsetting}
+\end{center}
+\end{table}
+
+\section{Examples}
+
+\begin{figure}
+% [figure omitted]
+\end{figure}
+
+\begin{figure}
+% [figure omitted]
+\end{figure}

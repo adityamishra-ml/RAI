@@ -1,0 +1,933 @@
+% paper_id: 2510.05684
+% compute information is masked as [REDACTED]
+\title{\emph{D2E}: Scaling Vision-Action Pretraining on Desktop Data for Transfer to Embodied AI}
+
+\begin{abstract}
+Large language models leverage internet-scale text data, yet embodied AI remains constrained by the prohibitive costs of physical trajectory collection.
+Desktop environments---particularly gaming---offer a compelling alternative: they provide rich sensorimotor interactions at scale while maintaining the structured observation-action coupling essential for embodied learning.
+We present \textbf{D2E} (Desktop to Embodied AI), a framework that demonstrates desktop interactions can serve as an effective pretraining substrate for robotics embodied AI tasks.
+
+Our framework comprises three components: (1) the OWA Toolkit that unifies diverse desktop interactions into a standardized format with 152× compression, (2) the Generalist-IDM that achieves strong zero-shot generalization across unseen games through timestamp-based event prediction, enabling internet-scale pseudo-labeling, and (3) VAPT that transfers desktop-pretrained representations to physical manipulation and navigation.
+
+These results demonstrate that sensorimotor primitives learned from digital interactions transfer effectively to real-world physical tasks, establishing desktop pretraining as a practical paradigm for embodied AI.
+
+\end{abstract}
+
+\section{Introduction}
+\label{sec:introduction}
+
+Large-scale datasets have driven recent progress in large language models (LLMs)~\citep{kaplan2020scaling, hoffmann2022training}, where pretraining on internet-scale resources enables strong generalization across diverse downstream tasks.
+In contrast, embodied AI has yet to experience such a scaling breakthrough.
+Unlike text, which can be collected from the web with minimum effort, embodied trajectories demand specialized hardware, costly human operation, and complex pipelines for annotation~\citep{roboturk, qin2023anyteleop, fu2024mobile, cheng2024tv, park2024dexhub}.
+As a result, most existing datasets remain relatively small, domain-specific, and fragmented across incompatible formats~\citep{geng2025roboverse}, preventing the emergence of a true ``data flywheel'' for embodied AI.
+
+Desktop interactions---screen, keyboard, and mouse---offer a compelling alternative to scale vision-action learning~\citep{baker2022video,raad2024scaling}.
+
+Gaming interactions, in particular, exhibit complex sensorimotor patterns—navigation, object manipulation, and strategic planning—that mirror many embodied AI challenges, and are widely available at internet scale through shared gameplay videos.
+
+\begin{figure}
+\caption{
+        \small
+        \textbf{Overview of D2E framework.} (1) The OWA Toolkit captures 335.6 hours of rich desktop demonstrations across 31 games, while the OWAMcap format achieves 152× compression compared to existing formats. (2) The Generalist-IDM uses next-event prediction with temporal offset (NEP-$\tau$) to achieve OOD generalization, enabling pseudo-labeling of 1K+ hours of YouTube gameplay. (3) Vision-Action Pretraining transfers desktop-pretrained representations to embodied AI, achieving 96.6\% success on LIBERO manipulation and 83.3\% on CANVAS navigation benchmarks which demonstrates desktop-to-robotics transfer.
+    }
+\end{figure}
+
+We introduce \textbf{D2E (Desktop to Embodied AI)}, a framework that systematically transforms desktop interactions into a scalable pretraining substrate for embodied AI (Figure~\ref{fig:teaser}).
+
+Through OWA, we collected $335$ hours of human demonstrations across $31$ diverse games and applications, establishing a foundation for desktop-based pretraining.
+Desktop data collection is substantially more cost-efficient than robotics data acquisition.
+14 annotators collected our [REDACTED] corpus in [REDACTED], whereas DROID \citep{khazatsky2024droid} required 50 collectors across 13 institutions [REDACTED] to assemble a dataset of comparable scale.
+
+Beyond human demonstrations, we introduce the \textbf{Generalist Inverse Dynamics Model (Generalist-IDM\xspace)} to demonstrate a pathway toward internet-scale data collection.
+
+This generalization capability enables automatic pseudo-labeling of YouTube gameplay videos, expanding our dataset by over $1,000$ hours.
+
+We demonstrate that desktop-pretrained representations transfer meaningfully to physical robotics through \textbf{Vision-Action PreTraining (VAPT)}.
+Models pretrained on our combined desktop corpus show consistent improvements on standardized benchmarks: It achieves a total success rate of 96.6\% on \textit{LIBERO} manipulation~\citep{liu2023libero} and 83.3\% on \textit{CANVAS} navigation~\citep{choi2024canvas}.
+
+\begin{enumerate}
+    \item OWA Toolkit: A framework that contains ocap for synchronized event recording with FHD/QHD 60 Hz support, OWAMcap format for compact storage, and an optimized data pipeline for ML training---achieving up to 152× compression and 41× lower average disk read per image compared to TorchCodec; used to collect [REDACTED] of human demonstrations.
+
+    \item \textbf{Generalist-IDM}: An inverse dynamics model that outperforms game-specific Specialist IDMs, exhibiting out-of-domain generalization and in-context adaptation (e.g., calibrating mouse scale). Trained on OWA-collected data with [REDACTED] ($\sim\$800$), the strong generalization of Generalist-IDM allows us to pseudo-label over 1K+ hours of YouTube gameplay.
+
+    \item \textbf{VAPT foundation model}: A vision-action pretrained model trained on 1.3K hours of desktop data from OWA and Generalist-IDM pseudo-labeling, transferring desktop knowledge to robotics.
+\end{enumerate}
+
+\section{Open-World Agents Toolkit}
+\label{sec:owa_toolkit}
+
+\begin{figure}
+\caption{
+        \small
+        \textbf{OWA Toolkit's recording and storage architecture.} (Left) ocap recorder captures perfectly synchronized multimodal streams—video (60 FPS), audio, mouse events, keyboard inputs, and window states—with precise time alignment, enabling accurate reconstruction of desktop interactions. (Right) OWAMcap format revolutionizes desktop data storage through its dual-layer architecture: standardized MCAP container for crash-safe metadata and event logging, paired with external media referencing for optimized video storage using H.265 codec (217× compression). This design achieves dramatic storage reduction—152× for VPT dataset (1.06 TiB → 7.12 GiB) and 34.45× for CS:GO dataset (689 GiB → 20 GiB)—while maintaining event fidelity and enabling efficient random access for training.
+    }
+\end{figure}
+
+We introduce the \textbf{Open-World Agents (OWA) Toolkit} alongside large-scale desktop data, establishing both the infrastructure and data foundation for embodied AI research.
+The toolkit provides a unified interface~\citep{zhang2024ufo, zhang2025ufo2} for capturing interaction patterns across diverse applications without domain-specific action space definitions, while our data release demonstrates the practical scalability and diversity achievable through this standardized approach.
+
+\subsection{\texttt{ocap}: Synchronized Desktop Recorder}
+
+Existing desktop recording tools lack critical features for desktop data collection.
+Content creation tools like OBS Studio~\citep{obs2024studio} focus on streaming quality, while action modeling requires synchronized input event logging to capture the precise keyboard and mouse actions that caused visual changes.
+The \texttt{ocap} (Omnimodal CAPture) tool addresses this gap by capturing desktop signals in a synchronized manner, recording video, audio, keyboard, and mouse interactions with high temporal precision.
+Figure~\ref{fig:owa_toolkit} (Left) illustrates an event timeline where these multimodal streams are well synchronized.
+By leveraging hardware acceleration using Windows APIs, we achieve real-time FHD/QHD recording at 60 Hz on consumer-grade [REDACTED] with low overhead, ensuring that normal user activities remain unaffected and effectively lowering the hardware barrier for large-scale data collection.
+Implementation details are in Appendix~\ref{app:owa_toolkit_details}.
+
+\subsection{OWAMcap: Standardized Data Format}
+
+Prior desktop datasets suffer from storage inefficiency and poor random access capabilities.
+Existing approaches~\citep{baker2022video,pearce2022counter} either store image-encoded frames in monolithic tables unsuitable for real-time recording, or use formats like JSONL that lack proper indexing and crash-safety.
+To address these limitations, we introduce OWAMcap (Figure~\ref{fig:owa_toolkit}, Right), which extends the industry-standard MCAP format~\citep{foxglove2022mcap}—widely adopted in robotics for multimodal sensor logging and providing efficient indexing, crash-safe writes, and broad ecosystem support—with two key desktop-specific additions.
+
+First, we define standardized message schemas for desktop events (screen, keyboard, mouse) based on Windows APIs, enabling unified processing across different datasets without complex post-processing logic.
+Unlike other formats (e.g., RLDS~\citep{ramos2021rlds}) that lack solid message definitions, our standardized schemas allow users to process identical message sets through a single pipeline for foundation model training.
+
+Second, MediaRef enables efficient video storage while maintaining MCAP compatibility.
+Raw video captures and image encoding approaches like PNG are prohibitively large for foundation model training, making efficient compression essential.
+MediaRef addresses this by enabling modern video codecs (H.265), achieving $217\times$ compression over raw captures and $68\times$ over PNG while maintaining sufficient visual quality for agent training (Table~\ref{tab:compression_performance}).
+
+\subsection{Optimized Data Pipeline}
+
+Training foundation models on OWAMcap data requires specialized data loading strategies to maximize throughput, as I/O and data pipeline bottlenecks have been identified as critical limitations in large-scale video model training~\citep{zhao2023training, leclerc2023ffcv}. We present a four-stage optimized pipeline: (1) Media transcoding with optimized x264 parameters for consistent random access; (2) Event dataset conversion to HuggingFace datasets~\citep{lhoest-etal-2021-datasets} format for efficient sequential and random access; (3) Fixed Sequence Length Dataset (FSLDataset) generation through tokenization and packing to maximize training throughput; (4) On-the-fly media loading with adaptive batch decoding that defers expensive media operations until training time. Our complete data pipeline optimizations are detailed in Appendix~\ref{app:data_pipeline_optimizations}, with comprehensive benchmark configurations provided in Appendix~\ref{app:benchmark_configuration}.
+
+\paragraph{Fixed Sequence Length Dataset (FSLDataset)}
+To optimize training throughput, we introduce FSLDataset that packs sequences to uniform lengths while preserving episode structure. Unlike conventional random concatenation, FSLDataset sequentially lists events within each episode up to the maximum sequence length, terminating at episode completion. This design enables consistent batch processing and converts fine-grained random access into coarse, coalesced patterns for improved I/O efficiency.
+
+\paragraph{Adaptive Batch Decoding Strategy}
+Video decoding requires seeking to a keyframe and then sequentially decoding subsequent frames, since compressed video formats do not support independent decoding of arbitrary frames.
+To address this constraint, our adaptive batch decoding algorithm operates as follows: (1) seek to the target frame; (2) demux and decode until a keyframe is encountered; (3) upon hitting a keyframe, resume seeking to the target frame.
+This strategy ensures stable performance across fine-grained, coarse-grained, and mixed access patterns.
+
+\paragraph{Benchmarking Media Decoding on FSLDataset}
+We evaluate our optimized pipeline on a representative FSLDataset containing 64 episodes of [REDACTED] Minecraft gameplay at 640×360 resolution and 20 Hz.
+The baseline uses single-frame decoding per frame, while TorchCodec and our approach use batch decoding for all frames within each FSLDataset sample.
+Throughput is measured as images processed per second, while I/O efficiency is measured as average disk read per image using isolated filesystem monitoring.
+Combining these optimizations—optimized x264 parameters and adaptive batch decoding—our complete pipeline achieves [REDACTED] (10.2× over baseline) while reducing average disk read per image to 18.73 KB (3.4× less than baseline and 41× less than TorchCodec \citep{torchcodec2024}).
+Table~\ref{tab:pipeline_performance} summarizes results across different configurations.
+
+\paragraph{InternVL3-1B Training Throughput}
+Using the FSLDataset from the media decoding benchmark, we benchmarked InternVL3-1B training throughput on [REDACTED]. Our optimized pipeline achieves [REDACTED] with 1 dataloading worker, while the baseline requires 16 workers to reach comparable throughput ([REDACTED]), demonstrating 16× efficiency gains. Moreover, the baseline performance saturates beyond 8 workers, indicating fundamental I/O bottlenecks that our optimizations successfully address (Table~\ref{tab:framework_comparison}).
+
+\begin{figure}
+\caption{Our FSLDataset design, coupled with a batched decoding API, converts fine-grained random I/O into coarse, coalesced random access, thereby avoiding the limitations of large-scale filesystems that are inefficient for small random reads.}
+\end{figure}
+
+\subsection{Collecting Human Demonstrations at Scale}
+
+We collect a desktop dataset that provides high-quality, synchronized multimodal signals for vision-action pretraining.
+While the OWA Toolkit can capture arbitrary desktop tasks (e.g., web surfing, productivity applications) with multimodal events—including the screen, mouse, and keyboard—we focus on gameplay interactions.
+Gameplay data offer behavioral diversity while minimizing privacy concerns, which enables broad community contribution and data sharing.
+Using the \texttt{ocap} desktop recorder for efficient collection, 14 human annotators recorded the dataset.
+The dataset comprises 335 hours of newly collected human demonstrations across 31 games.
+It spans diverse genres, including 3D third-person games such as GTA V and Cyberpunk 2077, first-person games like Apex Legends and Minecraft, and 2D top-down games like Brotato and Stardew Valley.
+This variety captures a wide range of visual environments and interaction styles, making it well-suited for vision-action pretraining.
+Further details on the dataset and collection process are provided in Appendix~\ref{app:dataset_details}.
+
+\section{Generalist Inverse Dynamics Model}
+\label{sec:generalist_idm}
+
+Collecting large-scale action data through manual demonstrations is infeasible due to prohibitive costs.
+The OWA Toolkit (Section~\ref{sec:owa_toolkit}) closes the instrumentation gap and standardizes over \(2.6\)k hours of synchronized trajectories (Table~\ref{tab:corpus_stats}), yet human capture alone remains a bottleneck relative to the ocean of unlabeled gameplay available online.
+VPT~\citep{baker2022video} addressed this by leveraging Inverse Dynamics Models (IDMs) to pseudo-label YouTube videos, but was limited to \emph{Minecraft}, restricting generalization and dataset diversity.
+We train a \textbf{Generalist-IDM\xspace} on our multi-domain corpus collected via the OWA Toolkit, enabling generalization across heterogeneous interaction patterns.
+Our model can infer actions in out-of-distribution environments never seen during training, as demonstrated in Section~\ref{sec:ood_generalization}.
+This capability enables pseudo-labeling of large-scale YouTube gameplay videos across diverse games, laying the foundation for internet-scale dataset collection.
+
+\subsection{Timestamp-Based Event Tokenization}
+
+We represent desktop interactions as discrete \emph{events}, each serialized into a short token sequence bounded by \texttt{<EVENT\_START>} and \texttt{<EVENT\_END>}.
+Observation events capture screen updates (\emph{Screen Events}), while action events represent user inputs: \emph{Keyboard Events} (key presses/releases) and \emph{Mouse Events} (clicks, movements, scrolls).
+This event-level serialization unifies heterogeneous inputs into a consistent sequential representation for transformer modeling~\citep{vaswani2017attention}.
+For example, the tokens emitted for a single event follow the format below:
+\begin{equation}
+    \setlength{\abovedisplayskip}{4pt}
+    \setlength{\belowdisplayskip}{4pt}
+    \small
+    \text{<EVENT\_START>\{TYPE\}\{TIMESTAMP\}\{DETAIL\}</EVENT\_END>}
+\end{equation}
+While most existing IDMs adopt a \emph{tick-based prediction}~\citep{baker2022video,ye2024latent}—predicting actions at fixed intervals—our design employs \emph{timestamp-based prediction}.
+Unlike tick-based approaches that use a fixed prediction window (e.g., 50~ms), our IDM directly predicts both the event and its timestamp, preserving the asynchronous timing captured by \texttt{ocap} and converted corpora.
+This design provides two key advantages.
+First, it maintains cross-modal alignment without resampling, allowing screen, keyboard, and mouse streams to stay synchronized even when their natural cadences differ.
+Second, timestamp-based prediction avoids generating empty ticks when no actions occur.
+By skipping unnecessary “no-op” tokens, our approach makes more efficient use of the limited inference context, enabling denser packing of relevant information and improving the efficiency of both learning and inference.
+A detailed specification of the event tokenization process is provided in Appendix~\ref{app:tokenization_details}.
+
+\subsection{\(\mathrm{NEP\text{-}\tau}\): Next-Event Prediction with Temporal Offset}
+\label{sec:nep_tau}
+
+Once raw desktop interactions are converted to event token sequences, we train the Generalist-IDM\xspace with a next-event-prediction objective.
+Given a trajectory consisting of observed states and actions
+\((o_1, a_1, o_2, a_2, \dots, o_T)\),
+where each action \(a_t\) is taken at state \(o_t\) and leads to state \(o_{t+1}\),
+the goal is to predict action \(a_t\) based on all preceding observations and actions.
+This objective enables the model to learn mappings between observed states and actions while preserving temporal dependencies within the trajectory.
+\begin{equation}
+    \setlength{\abovedisplayskip}{4pt}
+    \setlength{\belowdisplayskip}{4pt}
+    \mathcal{L}_{\mathrm{NEP}}
+    = - \,\mathbb{E}_{(o_{1:T}, a_{1:T}) \sim \mathcal{D}}
+    \Bigg[
+        \sum_{t=1}^{T}
+        \log P_\theta\!\big(
+        a_t \,\big|\, o_{1:t},\, a_{1:t-1}
+        \big)
+        \Bigg]
+\end{equation}
+Inspired by IDM-K~\citep{tot2025adapting}, which conditions on extended future trajectories to improve inverse dynamics, we adopt \(\mathrm{NEP\text{-}\tau}\), a temporal-offset variant of NEP.
+Unlike IDM-K, which jointly encodes entire past and future trajectories, our method simply rearranges the (observation, action) sequences by shifting the observation window forward by \(\tau\) steps.
+This allows the model to incorporate future observations up to \(\tau\) steps ahead without encoding entire future trajectories, enhancing temporal consistency.
+Formally, the objective is:
+\begin{equation}
+    \setlength{\abovedisplayskip}{4pt}
+    \setlength{\belowdisplayskip}{4pt}
+    \mathcal{L}_{\mathrm{NEP\text{-}\tau}}
+    = - \,\mathbb{E}_{(o_{1:T}, a_{1:T}) \sim \mathcal{D}}
+    \Bigg[
+        \sum_{t=1}^{T}
+        \log P_\theta\!\Big(
+        a_t \,\Big|\, o_{1:\,\min(t+\tau,\,T)},\, a_{1:t-1}
+        \Big)
+        \Bigg]
+\end{equation}
+
+We ablate $\tau \in \{0, 50, 100, 150, 200\}$~ms across six in-distribution games (Table~\ref{tab:tau_aggregate_results}).
+Without any offset ($\tau = 0$), Pearson correlations collapse near zero and keyboard accuracy drops sharply, confirming that future context is essential for resolving the current action.
+A small offset ($\tau = 50$~ms) recovers mouse prediction but remains suboptimal for keyboard accuracy.
+Performance stabilizes at $\tau \geq 100$~ms with only minor variation up to $200$~ms, showing that NEP-$\tau$ is robust to the exact offset once sufficient future context is provided.
+Based on these results, we adopt $\tau = 100$~ms as the default in all experiments.
+
+\begin{table}[h!]
+\centering
+\resizebox{.99\textwidth}{!}{
+\begin{tabular}{ccccccc}
+\toprule
+\textbf{$\tau$ (ms)} &
+\textbf{Avg Pearson X} &
+\textbf{Avg Pearson Y} &
+\textbf{Avg Scale X} &
+\textbf{Avg Scale Y} &
+\textbf{Avg Keypress (Kbd)} &
+\textbf{Avg Keypress (Mouse)} \\
+\midrule
+0   & 0.108 & 0.050 & 25.66 & 22.30 & 0.386 & 0.961 \\
+50  & 0.803 & 0.734 & 1.17  & 1.48  & 0.492 & 0.948 \\
+100 & 0.796 & 0.783 & 1.23  & 1.31  & 0.730 & 0.957 \\
+150 & 0.891 & 0.818 & 1.08  & 1.14  & 0.767 & 0.965 \\
+200 & 0.893 & 0.837 & 1.28  & 1.49  & 0.740 & 0.947 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Aggregate performance across all games for different temporal offsets $\tau$. Per-game breakdown is provided in Appendix~\ref{sec:ablation_study_tau}.}
+\label{tab:tau_aggregate_results}
+\end{table}
+
+\subsection{Pseudo-Labeling with YouTube Gameplay Videos}
+
+We focus on pseudo-labeling gameplay videos because they are abundant, actively shared, and largely free of personally identifiable content, sidestepping the privacy concerns.
+YouTube gameplay footage also exhibits consistent HUD layouts and frame rates, which align well with the OWA Toolkit's event schema.
+Our pipeline first curates long-form gameplay uploads with permissive licenses, retrieves them at 20~Hz, and converts the frames into \emph{Screen} events so they can be fed through the same tokenizer used for human demonstrations.
+Building on this, we train the Generalist-IDM\xspace using the InternVL3-1B~\citep{zhu2025internvl3} architecture with the \(\mathrm{NEP\text{-}\tau}\) objective.
+The Generalist-IDM\xspace then autoregressively produces \emph{Keyboard} and \emph{Mouse} events via the \(\mathrm{NEP\text{-}\tau}\) objective between consecutive screen frames, using a temporal stopping criterion and sliding context window (Algorithm~\ref{alg:inference}), after which we apply consistency checks before materializing the pseudo-labels (Appendix~\ref{app:dataset_details}).
+
+Applying this procedure contributes 1055 hours of additional trajectories across twenty publicly shared titles, as summarized in Table~\ref{tab:pseudo_duration}, complementing the curated corpus described in Table~\ref{tab:corpus_stats} and Section~\ref{sec:owa_toolkit}.
+Importantly, because our model is designed to be \emph{generalist}, we do not require any filtering of domain-specific interfaces such as inventory menus or map screens.
+Instead, these heterogeneous visual contexts are naturally included as part of the pseudo-labeled demonstrations, broadening the scope of training data without additional heuristics.
+These pseudo-labeled trajectories form the seed for scaling desktop vision-action pretraining to internet-scale data sources.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Performance of the Generalist-IDM\xspace}
+\label{sec:generalistidm_performance}
+
+\paragraph{Out-of-Distribution Generalization.}
+ Moreover, when provided with a few-shot prefix that fills the first 2048 tokens in our streaming inference, the predicted scale ratio improves significantly---indicating that the Generalist-IDM\xspace exhibits an in-context ability to adapt to mouse sensitivity.
+
+\subsection{Transferability to Downstream Tasks}
+
+For manipulation, we first assess performance in simulated environments using the LIBERO~\citep{liu2023libero} and Meta-World~\citep{yu2020meta} benchmarks, and then further verify effectiveness in the real world by following the evaluation protocol used in SmolVLA~\citep{shukor2025smolvla}.
+For navigation, we evaluate in simulation using the CANVAS benchmark~\citep{choi2024canvas}.
+
+For these experiments, we use the InternVL3-1B model as our backbone, which is also the architecture used in our Generalist-IDM.
+We train this model under two different settings: VAPT without pseudo-labels ([REDACTED]), which uses only the human-collected dataset, and VAPT with pseudo-labels (1.3K hours), which augments the human data with a pseudo-labeled dataset generated from YouTube videos using the Generalist-IDM.
+
+\paragraph{Why Desktop-to-Embodied Transfer May Work.}
+We identify three properties of desktop pretraining that may facilitate transfer to embodied domains.
+
+Third, \emph{high diversity}: our 20-game corpus spans 2D and 3D environments with heterogeneous mechanics, encouraging general-purpose control priors instead of domain-specific shortcuts.
+Empirically, training loss curves (Appendix~\ref{app:training_curves}) corroborate these hypotheses: VAPT-initialized models converge immediately, whereas baseline models exhibit an initial plateau, indicating that desktop pretraining provides better-aligned representations for embodied control.
+
+\paragraph{Robot Manipulation.}
+For manipulation, we first evaluate our VAPT models on the LIBERO benchmark~\citep{liu2023libero}.
+
+Interestingly, incorporating pseudo-labels does not provide additional gains on manipulation tasks.
+We attribute this to the nature of manipulation tasks, where precise human supervision is more critical than data scale and diversity.
+
+\begin{table}[h!]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Method} & \textbf{Params} & \textbf{VLA Pt} & \textbf{Spatial} & \textbf{Object} & \textbf{Goal} & \textbf{10 (long)} & \textbf{Total} \\
+\midrule
+Octo~\citep{octo_2023}                      & 93M   & Yes & 78.9 & 85.7 & 84.6 & 51.1 & 75.1 \\
+OpenVLA~\citep{kim2024openvla}          & 7B   & Yes & 84.7 & 88.4 & 79.2 & 53.7 & 76.5 \\
+DiT Policy~\citep{dasari2025ingredients}                & 115M   & No  & 84.2 & 96.3 & 85.4 & 63.8 & 82.4 \\
+$\pi_0$~\cite{black2024pi_0} & 3.3B & Yes & 90.0 & 86.0 & 95.0 & 73.0 & 86.0 \\
+SmolVLA~\citep{shukor2025smolvla}          & 2.25B & No & 93.0 & 94.0 & 91.0 & 77.0 & 88.7 \\
+PI-KI~\citep{driess2025knowledge}                & 300M   & Yes  & 98.0 & 97.8 & 95.6 & 85.8 & 94.3 \\
+OpenVLA-OFT~\citep{kim2025fine}          & 7B   & Yes & 97.6 & 98.4 & 97.9 & 94.5 & 97.1 \\
+\midrule
+Baseline (InternVL3-1B)                          & 1B   & No  & 94.4 & 97.0 & 93.6 & 54.2 & 84.8 \\
++ VAPT w/o pseudo                 & 1B   & No  & 95.8 & 98.4 & 98.6 & 93.6 & 96.6 \\
++ VAPT w/ pseudo                  & 1B   & No  & 89.6 & 98.2 & 93.8 & 87.2 & 92.2 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Evaluation results on Libero benchmark (success rates, \%).}
+\label{tab:libero_results}
+\end{table}
+
+Next, we evaluate our VAPT models on Meta-World~\citep{yu2020meta}, a standard benchmark for multi-task robotic manipulation.
+We compare VAPT against the InternVL3-1B baseline across tasks of varying difficulty.
+Even without robotics-specific pretraining or extensive hyperparameter tuning, VAPT consistently outperforms the baseline, showing an average success rate improvement of roughly 5\% (a $\sim$25\% relative gain).
+
+\paragraph{Robot Navigation.}
+For robot navigation, we evaluate on the CANVAS~\citep{choi2024canvas} benchmark, which tests robustness to both misleading and precise instructions across diverse simulated environments.
+
+\section*{Reproducibility Statement}
+\label{sec:reproducibility_statement}
+
+To ensure full reproducibility of our work, we release comprehensive resources and documentation.
+All source code for the OWA Toolkit (\texttt{ocap} recorder and OWAMcap format implementation), Generalist-IDM training, and downstream task fine-tuning is publicly available at \url{https://github.com/worv-ai/D2E}, including detailed installation instructions and usage examples.
+The complete 2.6K hour desktop dataset ([REDACTED] newly collected, 2.3K hours converted) and 1K+ hours of pseudo-labeled data are accessible through the same repository with standardized OWAMcap format specifications described in Section \ref{sec:owa_toolkit} and Appendix \ref{app:owa_toolkit_details}.
+Pre-trained model weights for both Generalist-IDM and VAPT foundation models are provided along with training configurations.
+Hyperparameters and training schedules are detailed in Appendix \ref{app:training_details}, including batch sizes, learning rates, and hardware requirements ([REDACTED] for IDM training).
+Data preprocessing pipelines, including temporal offset implementation (Section~\ref{sec:generalist_idm}) and event tokenization schemes (Appendix~\ref{app:tokenization_details}), are fully documented with reference implementations.
+Evaluation protocols and metrics are specified in Appendix~\ref{app:evaluation_details} with corresponding evaluation scripts in the repository.
+For compute-constrained researchers, we release smaller dataset subsets and checkpoint models at various training stages to facilitate partial reproduction and ablation studies.
+
+\appendix
+\section{OWA Toolkit Details}
+\label{app:owa_toolkit_details}
+
+\subsection{Format Comparison}
+
+Prior desktop datasets commonly adopt one of two storage strategies.
+The LeRobot dataset~\citep{cadene2024lerobot}, CS:GO dataset~\citep{pearce2022counter}, and the CraftJarvis "minecraft-vla-sft" dataset~\citep{he2025plaicraft} store image-encoded frames directly in a single, monolithic table. While this layout is sufficient for training, it is ill-suited for recording because long-table stores typically do not support efficient real-time appends.
+By contrast, the VPT dataset~\citep{baker2022video} packages each sample as an MP4–JSONL pair. However, JSONL lacks the ability to interleave heterogeneous, typed streams with chunking and indexing. In practice, this limitation results in poor or unavailable topic-wise random seeking and reduced crash-safety, as writes are unreliable under unexpected termination.
+Furthermore, datasets that rely on image encoding are substantially less storage-efficient compared to standard video codecs.
+
+The robotics community has encountered similar multimodal logging challenges. Traditional ROS bags exhibit performance and extensibility limitations~\citep{foxglove2021evaluation}, which motivated the development of the MCAP format~\citep{foxglove2022mcap}: an open-source container format designed with efficient indexing and compression. MCAP has since become the de facto logging standard for ROS 2~\citep{foxglove2022mcap,MCAP}, demonstrating the benefits of specialized data formats for embodied AI research. However, no equivalent standard has been established for desktop datasets, motivating our introduction of the OWAMcap format.
+
+\subsection{Compression Efficiency}
+
+OWAMcap achieves substantial storage savings across multiple datasets, demonstrating its efficiency and scalability.
+For the CS:GO dataset~\citep{pearce2022counter}, replacing the original HDF5 storage with OWAMcap (mkv+mcap) reduces the storage requirement from 689\,GiB to 20\,GiB—a $34.45\times$ reduction.
+Similarly, converting the VPT dataset~\citep{baker2022video} from JSONL to OWAMcap (mcap format) shrinks disk usage from 1.06\,TiB to 7.12\,GiB, achieving a $152\times$ reduction. This significant compression arises from two different aspects: (1) from using video encoding instead of saving raw image buffer on the CS:GO dataset's HDF5 and (2) from mcap's efficiency in representing/storing information on the VPT dataset's jsonl.
+
+\subsection{Video Compression Performance}
+
+Another advantage of OWAMcap is MediaRef, a flexible system supporting storing media on (1) embedded or (2) external media. We support storing media in both external image files and external video files. This flexible design provides the opportunity to acquire significant compression efficiency through video encoding, such as H.265/HEVC. To further evaluate the benefits of video encoding, we benchmarked video compression performance for various encodings.
+Table~\ref{tab:compression_performance} shows that video encoding provides superior compression rates while maintaining visual quality, enabling large-scale storage without compromising data fidelity. \texttt{ocap} is storing all media in H.265 by default and we observed similar compression ratio for recorded files.
+
+\begin{table}[h!]
+    \centering
+    \begin{tabular}{lrrl}
+        \toprule
+        \textbf{Format}       & \textbf{Size per Frame} & \textbf{Total Size} & \textbf{Compression Ratio} \\
+        \midrule
+        Raw BGRA              & 5.97 MB                 & 4.2 GB              & 1.0× (baseline)            \\
+        PNG                   & 1.87 MB                 & 1.31 GB             & 3.2×                       \\
+        JPEG (Quality 85)     & 191 KB                  & 135 MB              & 31.9×                      \\
+        H.265 (keyframe 0.5s) & 27.8 KB                 & 19.6 MB             & 217.8×                     \\
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Compression performance comparison for various encoding on our recorded Minecraft video.} Desktop screen capture at 1920×1080 resolution, 12 seconds @ 60 Hz. H.265 encoding uses nvd3d11h265enc for hardware acceleration. Video encoding yields significantly higher compression ratios than other formats. \texttt{ocap} is storing all media in H.265 by default and we observed similar compression ratio for recorded files. Note that size per frame for H.265 is an average over all frames, as keyframes are larger.}
+    \label{tab:compression_performance}
+\end{table}
+
+\subsection{\texttt{ocap} Architecture}
+
+The implementation of \texttt{ocap} is designed to maximize recording performance and reliability.
+\texttt{ocap} leverages Windows APIs, including DXGI~\citep{microsoft2024dxgi} for hardware-accelerated screen capture, WASAPI for low-latency audio recording, and direct input event capture for precise keyboard and mouse logging.
+The media pipeline is built on GStreamer~\citep{gstreamer2024framework} and employs H.265/HEVC encoding~\citep{itu2024h265,sullivan2012overview} to achieve high compression efficiency while maintaining visual quality.
+The overall architecture, shown in Figure ~\ref{fig:ocap_architecture}, integrates video, audio, and interaction streams within the OWAMcap format while ensuring synchronized, crash-safe recording.
+
+\begin{figure}
+\caption{
+        \small
+        Architecture of \texttt{ocap} desktop recorder.
+    }
+\end{figure}
+
+\subsection{Screen Capture Performance Benchmarks}
+
+\texttt{ocap} employs H.265/HEVC encoding for video content and AAC encoding for audio streams, enabling real-time recording with minimal system overhead.
+Table~\ref{tab:capture_performance} compares the capture performance of \texttt{ocap} against existing alternatives, showing that our implementation consistently achieves higher frame rates and lower CPU utilization while preserving recording fidelity.
+
+\begin{table}[h!]
+\centering
+\begin{tabular}{lrr}
+\toprule
+\textbf{Library} & \textbf{Avg. Time per Frame} & \textbf{Relative Speed} \\
+\midrule
+\texttt{owa.env.gst} & 5.7 ms & 1.0× (baseline) \\
+\texttt{pyscreenshot} & 33 ms & 5.8× slower \\
+\texttt{PIL} & 34 ms & 6.0× slower \\
+\texttt{MSS} & 37 ms & 6.5× slower \\
+\texttt{PyQt5} & 137 ms & 24× slower \\
+\bottomrule
+\end{tabular}
+
+\caption{Screen capture performance comparison. Benchmarked on Intel i5-11400 with [REDACTED]. \texttt{ocap} achieves 6× faster performance than common alternatives through Windows API and GStreamer integration.}
+\label{tab:capture_performance}
+\end{table}
+
+\subsection{Comparison with Existing Recorders}
+
+To assess feature coverage and efficiency, we compared \texttt{ocap} against commonly used desktop recording frameworks.
+As shown in Figure~\ref{fig:comparison_ocap}, \texttt{ocap} is the only system that provides synchronized multimodal recording, robust crash-safety guarantees, and efficient compression in a single framework.
+These advantages make \texttt{ocap} a uniquely comprehensive solution for large-scale desktop interaction logging.
+
+\begin{figure}
+\caption{
+        \small
+        Comparison of key features between \texttt{ocap} and other desktop recording tools.
+    }
+\end{figure}
+
+\subsection{Data Pipeline Optimizations}
+\label{app:data_pipeline_optimizations}
+
+Our data pipeline incorporates several key optimizations to address the limitations of conventional video processing approaches for foundation model training.
+
+\paragraph{Baseline Video Properties}
+To understand the limitations of default video encoding, we analyzed a representative sample from our dataset. The baseline configuration uses default x264 parameters, resulting in variable GOP structure that impacts random access performance. Frame type distribution shows: I-frames 57 (0.9\%), B-frames 3847 (64.1\%), P-frames 2096 (34.9\%). I-frame interval analysis reveals significant variability: minimum 1.35s, maximum 12.50s, average 5.32s, median 4.83s. This variable GOP size creates inconsistent seeking performance, motivating our optimized x264 parameters.
+
+\paragraph{Optimized x264 Parameters}
+Default video encoding with x264 creates variable GOP structures with unpredictable keyframe intervals, causing inconsistent random access performance during training. Our optimization fixes keyframe intervals to 30 frames (1.5 seconds at 20 Hz) and disables B-frames entirely. This creates predictable GOP structure: I-P-P-P-...-P-I, enabling consistent random access performance. The elimination of B-frames reduces decoding complexity during seeking operations, while fixed keyframe intervals ensure uniform seeking distances.
+
+\paragraph{FSLDataset Construction}
+FSLDataset preserves episode temporal structure during sequence packing. For each episode, we sequentially list all events (screen, keyboard, mouse) in chronological order, then concatenate episodes sequentially until reaching the maximum sequence length (e.g., 4096 tokens). When an episode completes before reaching the maximum length, packing terminates immediately and remaining positions are padded. This approach maintains episode coherence while enabling uniform sequence lengths for efficient batch processing.
+
+\paragraph{Adaptive Batch Decoding Strategy}
+The baseline configuration uses single-frame decoding where each frame within an FSLDataset sample requires individual video seek and decode operations. For an FSLDataset sample containing $n$ frames, the baseline performs $n$ separate video decoder calls, each involving: (1) seeking to the target frame position, (2) decoding from the nearest keyframe to the target frame, and (3) extracting the single target frame. This approach results in significant redundant I/O operations when multiple frames from the same video segment are needed.
+
+Our adaptive batch decoding strategy processes all $n$ frames within each FSLDataset sample through a single batched operation, eliminating redundant seeking and keyframe decoding overhead. Both TorchCodec~\citep{torchcodec2024} v0.6.0 and our implementation use this per-sample batching approach: for each FSLDataset sample, we issue a single batched query that requests all images within the sample at once (no cross-sample batching or parallel workers).
+
+\subsection{Benchmark Configuration}
+\label{app:benchmark_configuration}
+
+To quantify the effect of our optimized pipeline, we conduct comprehensive benchmarks across different configurations and training scenarios.
+
+\paragraph{Media Decoding Benchmark Setup}
+The media decoding benchmark uses a representative FSLDataset containing 64 episodes of 5-minute Minecraft gameplay recorded at 640×360 resolution and 20 Hz frame rate. The FSLDataset is configured with fixed sequence length of 4096 tokens, where all sequences are tokenized and packed to this uniform length.
+
+We measure performance using single-worker random-access iteration and report: (i) image throughput (img/s) calculated by dividing the total number of images by the time required to process all images during decoding, and (ii) average disk bytes read per image (KB/img) obtained by monitoring total bytes read during iteration divided by the number of images, capturing seeking and GOP decode overhead.
+
+For I/O efficiency measurement, we create an isolated temporary filesystem and store all media data referenced by the FSLDataset in this dedicated path. During benchmarking, we monitor the total amount of data read from this filesystem to obtain precise I/O measurements.
+
+Progressive configurations test: (1) baseline with default x264 parameters and single-frame decoding, (2) baseline + optimized x264 parameters, (3) optimized x264 + TorchCodec v0.6.0 batch decoding, and (4) optimized x264 + our adaptive batch decoding strategy. All benchmark experiments were conducted three times to ensure result stability, with all runs showing consistent performance within measurement variance. The reported results represent the final experimental run.
+
+\paragraph{InternVL3-1B Training Configuration}
+Model training benchmarks use [REDACTED] with batch size 1, DeepSpeed Zero1 for memory optimization, FlashAttention 3 for efficient attention computation, and context length 4096 tokens. The baseline configuration uses default x264 parameters without batch decoding, while our optimized pipeline combines optimized x264 parameters with adaptive batch decoding API. We measure training throughput (iterations per second) across different numbers of dataloader workers to evaluate scalability and efficiency gains.
+
+\section{Dataset Details}
+\label{app:dataset_details}
+
+\begin{table}[h!]
+    \centering
+    \resizebox{.99\textwidth}{!}{
+    \begin{tabular}{lrrrr}
+        \toprule
+        \textbf{Game/Application}  & \textbf{Category} & \textbf{Genre}      & \textbf{External} & \textbf{Hours}  \\
+        \midrule
+        Apex Legends               & ID                & FPS                 & No                & [REDACTED] \\
+        Euro Truck Simulator 2     & ID                & Driving             & No                & [REDACTED] \\
+        Stardew Valley             & ID                & Top-Down Sim        & No                & [REDACTED] \\
+        Cyberpunk 2077             & ID                & Open-World, RPG     & No                & [REDACTED] \\
+        Rainbow Six Siege          & ID                & FPS                 & No                & [REDACTED] \\
+        Grand Theft Auto V         & ID                & Open-World, Driving & No                & [REDACTED] \\
+        Slime Rancher              & ID                & Simulation          & No                & [REDACTED] \\
+        Medieval Dynasty           & ID                & Simulation, RPG     & No                & [REDACTED] \\
+        Dinkum                     & ID                & Sandbox, Survival   & No                & [REDACTED] \\
+        Raft                       & ID                & Survival, Co-op     & No                & [REDACTED] \\
+        Satisfactory               & ID                & Factory-Building    & No                & [REDACTED] \\
+        Minecraft (SP 1.21.8)      & ID                & Open-World, Sandbox & No                & [REDACTED] \\
+        Grounded                   & ID                & Survival, Co-op     & No                & [REDACTED] \\
+        Ready Or Not               & ID                & Tactical FPS        & No                & [REDACTED] \\
+        Counter-Strike 2           & ID                & FPS                 & No                & [REDACTED] \\
+        Core Keeper                & ID                & Sandbox, Survival   & No                & [REDACTED] \\
+        Barony                     & ID                & Roguelike RPG       & No                & [REDACTED] \\
+        Monster Hunter Wilds       & ID                & Action RPG          & No                & [REDACTED] \\
+        Brotato                    & ID                & Top-Down Shooter    & No                & [REDACTED] \\
+        PUBG: Battlegrounds        & ID                & FPS, Battle Royale  & No                & [REDACTED] \\
+        \midrule
+        \textbf{Total Used for Train and test} & & & & [REDACTED] \\
+        \midrule
+        Ogu and the Secret Forest  & OOD        & Adventure, Puzzle   & No                & [REDACTED] \\
+        Battlefield 6 (Open Beta)  & OOD        & FPS                 & No                & [REDACTED] \\
+        Eternal Return             & Collection        & MOBA, Survival      & No                & [REDACTED] \\
+        MapleStory Worlds-Southperry (EA) & Collection & Open-World, Sandbox & No & [REDACTED] \\
+        Overwatch                  & Collection        & FPS, Hero Shooter   & No                & [REDACTED] \\
+        Enshrouded                 & Collection        & Survival, RPG       & No                & [REDACTED] \\
+        Vampire Survivors          & Collection        & Top-Down Platformer & No                & [REDACTED] \\
+        Skul                       & Collection        & Roguelike Platformer& No                & [REDACTED] \\
+        PEAK                       & Collection        & Casual/Arcade       & No                & [REDACTED] \\
+        Super Bunny Man            & Collection        & Platformer, Co-op   & No                & [REDACTED] \\
+        VALORANT                   & Collection        & FPS                 & No                & [REDACTED] \\
+        \midrule
+        \textbf{Total (Collected)} &                   &                     &                   & [REDACTED] \\
+        \bottomrule
+    \end{tabular}
+    }
+
+    \caption{\textbf{Collected desktop data statistics.} The dataset includes internally collected demonstrations across diverse games and applications.}
+    \label{tab:corpus_stats}
+
+\end{table}
+
+\subsection{Collection and Quality Assurance}
+
+We collected the dataset using a distributed approach supported by contributions from community volunteers.
+To ensure participant privacy, we applied automated detection techniques followed by manual review to remove any sensitive information.
+Quality assurance involved both automated and manual procedures. Automated validation checked for temporal alignment issues and corrupted recordings, while human annotators manually evaluated the realism and fidelity of recorded behaviors.
+The final dataset captures a wide range of desktop interaction patterns, including navigation behaviors, application switching, text input, menu interactions, and multi-step task execution.
+
+\subsection{Annotator Calibration and Protocols}
+
+Before recording, contributors completed an \texttt{ocap} calibration wizard that verified refresh rate, display resolution, cursor fidelity, and input-device mapping.
+Annotators—either modestly compensated participants or volunteers—followed standardized game prompts covering navigation, combat, and resource-management scenarios; detailed environment statistics are listed in Table~\ref{tab:corpus_stats}.
+All sessions were screen-captured at FHD or QHD 60~Hz with synchronized mouse and keyboard traces, and \texttt{ocap}'s turnkey workflow meant anyone could gather synchronized data with minimal setup; annotators re-ran the calibration sequence whenever their hardware changed.
+
+\begin{table}[h!]
+    \centering
+    \resizebox{.99\textwidth}{!}{
+    \begin{tabular}{lrrrr}
+        \toprule
+        \textbf{Game/Application}  & \textbf{Category} & \textbf{Genre}      & \textbf{External} & \textbf{Hours}  \\
+        \midrule
+        Minecraft - VPT~\citep{baker2022video} & Converted & Open-World, Sandbox & Yes & [REDACTED] \\
+        CSGO - CS\_DM~\citep{pearce2022counter} & Converted & FPS                 & Yes & [REDACTED]  \\
+        \midrule
+        \textbf{Total (Converted)} &                   &                     &     & [REDACTED] \\
+        \bottomrule
+    \end{tabular}
+    }
+
+    \caption{\textbf{Converted dataset statistics.} Converted data from existing public benchmarks complement the collected corpus.}
+    \label{tab:corpus_converted}
+\end{table}
+
+\subsection{Converted Data}
+
+The converted dataset includes Minecraft demonstrations from Baker et al.~\citep{baker2022video} and Counter-Strike 2 data from Pearce et al.~\citep{pearce2022counter}. These external sources were standardized into the OWAMcap format, ensuring consistency and seamless integration across different datasets.
+
+\subsection{Preprocessed Dataset}
+
+Before training, we applied preprocessing to handle temporal offsets. Specifically, after applying a temporal offset $\tau$, only the sequences of action labels were shifted, while the observations remained unchanged. We use a temporal offset of $\tau$ = 100 ms to preprocess the training data for both the generalist and specialist IDM models. Additionally, we filtered out inactive segments where no actions occurred for extended periods to reduce noise and improve training efficiency.
+
+\subsection{Pseudo-labeled Dataset}
+
+We collect high-quality YouTube gameplay videos through a combination of targeted search and bulk download. For the search phase, we used the query template \emph{``GAME\_NAME no commentary,''} where the term \emph{no commentary} is widely understood to indicate pure gameplay videos without additional overlays, commentary, or editing. After obtaining video links, we downloaded the videos using the open-source tool \href{https://github.com/yt-dlp/yt-dlp}{\texttt{yt-dlp}}. To ensure consistency, we restricted the maximum resolution to 480p. In addition, frequent cookie renewal and a download rate cap of 62.5~Mb/s were necessary to bypass YouTube’s automated bot detection mechanisms. Through this pipeline, we successfully curated over 1{,}000 hours of high-quality gameplay footage for pseudo-labeling. The total collected video duration per game is summarized in Table~\ref{tab:pseudo_duration}.
+
+\begin{table}[h!]
+    \centering
+    \begin{tabular}{lr}
+        \toprule
+        \textbf{Game} & \textbf{Duration (h)} \\
+        \midrule
+        Stardew Valley         & 69.7 \\
+        Minecraft              & 62.8 \\
+        Monster Hunter Wilds   & 63.3 \\
+        Dinkum                 & 60.8 \\
+        Satisfactory           & 59.8 \\
+        Cyberpunk 2077         & 58.5 \\
+        Medieval Dynasty       & 58.4 \\
+        Raft                   & 58.0 \\
+        Core Keeper            & 58.0 \\
+        Euro Truck Simulator 2 & 57.3 \\
+        Grounded               & 57.2 \\
+        Rainbow Six            & 56.3 \\
+        GTA 5                  & 54.1 \\
+        Brotato                & 52.6 \\
+        PUBG                   & 50.7 \\
+        Counter-Strike 2       & 49.8 \\
+        Apex Legends           & 48.7 \\
+        Slime Rancher          & 33.3 \\
+        Ready or Not           & 29.0 \\
+        Barony                 & 16.7 \\
+        \midrule
+        \textbf{Total}         & \textbf{1054.8} \\
+        \bottomrule
+    \end{tabular}
+
+    \caption{\textbf{Pseudo-labeled Duration by Game (G-IDM).}
+    Total effective hours of successfully processed pseudo-labeled data per game.}
+    \label{tab:pseudo_duration}
+\end{table}
+
+\section{Event Tokenization Details}
+\label{app:tokenization_details}
+
+To train the Generalist IDM effectively, raw desktop interaction logs must be converted into a structured representation that the model can understand. We represent the entire interaction sequence as a stream of discrete \emph{event tokens}. Each event corresponds to either an observation or an action. Observation events capture changes in the visual state of the environment, such as screen updates (\emph{Screen Events}), while action events represent user inputs, including \emph{Keyboard Events} (key presses and releases) and \emph{Mouse Events} (clicks, movements, and scrolls).
+
+By tokenizing data at the event level, we unify heterogeneous inputs into a consistent, sequential representation that can be modeled effectively using a single decoder-only transformer. This representation accommodates both asynchronous observations and actions while preserving fine-grained temporal alignment between them.
+
+\subsection{Event Token}
+
+We append specialized tokens to the model's vocabulary for desktop interaction modeling. \textbf{Event structure tokens} (\texttt{<EVENT\_START>} and \texttt{<EVENT\_END>}) delineate the boundaries of interaction sequences,
+while \textbf{event type tokens} (\texttt{<KEYBOARD>}, \texttt{<MOUSE>}, \texttt{<SCREEN>}) semantically categorize the modality of each event.
+
+\textbf{Numeric encoding tokens} (\texttt{<0>} to \texttt{<9>}) serve multiple purposes:
+\begin{itemize}
+    \item Mouse movement deltas are encoded using a configurable base system (default: [2, 10, 10, 10]), allowing efficient representation of signed values within a \(\pm1999\) pixel range.
+    \item Mouse scroll values are similarly quantized using base-10 tokens.
+    \item Timestamps are encoded using temporal bases (default: [10, 10, 10]), covering a 10-second window with 10ms resolution. Timestamps are cyclic, wrapping from \texttt{999} back to \texttt{000}.
+\end{itemize}
+
+\textbf{Mouse interaction tokens} include:
+\begin{itemize}
+    \item Sign tokens (\texttt{<SIGN\_PLUS>}, \texttt{<SIGN\_MINUS>}) for indicating the direction of movement deltas,
+    \item Mouse button tokens (\texttt{<MB\_0>} to \texttt{<MB\_15>}) for encoding mouse button flags in hexadecimal.
+\end{itemize}
+
+\textbf{Keyboard interaction tokens} consist of:
+\begin{itemize}
+    \item Virtual key code tokens (\texttt{<VK\_0>} to \texttt{<VK\_255>}) to represent all Windows virtual key inputs,
+    \item Action tokens (\texttt{<press>}, \texttt{<release>}) to indicate key state transitions.
+\end{itemize}
+
+This factorized token design creates modular, modality-specific token spaces while maintaining a compact vocabulary.
+Mouse button flag definitions are provided in Table~\ref{tab:appendix_mouse}, and the full virtual key code mapping is shown in Table~\ref{tab:appendix_keyboard}.
+
+\begin{table}[h!]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Flag Name} & \textbf{Hex Value} & \textbf{Description} \\
+\hline
+RI\_MOUSE\_NOP & 0x0000 & No operation \\
+RI\_MOUSE\_LEFT\_BUTTON\_DOWN/UP & 0x0001/0x0002 & Left button press/release \\
+RI\_MOUSE\_RIGHT\_BUTTON\_DOWN/UP & 0x0004/0x0008 & Right button press/release \\
+RI\_MOUSE\_MIDDLE\_BUTTON\_DOWN/UP & 0x0010/0x0020 & Middle button press/release \\
+RI\_MOUSE\_BUTTON\_4\_DOWN/UP & 0x0040/0x0080 & Side button 4 press/release \\
+RI\_MOUSE\_BUTTON\_5\_DOWN/UP & 0x0100/0x0200 & Side button 5 press/release \\
+RI\_MOUSE\_WHEEL & 0x0400 & Vertical scroll wheel \\
+RI\_MOUSE\_HWHEEL & 0x0800 & Horizontal scroll wheel \\
+\hline
+\end{tabular}
+}
+
+\caption{Windows Raw Mouse Button Flags}
+\label{tab:appendix_mouse}
+\end{table}
+
+\begin{table}[h!]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{|l|c|l||l|c|l|}
+\hline
+\textbf{Key Name} & \textbf{VK Code} & \textbf{Description} & \textbf{Key Name} & \textbf{VK Code} & \textbf{Description} \\
+\hline
+LBUTTON & 1 & Left mouse button & KEY\_0--KEY\_9 & 48--57 & '0'--'9' keys \\
+RBUTTON & 2 & Right mouse button & KEY\_A--KEY\_Z & 65--90 & 'A'--'Z' keys \\
+CANCEL & 3 & Control-break & LWIN & 91 & Left Windows key \\
+MBUTTON & 4 & Middle mouse button & RWIN & 92 & Right Windows key \\
+XBUTTON1 & 5 & X1 mouse button & APPS & 93 & Applications key \\
+XBUTTON2 & 6 & X2 mouse button & NUMPAD0--9 & 96--105 & Numpad 0--9 \\
+BACK & 8 & Backspace key & MULTIPLY & 106 & Numpad * \\
+TAB & 9 & Tab key & ADD & 107 & Numpad + \\
+CLEAR & 12 & Clear key & SUBTRACT & 109 & Numpad - \\
+RETURN & 13 & Enter key & DECIMAL & 110 & Numpad . \\
+SHIFT & 16 & Shift key & DIVIDE & 111 & Numpad / \\
+CONTROL & 17 & Ctrl key & F1--F12 & 112--123 & F1--F12 function keys \\
+MENU & 18 & Alt key & NUMLOCK & 144 & Num Lock \\
+PAUSE & 19 & Pause key & SCROLL & 145 & Scroll Lock \\
+CAPITAL & 20 & Caps Lock & LSHIFT & 160 & Left Shift \\
+ESCAPE & 27 & Esc key & RSHIFT & 161 & Right Shift \\
+SPACE & 32 & Spacebar & LCONTROL & 162 & Left Ctrl \\
+PRIOR & 33 & Page Up & RCONTROL & 163 & Right Ctrl \\
+NEXT & 34 & Page Down & LMENU & 164 & Left Alt \\
+END & 35 & End key & RMENU & 165 & Right Alt \\
+HOME & 36 & Home key & OEM\_1 & 186 & ; : key \\
+LEFT & 37 & Left arrow & OEM\_PLUS & 187 & = + key \\
+UP & 38 & Up arrow & OEM\_COMMA & 188 & , < key \\
+RIGHT & 39 & Right arrow & OEM\_MINUS & 189 & - \_ key \\
+DOWN & 40 & Down arrow & OEM\_PERIOD & 190 & . > key \\
+INSERT & 45 & Insert key & OEM\_2 & 191 & / ? key \\
+DELETE & 46 & Delete key & OEM\_3 & 192 & ` ~ key \\
+\hline
+\end{tabular}
+}
+
+\caption{Windows Virtual Key Codes}
+\label{tab:appendix_keyboard}
+\end{table}
+
+\subsection{Event Token Structure}
+
+All event tokens follow a consistent structure:
+\[
+    \texttt{<EVENT\_START>}<\text{event\_type}><\text{timestamp}><\text{event\_detail}>\texttt{<EVENT\_END>}
+\]
+
+where:
+\begin{itemize}
+    \item \texttt{<EVENT\_START>} and \texttt{<EVENT\_END>} are special tokens that delimit each event
+    \item \texttt{<timestamp>} encodes the precise timing of the event in nanoseconds
+    \item \texttt{<event\_type>} specifies the type of event (e.g., \texttt{<SCREEN>}, \texttt{<KEYBOARD>}, \texttt{<MOUSE>})
+    \item \texttt{<event\_detail>} contains event-specific information
+\end{itemize}
+
+\subsection{Screen Events}
+
+Screen events capture visual observations from the desktop environment. Each screen event contains an image token sequence:
+
+\[
+    \texttt{<EVENT\_START>}\texttt{<SCREEN>}<\text{timestamp}><\text{image\_tokens}>\texttt{<EVENT\_END>}
+\]
+
+For example:
+\[
+    \texttt{<EVENT\_START><SCREEN><1><8><5><IMG\_CONTEXT>}^{256}\texttt{<EVENT\_END>}
+\]
+
+The timestamp \texttt{<1><8><5>} represents 185 time units, and the image is encoded using 256 visual tokens following the InternVL3 tokenization scheme.
+
+\subsection{Keyboard Events}
+
+Keyboard events encode key press and release actions using virtual key code tokens:
+
+\[
+    \texttt{<EVENT\_START>}\texttt{<KEYBOARD>}<\text{timestamp}><\text{vk\_token}><\text{action}>\texttt{<EVENT\_END>}
+\]
+
+For example:
+\[
+    \texttt{<EVENT\_START><KEYBOARD><2><0><0><VK\_32><release><EVENT\_END>}
+\]
+
+This represents a key release event at timestamp 200, where \texttt{<VK\_32>} corresponds to the spacebar. The action can be either \texttt{<press>} or \texttt{<release>}.
+
+\subsection{Mouse Events}
+
+Mouse events are the most complex among input modalities, as they encode continuous movement, discrete button states, and scroll actions.
+
+\texttt{<EVENT\_START>}\texttt{<MOUSE>}<\text{timestamp}><\text{dx\_sign}><\text{dx\_magnitude}><\text{dy\_sign}>\\<\text{dy\_magnitude}><\text{button\_flags}><\text{scroll\_data}>\texttt{<EVENT\_END>}
+
+The optional \texttt{<scroll\_data>} token is included only when the \texttt{<button\_flags>} field indicates the presence of scroll wheel activity.
+
+\paragraph{Mouse Movement Example.}
+Consider the following mouse event:\\
+\texttt{<EVENT\_START><MOUSE><2><4><5><SIGN\_PLUS><0><0><0><2><SIGN\_MINUS>\\
+    <0><0><1><9><MB\_4><MB\_8><MB\_0><SIGN\_PLUS><0><EVENT\_END>}
+
+This token sequence is decoded as follows:
+
+\textbf{Timestamp:} \texttt{<2><4><5>} represents $2 \times 100 + 4 \times 10 + 5 = 245$ time units.
+
+\textbf{Mouse Displacement:} The displacement uses separate sign and magnitude encoding:
+\begin{align}
+    \text{dx:} & \quad \texttt{<SIGN\_PLUS><0><0><0><2>} = +(0 \times 1000 + 0 \times 100 + 0 \times 10 + 2) +2 \text{ pixels}     \\
+    \text{dy:} & \quad \texttt{<SIGN\_MINUS><0><0><1><9>} = -(0 \times 1000 + 0 \times 100 + 1 \times 10 + 9) = -19 \text{ pixels}
+\end{align}
+
+\textbf{Button Flags:} \texttt{<MB\_4><MB\_8><MB\_0>} encodes button states as hexadecimal digits: $0\texttt{x}480_{16} = 1152_{10}$.
+
+This corresponds to:
+\begin{itemize}
+    \item \texttt{0x400}: Vertical scroll wheel event
+    \item \texttt{0x080}: Mouse button 4 (side button) released
+\end{itemize}
+
+\textbf{Scroll Data:} \texttt{<SIGN\_PLUS><0>} indicates no scroll delta (magnitude 0).
+
+\textbf{Final Interpretation:} Mouse moved $dx = +2$, $dy = -19$ pixels at timestamp 245, with scroll wheel activity and side button release.
+
+\section{Model Architecture Details}
+\label{app:model_architecture_details}
+
+For Generalist-IDM\xspace, we adopt the InternVL3-1B model~\citep{zhu2025internvl3}, which integrates InternViT as the vision encoder and Qwen2.5~\citep{Yang2024Qwen25TR} as the language backbone. InternVL3 is trained with native multimodal pretraining and demonstrates strong performance on video–text interleaved tasks, making it a suitable foundation for our work.
+
+We expand the model's tokenizer by adding additional event tokens to represent events in our desktop data. Furthermore, we transfer the semantic initialization from corresponding regular language tokens to the newly added event tokens.
+
+\section{Training Details}
+\label{app:training_details}
+
+The Generalist-IDM\xspace was trained on [REDACTED] (80GB) for [REDACTED], totaling [REDACTED].
+The entire training process incurred a cost of only $\sim\$800$ for training on [REDACTED] of human-collected data, highlighting the efficiency enabled by our OWA Toolkit.
+
+All models were trained using a maximum context length of 8192 tokens.
+For the IDM models, both the generalist and specialist variants, we apply a temporal offset of $\tau = 100\,\text{ms}$ when constructing the training dataset.
+
+We used the following training schedules:
+\begin{itemize}
+    \item \textbf{Generalist-IDM}: 5 epochs
+    \item \textbf{Specialist-IDM}: 5 epochs
+    \item \textbf{Generalist-IDM (fine-tuning)}: 3 epochs
+    \item \textbf{VAPT (w/o pseudo)}: 3 epochs on the human-collected vision-action dataset
+    \item \textbf{VAPT (w/ pseudo)}: 1 epoch on the pseudo-labeled dataset, followed by 3 epochs on the human-collected dataset
+\end{itemize}
+
+All experiments were conducted using identical hyperparameters: a global batch size of 128, a learning rate of \(2 \times 10^{-5}\), and the AdamW optimizer.
+
+\section{Evaluation Details}
+\label{app:evaluation_details}
+
+\subsection{Generation Methods}
+
+\begin{algorithm}[t]
+\caption{Streaming Autoregressive Inference for Generalist-IDM\xspace}
+\label{alg:inference}
+\begin{algorithmic}[1]
+\REQUIRE Screen events $\mathcal{O} = \{o_1, o_2, \dots, o_T\}$, model $P_\theta$, max context length $L$
+\ENSURE Predicted action events $\mathcal{A}$
+\STATE $\mathcal{C} \leftarrow \{o_1\}$ \COMMENT{Initialize context window}
+\STATE $\mathcal{A} \leftarrow \emptyset$
+\FOR{$t = 1$ \TO $T - 1$}
+    \LOOP
+        \STATE $\hat{a} \leftarrow \text{Generate}(P_\theta, \mathcal{C})$ \COMMENT{Predict next event via NEP-$\tau$}
+        \IF{$\text{Decode}(\hat{a})$ fails}
+            \STATE \textbf{break} \COMMENT{Invalid event}
+        \ENDIF
+        \IF{$\text{timestamp}(\hat{a}) > \text{timestamp}(o_{t+1})$}
+            \STATE \textbf{break} \COMMENT{Temporal stopping criterion}
+        \ENDIF
+        \STATE $\mathcal{C} \leftarrow \mathcal{C} \cup \{\hat{a}\}$; \quad $\mathcal{A} \leftarrow \mathcal{A} \cup \{\hat{a}\}$
+    \ENDLOOP
+    \STATE $\mathcal{C} \leftarrow \mathcal{C} \cup \{o_{t+1}\}$ \COMMENT{Append next observation}
+    \WHILE{$|\mathcal{C}| > L$}
+        \STATE Remove oldest event from $\mathcal{C}$ \COMMENT{Trim context}
+    \ENDWHILE
+\ENDFOR
+\RETURN $\mathcal{A}$
+\end{algorithmic}
+\end{algorithm}
+
+We implemented an efficient autoregressive inference pipeline for predicting keyboard and mouse actions from desktop screen captures or YouTube videos. Starting from MCAP files containing synchronized, timestamped data streams (screen captures and mouse/keyboard events), we resample the events at fixed intervals (50 ms for screen and mouse events, pass-through for keyboard inputs) and tokenize them as described in Appendix~\ref{app:tokenization_details}. A dynamic context manager maintains a sliding window of recent events with efficient embedding caching, using a token context length of 2048. To accelerate inference, we apply several optimization techniques, including PyTorch model compilation, FlashAttention, and mixed-precision computation with bfloat16. For multi-[REDACTED] inference, we leverage \href{https://docs.[REDACTED].com/deploy/mps/index.html}{[REDACTED] MPS}. The generated token sequences are decoded back into structured MCAP events and subsequently evaluated. For pseudo-labeling YouTube videos, we generate MCAP files consisting of two-minute segments of screen events, excluding the first minute and last two minutes to mitigate the influence of introductions and outros.
+
+Throughout this work, we evaluate the Generalist-IDM\xspace using fully autoregressive action decoding, both for the experiments in Section~\ref{sec:results} and for pseudo-labeling YouTube videos. Teacher forcing was not used.
+
+\subsection{Evaluation Metrics}
+\label{app:evaluation_metrics}
+
+We evaluate the Generalist-IDM\xspace using fine-grained metrics that capture the correctness of predicted actions across both continuous (mouse) and discrete (keyboard, mouse button) modalities.
+All metrics operate on \textbf{non-overlapping 50\,ms temporal bins} (corresponding to 20\,Hz): within each bin, raw events are aggregated before comparison.
+Given an evaluation episode spanning $[t_{\text{start}}, t_{\text{end}})$, we partition the timeline into $n = \lceil (t_{\text{end}} - t_{\text{start}}) / 50\text{ms} \rceil$ bins.
+For each bin $i$, all mouse movement deltas $(\Delta x, \Delta y)$ are summed to obtain a single ground-truth vector $\mathbf{s}_i = (s_{i,x},\, s_{i,y})$ and a predicted vector $\mathbf{d}_i = (d_{i,x},\, d_{i,y})$.
+
+\paragraph{Pearson Correlation (X/Y).}
+Pearson correlation measures the linear correspondence between ground-truth and predicted mouse displacement sequences, computed independently for the X and Y axes:
+\begin{equation}
+    r_x = \frac{
+        \sum_{i=1}^{n}(s_{i,x} - \bar{s}_x)(d_{i,x} - \bar{d}_x)
+    }{
+        \sqrt{\sum_{i=1}^{n}(s_{i,x} - \bar{s}_x)^2}\;\sqrt{\sum_{i=1}^{n}(d_{i,x} - \bar{d}_x)^2}
+    },
+\end{equation}
+where $\bar{s}_x = \frac{1}{n}\sum_i s_{i,x}$ and $\bar{d}_x = \frac{1}{n}\sum_i d_{i,x}$ (analogously for $r_y$).
+A value of $1.0$ indicates perfect directional agreement; values near $0$ indicate no linear relationship.
+This metric captures whether the model predicts movement in the correct direction and with the correct relative timing, independent of magnitude.
+
+\paragraph{Scale Ratio (X/Y).}
+Scale ratio quantifies the magnitude mismatch between ground-truth and predicted movements along each axis:
+\begin{equation}
+    \text{ScaleRatio}_x =
+    \frac{\frac{1}{n}\sum_{i=1}^n |s_{i,x}|}{\frac{1}{n}\sum_{i=1}^n |d_{i,x}|}.
+\end{equation}
+To ensure interpretability, ratios $< 1$ are inverted so that all reported values satisfy $\text{ScaleRatio} \geq 1$.
+A value of $1.0$ indicates perfect magnitude match; larger values indicate that predictions are systematically scaled up or down relative to the ground truth.
+This metric is complementary to Pearson correlation: a model may achieve high correlation (correct direction) but poor scale ratio (wrong sensitivity), which is particularly relevant for mouse sensitivity calibration across games.
+
+\paragraph{Keyboard Accuracy.}
+Keyboard accuracy measures whether the model correctly predicts the set of key events within each 50\,ms bin.
+For each bin, we extract the multiset of key events, where each event is identified by its type (press/release) and virtual key code (e.g., \texttt{press\_W}, \texttt{release\_Shift}).
+Let $K_i^{\text{src}}$ and $K_i^{\text{pred}}$ denote the ground-truth and predicted multisets for bin $i$.
+For each unique key $k \in K_i^{\text{src}} \cup K_i^{\text{pred}}$, we assign a binary accuracy:
+\begin{equation}
+    \text{acc}(k, i) =
+    \begin{cases}
+        1 & \text{if } \text{count}(k, K_i^{\text{src}}) = \text{count}(k, K_i^{\text{pred}}), \\
+        0 & \text{otherwise}.
+    \end{cases}
+\end{equation}
+The final keyboard accuracy is the mean over all key-bin pairs:
+$\text{KbdAcc} = \frac{1}{|\mathcal{K}|}\sum_{(k,i) \in \mathcal{K}} \text{acc}(k, i)$,
+where $\mathcal{K}$ is the set of all (key, bin) pairs with at least one event in either source or prediction.
+
+\paragraph{Mouse Button/Scroll Accuracy.}
+Mouse button accuracy follows the same per-bin binary matching as keyboard accuracy, applied to button events (left/right/middle, down/up).
+Mouse scroll accuracy compares the total scroll amount within each bin, assigning binary correctness based on exact match.
+
+\section{Additional Evaluation Results}
+\label{app:additional_evaluation_results}
+
+\subsection{Ablation Study on Temporal Offsets}
+\label{sec:ablation_study_tau}
+
+We further conduct a comprehensive ablation study to analyze the role of the temporal offset parameter~$\tau$ in Generalist-IDM.
+
+As shown in Tables~\ref{tab:ablation_offsets} and~\ref{tab:tau_aggregate_results}, removing the temporal offset entirely ($\tau = 0$) leads to dramatic degradation across all metrics: Pearson correlations collapse to near zero, action-scale errors grow by more than an order of magnitude, and keypress accuracy drops sharply.
+
+\subsection{Training Loss Curves}
+\label{app:training_curves}
+
+To validate that desktop pretraining provides better initialization for embodied AI tasks, we analyze the training loss curves when fine-tuning on robot manipulation (LIBERO; Figure~\ref{fig:libero_all_loss}) and navigation (CANVAS; Figure~\ref{fig:canvas_loss}) benchmarks, comparing the baseline (InternVL3-1B without desktop pretraining) against VAPT w/o pseudo. All curves are smoothed using an exponential moving average (EMA) with $\alpha=0.10$ for clarity.
+
+Across both manipulation and navigation settings, VAPT initialization leads to markedly improved optimization behavior:
+\begin{itemize}
+    \item \textbf{Stable early-stage learning}: In LIBERO-Spatial and other benchmarks, the baseline exhibits a plateau at high loss values for approximately 1,000 steps, indicating the model must learn fundamental representations from scratch. In contrast, VAPT models show smooth, consistent loss reduction from the start.
+    \item \textbf{Consistently lower loss}: Throughout training, VAPT maintains lower loss values compared to the baseline, suggesting better-aligned representations for embodied control tasks.
+\end{itemize}
+
+\begin{figure}
+\caption{Training loss curves for all four LIBERO suites (Spatial, Goal, Long, Object). VAPT models consistently show immediate convergence without the initial plateau observed in the baseline.}
+\end{figure}
+
+\begin{figure}
+\caption{Training loss curves for CANVAS navigation tasks.}
+\end{figure}
+
+\section{Downstream Details}
+\label{app:downstream_details}
+
+\subsection{Robot Manipulation}
+\label{sec:robot_manipulation}
+
+For LIBERO~\citep{liu2023libero} evaluation, we train a manipulation policy identical to \textit{openvla-oft}~\citep{kim2025fine}, except that the vision–language backbone is replaced with InternVL3-1B (or its OWA variant). The policy retains the L1 regression head for continuous action prediction, employs bidirectional attention in the policy stack, and uses parallel decoding with action chunking (chunk size \(K=8\)).
+
+The inputs consist of a third-person image, a wrist-camera image, the robot proprioceptive state, and a language instruction, resulting in two images per step (exocentric and egocentric). Training uses a filtered dataset where unsuccessful demonstrations are removed.
+
+Optimization follows the \textit{openvla-oft} recipe: LoRA rank 32, learning rate \(5\times10^{-4}\), batch size 8, and image augmentation enabled. Linear decay is applied after 10{,}000 steps, with a total training budget of 15{,}005 steps. Checkpoints are saved every 1{,}000 steps, keeping both periodic and latest versions.
+
+Training is conducted on a single node with [REDACTED] via torchrun, with the same launch flags as openvla-oft, except for swapping the backbone to InternVL3-1B/OWA.
+
+Evaluation is performed on the LIBERO benchmark~\citep{liu2023libero}, which includes four suites of manipulation tasks: (1) Spatial, varying scene layouts with fixed objects; (2) Object, varying the set of objects in a fixed scene; (3) Goal, testing goal-conditioned behavior; and (4) Long (LIBERO-10), long-horizon compositional tasks involving diverse objects, layouts, and goals. We report the average success rate over 500 episodes for each suite.
+
+In the Meta-World~\citep{yu2020meta} evaluation, we use the official LeRobot~\citep{cadene2024lerobot} v0.4.1 codebase to train and evaluate the models across various tasks of different difficulty levels: Easy, Medium, Hard, and Very Hard. The training process involves 50,000 steps with a learning rate of \(1\times10^{-4}\), with all other hyperparameters left at default settings. The InternVL3-1B backbone is adapted for use with the VAPT model following the same protocol as SmolVLA~\citep{shukor2025smolvla}, without modifying any architecture parameters. Each task is evaluated using 10 episodes, and the success rates are reported for each difficulty level.
+
+For the real-world evaluation, we follow the protocol used in SmolVLA~\citep{shukor2025smolvla} for a pick-and-place task with the SO101 robot arm. The task is defined by the instruction: “Pick the blue cube and place it in the white box,” with the cube placed at five distinct initial positions. We use the LeRobot~\citep{cadene2024lerobot} framework for data collection, training, and evaluation. The setup includes two RGB cameras (top and side views), a green-screen background, and a fixed initial pose. A total of 208 demonstration episodes are collected, and both baseline and VAPT models are trained using the same downstream learning protocol. Each trained model is evaluated using 30 rollouts (two trials per cube position) with success measured as correctly grasping and placing the cube inside the box.
+
+\subsection{Robot Navigation}
+\label{sec:robot_navigation}
+We established a baseline following CANVAS~\citep{choi2024canvas} by training an InternVL3-based model architecture on the COMMAND dataset.
+The baseline model was initialized with the default InternVL3 weights, whereas the VAPT w/o pseudo and VAPT w pseudo were trained from pretrained weights.
+All models were trained with full parameter unfreezing.
+
+For optimization, we employed AdamW with separate learning rates: \(2\times10^{-5}\) for the LLM, and \(5\times10^{-5}\) for both the projector and vision encoder.
+Training was conducted with a batch size of 32 over 5 epochs, and each model utilized 128 waypoint tokens.
+In the main experiments, inference of CANVAS models was performed on [REDACTED].
+All evaluations were repeated three times per test dataset with randomized initial orientations.
+
+\section{Limitations}
+While we validate our approach on both simulation benchmarks (LIBERO, Meta-World, CANVAS) and a real-world pick-and-place task with the SO-101 robot arm, the real-world evaluation remains limited to a single task setting. Broader real-robot validation across diverse manipulation and navigation scenarios is an important direction for future work.
+The differential impact of pseudo-labels (improving navigation but degrading manipulation) suggests task-specific transfer mechanisms that require further investigation.
+Our dataset focuses primarily on gaming interactions, which may not capture the full spectrum of desktop activities relevant to general-purpose robotics.
+Despite these constraints, our framework democratizes embodied AI research by reducing storage requirements by 152$\times$ and training costs to under \$1000, making large-scale vision-action pretraining accessible to resource-limited academic labs.

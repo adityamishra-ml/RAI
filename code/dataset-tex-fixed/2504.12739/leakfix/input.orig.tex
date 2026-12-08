@@ -1,0 +1,384 @@
+% paper_id: 2504.12739
+% compute information is masked as [REDACTED]
+\title{Mask Image Watermarking}
+
+\begin{abstract}
+    MaskWM\xspace has two variants: (1) MaskWM\xspace-D, which supports global watermark embedding, watermark localization, and local watermark extraction for applications such as tamper detection; (2) MaskWM\xspace-ED, which focuses on local watermark embedding and extraction, offering enhanced robustness in small regions to support fine-grined image protection.
+    MaskWM\xspace-D builds on the classical \textit{encoder-distortion layer-decoder} training paradigm.  During training, the decoder is guided by various types of masks applied to watermarked images before extraction, helping it learn to localize watermarks and  extract them from the corresponding local areas. MaskWM\xspace-ED extends this design by incorporating the mask into the encoding stage as well, guiding the encoder to embed the watermark in designated local regions, which improves robustness under regional attacks.
+    Extensive experiments show that MaskWM\xspace achieves state-of-the-art performance in global and local watermark extraction, watermark localization, and multi-watermark embedding.
+      By simply adjusting the distortion layer, MaskWM\xspace can be quickly fine-tuned to meet varying robustness requirements.
+
+\end{abstract}
+
+\section{Introduction}
+
+Image watermarking \citep{potdar2005survey} is a crucial technique for embedding imperceptible information into images, serving purposes such as copyright protection, content authentication, and provenance tracking.
+
+Traditional deep image watermarking methods \citep{zhu2018hidden,tancik2020stegastamp,jia2021mbrs} typically perform global watermark embedding and extraction, treating the entire image as a uniform entity.    \textit{Inability to localize the watermark}: Even if a watermark is successfully extracted from the image, global methods cannot localize which region actually contains the watermark, making it difficult for fine-grained forensic analysis and fair judgment.
+3. \textit{Lack of local watermark embedding}: In scenarios where only specific regions of an image are valuable and need protection, or when different parts of the image originate from different sources and require distinct watermarking, global embedding is inherently incapable of providing the flexibility and granularity.
+
+We argue that the training paradigm of traditional global watermarking methods, which treats the entire watermarked image as a whole for both encoding and decoding, prevents the encoder and decoder from developing spatial awareness. Specifically, the decoder cannot identify which regions of the image contain watermark signals for effective extraction, while the encoder lacks the ability to adaptively embed the watermark into specific spatial regions.
+
+ MaskWM\xspace introduces a masking mechanism during training to guide the model learn spatially aware embedding and extraction of local watermark signals. Depending on the stage which the mask is introduced, MaskWM\xspace offers two variants:
+\textbf{MaskWM\xspace-D} introduces the mask only during the decoding phase, enabling global watermark embedding while supporting local extraction. Specifically, by applying masks to retain only the selected regions of the watermarked images during extraction, the decoder is guided to identify which regions contain watermark signals and to focus on them for effective local extraction.
+\textbf{MaskWM\xspace-ED} introduces the mask during the encoding and decoding phases, allowing the embedding and extraction of the local watermark. In this setting, the encoder is trained to embed not only the watermark bits but also the spatial mask into the image. This allows the encoder to leverage the mask to adaptively allocate watermark strength to designated regions, while keeping the rest of the image nearly unaffected.
+
+Extensive experiments demonstrate that MaskWM\xspace significantly outperforms existing baselines in both global and local watermark extraction, watermark localization, and local watermark embedding, while preserving image quality.
+  Furthermore, although not explicitly trained for multi-watermark embedding, MaskWM\xspace maintains strong extraction and localization performance even when embedding up to 5 distinct watermarks in a single image.
+
+ Training the encoder-decoder model requires only [REDACTED] on [REDACTED], which is 15× less compute than the recent state-of-the-art local watermarking model WAM \citep{sander2025watermark}. MaskWM\xspace also scales effortlessly to different bit lengths (e.g., 32, 64, and 128), whereas WAM is inherently limited to 32-bit embedding and does not scale beyond that. Furthermore, MaskWM\xspace supports fast fine-tuning for different use cases.
+
+\section{Background}
+
+\subsection{Image Watermarking}
+Image watermarking techniques can generally be categorized into two types: \textit{global watermarking} and \textit{local watermarking} methods.
+\textbf{Global watermarking methods aim to extract watermark information from the entire image.} Most traditional deep learning-based approaches fall into this category. These methods focus on achieving robustness against various types of distortions, ensuring that the embedded watermark can still be reliably recovered even when the image undergoes degradation. For example, MBRS \citep{jia2021mbrs} specifically targets robustness against JPEG compression. Methods like StegaStamp \citep{tancik2020stegastamp} and PIMoG \citep{fang2022pimog} are designed to handle real-world physical distortions such as screen-shooting and print-shooting. More recent approaches like ZoDiac \citep{zhang2024ZoDiac} and SuperMark \citep{hu2024supermark} tackle adaptive attacks, while Robust-Wide \citep{hu2024robust} and VINE \citep{lu2024robust} focus on robustness against instruction-driven image editing.
+
+\textbf{In contrast, local watermarking methods focus on extracting watermark information from a specific region of the image.} Recent methods, such as WAM \citep{sander2025watermark} and our proposed MaskWM\xspace, belong to this category. WAM treats watermark extraction as a segmentation task \citep{kirillov2023segment}, predicting watermark bits at the pixel level and then averaging these per-pixel predictions to obtain the final result.
+
+While this fine-grained approach enables local watermark extraction, it also presents several challenges.
+1. \textit{Limited extraction from small regions}: When the watermarked area is very small, only a few pixels contribute to extraction, making naive averaging unreliable, especially under distortions.
+2. \textit{Lack of scalability with longer messages}: WAM struggles to scale beyond 32-bit messages, as training becomes increasingly difficult with longer bit lengths.
+3. High computational cost: Training WAM is resource-intensive, requiring [REDACTED] for [REDACTED], which limits its practicality.
+4. \textit{Lack of native local embedding}: WAM embeds watermarks globally and then crops for local focus, introducing embedding losses that reduce extraction robustness.
+
+\subsection{Watermark Localization}
+Watermark localization \citep{zhang2024editguard,hu2025videoshield,sander2025watermark} refers to the ability to determine which regions of a watermarked image still contain watermark information after modifications. This capability enables the identification of unaltered content, serving as an active detection mechanism for tamper localization.
+Currently, image watermarking techniques primarily adopt two paradigms for watermark localization.
+\textbf{The first paradigm embeds a one-dimensional copyright watermark alongside a two-dimensional localization watermark in the original image.} During extraction, localization is based on the fragility of the localization watermark, which cannot be fully recovered from a modified image. Key methods in this category include EditGuard \citep{zhang2024editguard} and OmniGuard \citep{zhang2024omniguard}. EditGuard embeds a solid-color template within the host image and attempts to recover it from a modified version. The difference between the recovered and original templates is calculated at each pixel, and a threshold-based decision identifies watermark-preserved regions. OmniGuard improves upon EditGuard by embedding a natural image as the template, enhancing fidelity. It also introduces a Degradation-aware Tamper Extractor, improving robustness in detecting tampered regions under distortion. This paradigm requires parallel extraction of both copyright and localization watermarks, which may affect image quality. Moreover, both watermarks need independent robustness, and the presence of the template watermark does not guarantee the presence of the copyright watermark.
+
+\textbf{The second paradigm, in contrast, embeds only a one-dimensional copyright bitstream and directly determines the presence or absence of watermark information at each pixel to achieve localization.} Methods such as WAM \citep{sander2025watermark} and our proposed MaskWM\xspace fall under this category. WAM employs a decoder that simultaneously performs pixel-wise watermark presence detection and copyright bit extraction. In contrast, our MaskWM\xspace incorporates a dedicated localization module within the decoder, focusing solely on watermark presence detection at each pixel. This approach is more lightweight and easier to optimize. Compared to the first watermark localization paradigm, this method ensures that the local watermarked regions strictly correspond to the areas containing copyright watermark information, enhancing interpretability. Additionally, it guarantees both the robustness of copyright watermark extraction and the robustness of localization.
+
+\section{Methodology}
+
+\subsection{Design Principles}
+In general, we have three main objectives: \textbf{local watermark extraction}, \textbf{watermark localization}, and \textbf{local watermark embedding}. Among these, our primary goal is local watermark extraction, which aims to recover the embedded message from images where only a small, spatially local region contains the watermark signal. In practice, we find that achieving high performance on this task naturally necessitates solving the other two problems as well. We now identify three key reasons why traditional watermark models fail under this setting.
+
+\textit{First}, since the decoder is trained exclusively on globally watermarked images and has never encountered cases with only locally embedded watermarks, it fails to perform zero-shot extraction on such inputs.
+\textit{Second}, the non-watermarked portions of an image interfere with the decoder’s extraction process, especially when the watermark occupies a small area, leading to extraction failure.
+\textit{Third}, because the decoder is optimized for global watermark extraction, the encoder tends to dilute the watermark’s intensity over the entire image. This results in local regions having either insufficient or fragmented watermark strength, thereby exacerbating the extraction challenge.
+
+To address these challenges, we propose MaskWM\xspace-D, which introduces a basic mask mechanism during the \textit{decoding stage} to guide the decoder in identifying and focusing on watermark-containing regions. To solve the first issue, we retain the watermark only in the masked regions and set other regions' pixels to zero, training the decoder to extract watermarks from partially watermarked images. For the second issue, we replace the non-masked regions with the original clean image and add a watermark localization module in the decoder to differentiate between watermarked and non-watermarked areas, reducing interference from irrelevant content. These two strategies directly address the first two issues by enabling the decoder to extract watermarks from local regions, while also indirectly mitigating the third issue by guiding the encoder to evenly distribute the watermark under the end-to-end training, thus facilitating the decoder’s extraction process.
+
+To further enhance the encoder’s ability to address the third challenge, we propose MaskWM\xspace-ED, which incorporates the mask during the \textit{encoding stage} to explicitly guide watermark placement. In MaskWM\xspace-ED, the mask is embedded into the image along with the watermark bits during training. This enables the encoder to learn to actively concentrate the watermark within the selected regions based on the embedded mask, thereby further improving the robustness of local watermarking.
+
+\subsection{Training}
+
+The overall end-to-end training pipeline is shown in \Fref{fig:overview}. It consists of four stages: (1) Mask Generation, (2) Watermark Embedding, (3) Watermark Masking, and (4) Watermark Extraction. In the following, we provide a detailed description of each stage.
+
+\begin{figure}
+\caption{The overall end-to-end training pipeline of MaskWM\xspace. (1) In the \textbf{Mask Generation} stage, we generate candidate masks from four predefined types and randomly select one mask $M$ for the subsequent stages. (2) In the \textbf{Watermark Embedding} stage, the encoder $\mathcal{E}$ embeds the watermark bits $W_{gt}$ into the original image $I_{orig}$, optionally using the mask $M$ (for MaskWM\xspace-ED), to produce the watermarked image $I_{wm}$. (3) In the \textbf{Watermark Masking} stage, the mask $M$ is used to fuse $I_{orig}$ and $I_{wm}$ (see Eq. \ref{eq:fuse}), resulting in the fused image $I_{fuse}$, which is then subjected to a randomly selected distortion from a predefined distortion pool, yielding the distorted image $I^{'}_{fuse}$. The masked region is then cropped using $M$ to obtain $I_{mask}$. (4) In the \textbf{Watermark Extraction} stage, the decoder $\mathcal{D}$ extracts the predicted mask $M_{pd}$ from $I^{'}_{fuse}$ and the predicted watermark bits $W_{pd}$ from $I_{mask}$.
+    }
+\end{figure}
+
+\paragraph{Mask Generation.}
+
+The mask generation process constructs a pool of candidate masks with diverse types, from which one mask $M$ is randomly selected for each image during training.
+We follow a similar mask generation strategy as LaMa \citep{suvorov2022resolution} for image inpainting, utilizing four distinct types of masks: Full Mask, Rectangle Mask, Irregular Mask, and Segment Mask. These masks can enhance the model's ability to handle watermark embedding and extraction under diverse conditions from different perspectives:
+\textit{Full Mask} enables the model to embed and extract watermarks across the entire image, serving as a fundamental capability. \textit{Rectangle Mask} focuses on regularly shaped local regions, encouraging the model to operate within confined areas of varying sizes. \textit{Irregular Mask} introduces complex, arbitrarily shaped regions to improve robustness in non-uniform contexts. Lastly, \textit{Segment Mask} targets semantically meaningful areas by leveraging object masks from the MS-COCO dataset \citep{ms-coco}, helping the model generalize to real-world scenarios.
+
+\paragraph{Watermark Embedding.}
+
+We describe the process of embedding both the watermark bits $W_{gt}$ and the optional mask $M$ into the original image $I_{orig}$. We first randomly sample binary watermark bits $W_{gt} \in {0,1}$ of length $l$, which are transformed into a feature map $f \in \mathbb{R}^{C_f \times H \times W}$ using a lightweight CNN, where $C_f$ is the number of channels in $f$, and $H$ and $W$ denote the height and width of $I_{orig}$, respectively. This CNN consists of a linear layer that maps $W_{gt}$ to a tensor of shape $(1, l, l)$, followed by bilinear interpolation to $(1, H, W)$ and several Conv-Norm-ReLU (CNR) blocks that produce the final feature map $f$.
+
+To embed the watermark, we concatenate the original image $I_{orig}$ with the watermark feature $f$ along the channel dimension. For the MaskWM\xspace-D, this results in a tensor of shape $(3 + C_f, H, W)$, promoting global watermark embedding. For the MaskWM\xspace-ED, the optional mask $M$ is further concatenated, yielding a tensor of shape $(3 + C_f + 1, H, W)$. The mask guides the model to focus on the selected regions during training, enabling local embedding within those specified areas.
+
+The concatenated tensor is then passed through a U-Net \citep{kirillov2023segment} to generate an intermediate encoded image $I_{enc}$. To obtain the final watermarked image $I_{wm}$, we apply a Just-Noticeable-Difference (JND) module \citep{wu2017enhanced}, which modulates the embedding signal based on human visual sensitivity to enhance the perceptual quality:
+\begin{equation}
+I_{wm} = I_{orig} + \mu \times \mathrm{JND}(I_{orig}) \times (I_{enc} - I_{orig}),
+\end{equation}
+where $\mu$ is the JND scaling factor to control the watermark strength. We explore several strategies to improve the visual quality of the watermarked image and find that JND modulation consistently delivers the best performance (see Appendix \ref{sec:app-diff-wm-res} for details).
+
+\paragraph{Watermark Masking.}
+We describe how the mask $M$ is used to process the watermarked image $I_{wm}$ for subsequent mask prediction and watermark extraction by the decoder.
+First, we generate a fused image $I_{fuse}$ by combining $I_{wm}$ and the original image $I_{orig}$, where the unmasked regions are replaced with the corresponding pixels from $I_{orig}$:
+\begin{equation} \label{eq:fuse}
+    I_{fuse} = I_{wm} \odot M + I_{orig} \odot (1 - M).
+\end{equation}
+Next, a randomly selected distortion from a predefined distortion pool is applied to $I_{fuse}$, producing an augmented image $I^{\prime}_{fuse}$. This step follows a common practice in traditional watermarking methods to improve robustness against various transformations.
+Finally, we use the mask $M$ once more to isolate the watermarked regions of $I^{\prime}_{fuse}$, setting all other pixels to zero to obtain the input $I_{mask}$ for watermark extraction:
+\begin{equation}
+    I_{mask} = I^{\prime}_{fuse} \odot M.
+\end{equation}
+
+\paragraph{Watermark Extraction.}
+We describe how the decoder $\mathcal{D}$ extracts the predicted mask from $I^{\prime}_{fuse}$ and recovers the watermark bits from $I_{mask}$. To achieve these two objectives, $\mathcal{D}$ consists of two dedicated modules: a U\textsuperscript{2}-Net \citep{qin2020u2} for mask prediction, and a U-Net \citep{ronneberger2015u} followed by a CNN for watermark extraction.
+Specifically, the U\textsuperscript{2}-Net takes $I^{\prime}_{fuse}$ as input and predicts a mask $M_{pd}$. Meanwhile, the U-Net processes $I_{mask}$ to produce an intermediate feature $f^{\prime}$ with shape $(C_f, H, W)$, which is then passed through a CNN to obtain the predicted watermark bits $W_{pd}$.
+Unlike the CNN used in the encoder $\mathcal{E}$, the CNN in the decoder $\mathcal{D}$ first applies several Conv–Norm–ReLU layers to further extract features from $f^{\prime}$. The resulting features are then interpolated to a fixed shape of $(1, l, l)$ and subsequently transformed by linear layers into a bit sequence of length $l$, yielding the final watermark prediction $W_{pd}$.
+
+\paragraph{Training Objectives.}
+
+For all loss functions, we use Mean Squared Error (MSE). Specifically, the encoder loss is defined as:
+\begin{equation}
+    \mathcal{L}_{\text{enc}} = \mathcal{L}_{\text{MSE}}(I_{wm}, I_{orig}).
+\end{equation}
+Note that we impose constraints only in the pixel space, as we find that this setup, combined with JND modulation, already achieves high visual quality. Introducing constraints in the feature space or using GAN-based losses would negatively impact the overall performance, as discussed in Appendix \ref{sec:app-diff-wm-res}.
+The decoder loss is formulated as:
+\begin{equation}
+\begin{aligned}
+    \mathcal{L}_{\text{dec}} = &\ \mathcal{L}_{\text{MSE}}(W_{pd}, W_{gt}) + \alpha\mathcal{L}_{\text{MSE}}(M_{pd}, M),
+\end{aligned}
+\end{equation}
+where $\alpha$ is a factor controlling the weight of the mask loss. The overall objective function is:
+\begin{equation}
+    \mathcal{L}_{\text{total}} = \beta_{\text{enc}}\cdot\mathcal{L}_{\text{enc}} + \beta_{\text{dec}}\cdot\mathcal{L}_{\text{dec}},
+\end{equation}
+where $\beta_{\text{enc}}$ and $\beta_{\text{dec}}$ are the weights for the encoder and decoder losses, respectively.
+Compared to conventional watermarking methods, our approach introduces only a mask loss at the decoder stage. As a result, it retains a simple yet effective objective, making it easy to extend.
+
+\subsection{Inference}
+
+\begin{figure}
+\caption{Watermark localization and extraction process in our decoder during inference.}
+\end{figure}
+
+The inference process consists of three main stages: watermark embedding, localization, and extraction. Embedding is performed by the encoder.
+In MaskWM\xspace-D, the encoder embeds the watermark bits across the entire image.
+In MaskWM\xspace-ED, users provide both the watermark bits and a mask, allowing the encoder to embed the watermark into specific regions.
+Localization and extraction are performed by the decoder. As shown in \Fref{fig:decoding}, unlike conventional global extraction methods, our approach first uses the decoder’s localization module to identify watermark-containing regions. The rest of the image is masked out by setting non-watermarked areas to zero, reducing noise during extraction. The watermark is then recovered from the retained regions. As discussed in \Sref{sec:more-analysis}, this strategy improves extraction robustness, especially when only small regions remain watermarked.
+
+\subsection{Usage Scenarios} \label{sec:usage-cases}
+
+This section outlines the usage scenarios of MaskWM\xspace-D and MaskWM\xspace-ED, which are tailored to different protection requirements. \textbf{MaskWM\xspace-D} is designed for full-image protection. It enables reliable watermark extraction even when parts of the image are tampered with, making it suitable for scenarios that demand global content integrity and tamper detection, such as copyright enforcement or image provenance verification.
+\textbf{MaskWM\xspace-ED}, on the other hand, focuses on protecting specific regions of interest, such as faces, logos, or sensitive content. It allows targeted verification or tracing if these regions are reused or misappropriated, without introducing watermarks across the entire image. This strategy not only supports privacy-aware or content-specific protection, but also tends to provide better robustness within the marked regions.
+
+\section{Experiments}
+
+\subsection{Implementation Details} \label{sec:implementation-details}
+
+\paragraph{Training.}
+For all experiments, we train MaskWM\xspace on 83k images from the MS-COCO 2014 training set \citep{ms-coco} and the training details are provided in Appendix \ref{sec:app-training-details}.
+
+\paragraph{Evaluation.}
+To ensure fair comparison, we fix the image resolution to $512 \times 512$. For baseline methods that do not support this resolution, we follow the resolution scaling strategy from TrustMark \citep{bui2023trustmark} to interpolate the watermark strength (see Appendix \ref{sec:app-resolution-scaling}), which has been shown to preserve watermarking performance. To ensure comparable visual fidelity across variants, we set the JND scaling factor $\mu$ to 1.3 for MaskWM\xspace-D and 1.75 for MaskWM\xspace-ED.
+For robustness evaluation, we separately assess \textit{valuemetric} and \textit{geometric} distortions. For valuemetric robustness, we randomly sample from a set of ten common distortions, including JPEG Compression, Gaussian Filter, Gaussian Noise, Median Filter, Salt\&Pepper Noise, Resize, Brightness, Contrast, Hue, and Saturation. For geometric robustness, we randomly sample from three typical transformations: Rotation, Perspective, and Horizontal Flip.
+These distortions collectively cover the vast majority of real-world transformations that watermarked images are likely to encounter in practical scenarios.
+Detailed parameter settings for each distortion are provided in Appendix \ref{sec:app-eval-distortions}. We also evaluate robustness under each specific distortion individually and the detailed results are presented in Appendix \ref{sec:distortion-specific}.
+
+\subsection{Global and Local Watermarking Comparison} \label{sec:cmp-wm-methods}
+
+\paragraph{Settings.}
+
+We compare MaskWM\xspace with seven recent open-source watermarking methods, including both global (e.g., StegaStamp \citep{tancik2020stegastamp}, SepMark \citep{wu2023sepmark}, TrustMark \citep{bui2023trustmark}, EditGuard \citep{zhang2024editguard}, Robust-Wide \citep{hu2024robust}, VINE \citep{lu2024robust}) and local (WAM \citep{sander2025watermark}) approaches. We use the clean (EditGuard-C) and degraded (EditGuard-D) variants of EditGuard, and the robust version (VINE-R) of VINE. For global watermarking, we evaluate on 1k images from the MS-COCO 2014 validation set using PSNR, SSIM, and Bit Accuracy, where PSNR and SSIM measure the visual quality of watermarked images, and Bit Accuracy evaluates watermark extraction performance. For local watermarking, we use all 41k validation images and evaluate Bit Accuracy under different watermarked area ratios. By default, MaskWM\xspace embeds 32 bits for fair comparison with WAM, though MaskWM\xspace supports flexible bit lengths (see \Sref{sec:more-analysis}). See Appendix~\ref{sec:app-eval-global-local-wm} for more implementation details and evaluation settings.
+
+\subsection{Watermark Localization Comparison}
+
+\paragraph{Settings.}
+We further compare MaskWM\xspace with EditGuard \citep{zhang2024editguard} and WAM \citep{sander2025watermark}, two methods with watermark localization capabilities. Localization performance is evaluated using the local watermarking dataset described in \Sref{sec:cmp-wm-methods}, with Intersection-over-Union (IoU) metrics computed between the predicted and ground-truth regions for both the watermarked and unwatermarked areas.
+
+\subsection{Performance Comparisons of Embedding Multiple Watermarks}
+
+\paragraph{Settings.}
+
+We further compare MaskWM\xspace-ED with WAM \citep{sander2025watermark} under a multi-watermark setting by embedding up to five distinct watermarks into separate masked regions. The evaluation considers extraction accuracy and localization performance under a stricter masking constraint (5\% area per region). We report the average watermark extraction accuracy across all embedded watermarks and the mean IoU of the predicted watermark regions. Detailed setup is provided in Appendix \ref{sec:app-multi-wm-setup}.
+
+\paragraph{Results.}
+
+\begin{figure}
+\caption{Performance comparison of watermark extraction and localization when embedding multiple watermarks. The bar colors transition from light to dark from left to right, representing the embedding of 1 to 5 different bit strings in a single image.}
+\end{figure}
+
+\subsection{More Analysis} \label{sec:more-analysis}
+
+\paragraph{Scalability to Different Watermark Bit Lengths.}
+While WAM is constrained to 32-bit watermarks, our MaskWM\xspace readily scales to longer bit lengths. Detailed results are provided in \Fref{fig:bit-length-res} in Appendix~\ref{sec:app-diff-wm-bits}. MaskWM\xspace maintains high extraction accuracy across various bit lengths. Even at 64 bits, the accuracy experiences only a slight drop and still outperforms WAM at 32 bits. While the accuracy decline becomes more noticeable at 128 bits, MaskWM\xspace consistently surpasses WAM under both no distortion and valuemetric distortion conditions. The only exception arises under geometric distortion, where a performance gap emerges when the watermarked region covers between 5\% and 75\%. These results underscore the scalability and optimization-friendly design of our method, emphasizing its practical advantages.
+
+\paragraph{Enhancing Robustness against Adaptive Attacks via Fast Fine-tuning.}
+
+While MaskWM\xspace is trained on a broad range of common distortions, it is impractical to cover all possible scenarios. Fortunately, our framework supports task-specific fine-tuning, allowing it to adapt to new and emerging threats.
+As a demonstration, we consider adaptive attacks based on variational autoencoders (VAEs) \citep{kingma2014auto}, which reconstruct images and may inadvertently remove watermark signals. To counter this, we expand the distortion pool during fine-tuning by incorporating VAE modules from Stable Diffusion v1-4 \citep{rombach2022high}, Bmshj18 \citep{ballé2018variational}, and Cheng20 \citep{cheng2020learned}. Training details are provided in Appendix \ref{sec:app-training-details}.
+Fine-tuning for 20k steps on [REDACTED] ($\sim$[REDACTED]) significantly improves robustness against these attacks, as shown in \Fref{fig:vae-ft-res} in Appendix \ref{sec:app-vae-ft}, outperforming existing baselines. While there is a slight drop in robustness to other distortions, MaskWM\xspace still maintains strong overall performance. These results demonstrate the adaptability of our approach to specific threats.
+
+\paragraph{Importance of Localization before Extracting Local Watermarks.}
+
+We evaluate watermark extraction performance using three masking strategies when processing the watermarked image for extraction: (1) a full mask, which uses the entire image; (2) a predicted mask, which focuses on regions predicted to contain the watermark; and (3) a ground-truth mask, which focuses on the actual watermark-embedded regions. As shown in \Fref{fig:dec-mask-types} in Appendix \ref{sec:app-loc-ext}, when watermarks are embedded in small regions, using the full mask significantly reduces accuracy. In contrast, the predicted and ground-truth masks progressively improve performance. This highlights the importance of localizing watermarked regions before extraction to reduce interference from irrelevant content.
+
+\paragraph{Computation Overhead Evaluation.}
+
+We compare training and inference costs of MaskWM\xspace with EditGuard \citep{zhang2024editguard} and WAM \citep{sander2025watermark}, both supporting watermark extraction and localization, summarized in \Tref{tab:compute-res}.
+MaskWM\xspace has fewer parameters than WAM, with similar encoder and decoder sizes; WAM allocates most parameters to the decoder due to its more complex task.
+In training, MaskWM\xspace requires only about 1/15 of WAM’s TFLOPs. EditGuard doesn’t report training cost, but its data consumption (steps$\times$batch) already reaches 60\% of MaskWM\xspace’s, despite using fewer strong distortions for robustness.
+Fewer parameters don’t always mean lower inference overhead, as different image processing methods affect memory and speed. Although EditGuard has the fewest parameters, it uses more memory and runs slower due to embedding both localization and copyright watermarks. In contrast, MaskWM\xspace and WAM have lower latency with similar memory use.
+
+\begin{table}[htb!]
+\centering
+
+\caption{Training and inference costs of different methods. The inference time is evaluated on [REDACTED] with a batch size of 1 by averaging the total processing time over 1000 images.}
+\label{tab:compute-res}
+\scalebox{0.6}{
+\begin{tabular}{cccccccccccccc}
+\toprule
+ & \multicolumn{3}{c}{\# Params (M)} & \multicolumn{6}{c}{Train} & \multicolumn{4}{c}{Inference} \\ \cmidrule(l){2-4} \cmidrule(l){5-10} \cmidrule(l){11-14}
+\multirow{-2}{*}{Method} & Enc & Dec & Total & Steps & Batch & GPU & Time & TFLOPs & Memory & Enc Time & Dec Time & Total Time & Memory \\ \midrule
+EditGuard \citep{zhang2024editguard} & 3.6 & 2.6 & 6.2 & 250K & 4 & [REDACTED] & - & - & - & 0.074 s & 0.080 s & 0.154 s & 2.15 GB \\
+WAM \citep{sander2025watermark} & 1.1 & 96.0 & 97.1 & 3,680K & 16 & [REDACTED] & 90 h & $1.13 \times 10^{16}$ & - & 0.015 s & 0.017 s & 0.032 s & 2.33 GB \\
+MaskWM\xspace (Ours) & 31.1 & 32.2 & 63.3 & 100K & 16 & [REDACTED] & 20 h & $7.74 \times 10^{14}$ & 25.84 GB & 0.009 s & 0.022 s & 0.031 s & 2.21 GB \\
+\bottomrule
+\end{tabular}
+}
+
+\end{table}
+
+\appendix
+\section{Limitations} \label{sec:app-limitations}
+
+Despite the relatively high PSNR and SSIM of the watermarked images produced by our method, noticeable artifacts are still present in some cases. To address this issue, we explored multiple approaches and ultimately adopted a JND-based method \citep{wu2017enhanced} to effectively suppress artifacts (as shown in Appendix \ref{sec:app-diff-wm-res}). Nevertheless, some images still exhibit visible artifacts after watermark embedding, particularly in smooth background regions. This issue is also present in WAM \citep{sander2025watermark} and reflects a common limitation in local watermarking methods, possibly arising from the inherent trade-off between imperceptibility and local robustness.
+Our focus in this work is to propose a watermarking framework centered on a mask mechanism, rather than to exhaustively pursue visual quality improvements. We have not further explored advanced strategies such as improved loss functions, auxiliary modules for visual enhancement, or more effective algorithms for watermark strength modulation. These aspects are left for future work to enhance the practicality and visual fidelity of our method.
+
+\section{More Details} \label{sec:app-more-details}
+
+\subsection{Training} \label{sec:app-training}
+
+\subsubsection{Details} \label{sec:app-training-details}
+All images are resized and center-cropped to $256 \times 256$ during training. Training is conducted for 100k steps with a batch size of 16 on [REDACTED]. We use the AdamW optimizer with a learning rate of \(1 \times 10^{-4}\), and apply a cosine learning rate scheduler with 2k warm-up steps.
+We adopt an easy-to-hard training strategy inspired by TrustMark \citep{bui2023trustmark}. During the first 0.5k steps, the mask is set to full (i.e., all ones) and no distortion is applied. From step 0.5k to 1k, we introduce all types of masks. After 1k steps, distortions are added. The encoder loss weight $\beta_{\text{enc}}$ is fixed at 1, while the decoder loss weight $\beta_{\text{dec}}$ is initially set to 20 and linearly decayed to 0.2 over the first 5k steps. The mask loss weight $\alpha$ is set to 0.5. The JND module in the encoder is introduced and tuned starting from step 5k, with the scaling factor $\mu$ set to 1.
+
+During fine-tuning with adaptive attacks, VAE-based distortions are applied with a 50\% probability, while the original distortion types are retained for the remaining 50\%. The hyperparameters are set as follows: $\beta_{\text{dec}} = 0.3$, learning rate $= 1 \times 10^{-4}$, and the quality levels for \textit{Bmshj18} and \textit{Cheng20} are both set to 5.
+
+\subsubsection{Distortions}
+\paragraph{Valuemetric Distortions.}
+During training, valuemetric robustness is enhanced by randomly sampling from a set of ten common distortions: JPEG Compression, Gaussian Filter, Gaussian Noise, Median Filter, Salt\&Pepper Noise, Resize, Brightness, Contrast, Hue, and Saturation. The distortion parameters are set as follows:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{JPEG Compression:} quality factor = 50.
+    \item \textbf{Gaussian Filter:} kernel size = 1, sigma = 5.
+    \item \textbf{Gaussian Noise:} mean = 0, standard deviation = 0.1.
+    \item \textbf{Median Filter:} kernel size = 5.
+    \item \textbf{Salt\&Pepper Noise:} noise ratio = 0.1.
+\end{itemize}
+
+\paragraph{Geometric Distortions.}
+To improve geometric robustness, we randomly sample from three typical geometric transformations: Rotation, Perspective, and Horizontal Flip. The specific configurations are:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{Rotation:} angle sampled from $[-90^\circ, 90^\circ]$.
+    \item \textbf{Perspective:} distortion scale sampled from $[0.1, 0.5]$.
+    \item \textbf{Horizontal Flip:} no parameters.
+\end{itemize}
+
+\subsection{Evaluation} \label{sec:app-eval}
+
+\subsubsection{Resolution Scaling} \label{sec:app-resolution-scaling}
+
+Algorithm \ref{alg:resolution-scaling} is adapted from the resolution scaling method described in TrustMark \citep{bui2023trustmark}. This algorithm enables a watermark model trained on images with a fixed resolution to be applied at arbitrary resolutions without sacrificing performance.
+
+\begin{algorithm}[H]
+\caption{Resolution scaling - watermark embedding on arbitrary resolution images}
+\label{alg:resolution-scaling}
+\KwIn{Original image $\mathbf{x}$, [binary watermark vector $\mathbf{w}$]}
+\KwOut{Watermarked image $\mathbf{y}$}
+\KwData{Embedding network $\mathbf{E}$ trained on the resolution of $m \times n$}
+
+$\text{H}, \text{W} \leftarrow \mathbf{x}.\text{height},\ \mathbf{x}.\text{width}$ \\
+$\mathbf{x} \leftarrow \mathbf{x} / 127.5 - 1$ \tcp*[r]{Normalize to range [-1, 1]}
+$\bar{\mathbf{x}} \leftarrow \text{interpolate}(\mathbf{x},\ (m, n))$ \\
+$\mathbf{r} \leftarrow \mathbf{E}(\bar{\mathbf{x}}, \mathbf{w}) - \bar{\mathbf{x}}$ \tcp*[r]{residual image}
+$\mathbf{r} \leftarrow \text{interpolate}(\mathbf{r},\ (\text{H},\ \text{W}))$ \\
+$\mathbf{y} \leftarrow \text{clamp}(\mathbf{x} + \mathbf{r},\ -1,\ 1)$ \\
+$\mathbf{y} \leftarrow \mathbf{y} \times 127.5 + 127.5$
+\end{algorithm}
+
+\subsubsection{Distortions} \label{sec:app-eval-distortions}
+
+\paragraph{Valuemetric Distortions.}
+We apply ten types of valuemetric distortion with the following parameter settings to evaluate robustness:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{JPEG Compression:} quality factor = 60.
+    \item \textbf{Gaussian Filter:} kernel size = 1, sigma = 3.
+    \item \textbf{Gaussian Noise:} mean = 0, standard deviation = 0.05.
+    \item \textbf{Median Filter:} kernel size = 3.
+    \item \textbf{Salt\&Pepper Noise:} noise ratio = 0.05.
+    \item \textbf{Resize:} scaling factor = 0.5.
+    \item \textbf{Brightness Adjustment:} range $(0.7, 1.3)$.
+    \item \textbf{Contrast Adjustment:} range $(0.7, 1.3)$.
+    \item \textbf{Hue Adjustment:} range $(-0.1, 0.1)$.
+    \item \textbf{Saturation Adjustment:} range $(0.7, 1.3)$.
+\end{itemize}
+
+\paragraph{Geometric Distortions}
+We apply three types of geometric distortion with the following parameter settings to evaluate robustness:
+\begin{itemize}[leftmargin=20pt]
+    \item \textbf{Rotation:} angle sampled from $[-30^\circ, 30^\circ]$.
+    \item \textbf{Perspective:} distortion scale sampled from $[0.1, 0.3]$.
+    \item \textbf{Horizontal Flip:} no parameters.
+\end{itemize}
+
+\subsubsection{Global and Local Watermarking Comparison}
+\label{sec:app-eval-global-local-wm}
+
+\paragraph{Evaluation Setup.}
+For global watermarking, we sample 1,000 images from the MS-COCO 2014 validation set. We report PSNR and SSIM to assess visual quality, and Bit Accuracy to measure watermark extraction performance.
+For local watermarking, we construct a comprehensive evaluation set from all 41,000 images in the validation split. We divide the dataset into 12 subsets based on the ratio of masked area to the full image: 1–5\%, 5–10\%, 10–20\%, ..., 80–90\%, 90–95\%, and 95–99\%. From each subset, 400 images are randomly selected. To simulate both inpainting and outpainting scenarios, we also include inverted masks, i.e., if the original mask covers $a$–$b$\% of the image, the inverted mask covers $(100{-}b)$–$(100{-}a)$\%. This yields 800 image-mask pairs per subset and a total of 9,600 for evaluation.
+
+\paragraph{Embedding Strategy.}
+Baselines and MaskWM\xspace-D embed watermarks across the entire image, but the unmasked regions are replaced with the original image to localize the watermark.
+MaskWM\xspace-ED embeds watermark bits only within the masked region and similarly restores the unmasked parts, ensuring true region-specific watermarking.
+
+\subsubsection{Multi-Watermark Embedding Setup}
+\label{sec:app-multi-wm-setup}
+
+\begin{figure}
+\caption{Checkerboard-like arrangement of masked regions for multi-watermark embedding. Different colors indicate regions where different watermarks bits are embedded, while black regions contain no embedded information.}
+\end{figure}
+
+\Fref{fig:multi-wm-mask} illustrates the spatial arrangement of the five non-overlapping masked regions used in our multi-watermark experiments. These regions are fixed at the center, top-left, top-right, bottom-left, and bottom-right of the image, forming a checkerboard-like layout when all five are active.
+Unlike WAM, which allocates 10\% of the image area to each region, we restrict each region to 5\%, making the watermark extraction task more challenging. For each configuration (1 to 5 watermarks), we randomly sample 400 images from the MS-COCO 2014 validation set.
+During evaluation, we use OpenCV’s \texttt{cv2.connectedComponents} to segment the predicted mask into disjoint components, enabling region-wise watermark extraction and scoring.
+
+\subsection{Effects of Different Visual Quality Enhancement Methods} \label{sec:app-diff-wm-res}
+
+ However, despite the favorable metrics, the resulting images often contain visible artifacts that may compromise perceived visual quality. To address this issue, we investigate several enhancement strategies: (1) incorporating a GAN \citep{isola2017image} loss, (2) adding a perceptual constraint via LPIPS \citep{zhang2018unreasonable} loss in the feature space, and (3) modulating the watermark signal using a Just Noticeable Difference (JND) \citep{wu2017enhanced} module.
+
+\subsection{Results under Specific Distortions} \label{sec:distortion-specific}
+
+\subsection{Scalability to Different Watermark Bit Lengths} \label{sec:app-diff-wm-bits}
+
+See \Fref{fig:bit-length-res}.
+
+\begin{figure}
+\caption{Watermark extraction performance of MaskWM\xspace-D and MaskWM\xspace-ED with different bits length. We also show the results of WAM for comparison.}
+\end{figure}
+
+\subsection{Enhancing Robustness against Adaptive Attacks via Fast Fine-tuning} \label{sec:app-vae-ft}
+
+See \Fref{fig:vae-ft-res}.
+
+\begin{figure}
+\caption{The effect of VAE fine-tuning on the robustness of MaskWM\xspace. Fine-tuning the VAE enhances robustness against VAE attacks, with minimal impact on the original robustness performance.}
+\end{figure}
+
+\subsection{Importance of Localization before Extracting Local Watermarks} \label{sec:app-loc-ext}
+
+See \Fref{fig:dec-mask-types}.
+
+\begin{figure}
+\caption{Watermark extraction performance using different masking strategies during decoding.}
+\end{figure}
+
+\subsection{Visualization Results of Global and Local Watermark Embedding} \label{sec:app-wm-emb-vis}
+
+\begin{figure}
+\caption{Visualization results of global watermark embedding using MaskWM\xspace-D and local watermark embedding using MaskWM\xspace-ED. The residual image is acquired by $10 \times |I_{wm}-I_{orig}|$ for observation, highlighting the residual more clearly. The same residual visualization strategy is applied in the following figures as well.}
+\end{figure}
+
+\subsection{Visualization Results of Localization} \label{sec:app-more-loc-vis}
+
+\begin{figure}
+\caption{Visualization results of watermark localization using different methods. The inpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+\end{figure}
+
+\begin{figure}
+\caption{Visualization results of watermark localization using different methods. The inpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+\end{figure}
+
+\begin{figure}
+\caption{Visualization results of watermark localization using different methods. The outpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+\end{figure}
+
+\begin{figure}
+\caption{Visualization results of watermark localization using different methods. The outpainting results are obtained by applying \textit{stable-diffusion-2-inpainting} \citep{rombach2022high} to the masked regions for content reconstruction.}
+\end{figure}
+
+\subsection{Visualization Results of Multiple Watermarks Embedding} \label{sec:app-multi-wm-vis}
+
+\begin{figure}
+\caption{Visualization of multi-watermark embedding and localization results. In the GT column, different colors in the mask indicate different watermark messages.}
+\end{figure}
