@@ -9,12 +9,20 @@ Pipeline (each step writes files the next one reads):
 
 What this file does
   * builds every paper exactly like perturb.py does (P.load_paper: compute.json + knobs.json + perturb_text.json,
-    sensitivity rebuilds for the stability check, GT variants), samples instances with P.stream, keeps every
-    "Cannot be decided" instance together with its decidable twin, and balances labels with P.balance;
+    with knobs.<variant>.json / perturb_text.<variant>.json for GT variants, sensitivity rebuilds for the stability
+    check), samples instances with P.stream, keeps every "Cannot be decided" instance together with its decidable
+    twin, and balances labels with P.balance;
+  * checks the per-paper inputs before any API call and prints what each paper contributes: knobs.json missing or
+    not usable (status review -> no knob perturbations), perturb_text.json missing or with rewrites invalidated by
+    fix_leaks.py (-> template text only; rerun `perturb_llm.py texts`), leak fixing not finished
+    (<paper>/leakfix/state.json). The same report goes into run_manifest.json ("paper_inputs");
+    --require-knobs / --require-leak-clean skip such papers instead of only warning;
   * all randomness is perturb.py's seeded draws: the same --seed, settings and input files give the same samples for
     every model. run_manifest.json records the settings and the SHA-256 of every input file and of
     annotations.jsonl; to evaluate several models on IDENTICAL samples, build once and pass --from-annotations;
   * queries the model, parses verdict / estimated time / peak memory, and stores everything an evaluation needs.
+    Every sample also records text_source ("llm" / "template" / "mixed" / "none") so LLM-rewritten and template
+    perturbations can be evaluated separately.
 
 "original" samples (the paper's own reported budget, gold label Feasible by construction) have NO margin -- the
 label flips with any estimation error -- and are wrong for papers that leave their schedule unstated. They are off
@@ -40,7 +48,11 @@ Usage:
     python model.py --dataset dataset --out-dir runs/gpt56                             # full run
     python model.py --from-annotations runs/gpt56/annotations.jsonl --out-dir runs/gpt54 --model gpt-5.4
                                                                                        # same samples, other model
-Re-running resumes: samples already answered without error are skipped.
+Re-running resumes: a sample is skipped only if results.jsonl already has an answer without error for the SAME
+instance_id, prompt, model and reasoning effort -- so after the dataset changes (e.g. fix_leaks.py edited input.tex)
+the changed prompts are asked again. Empty answers (e.g. the completion budget used up by reasoning) count as
+errors and are retried. At the end results.jsonl is compacted to one row per current sample; rows that no longer
+match a current sample move to results_superseded.jsonl.
 """
 from __future__ import annotations
 
@@ -63,7 +75,7 @@ import perturb as P                                                    # noqa: E
 from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE                # noqa: E402
 
 # ---------------------------------------------------------------------------
-# API settings (Azure OpenAI) -- environment variables only; never commit keys
+# API settings (Azure OpenAI)
 # ---------------------------------------------------------------------------
 API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
@@ -149,6 +161,7 @@ def original_sample(p: P.Paper, include_target: bool) -> dict | None:
                 "gold_label": FEASIBLE,
                 "why": f"Label by construction: the paper reports running this pipeline in {r}, i.e. exactly this budget.",
                 "perturbation_ids": [], "perturbation_types": [], "perturbation_notes": [], "perturbations": [],
+                "text_sources": [], "text_source": "none",
                 "gpu_direction": "none", "gpu_change": {}, "intervals": [],
                 "margin": 1.0, "margin_band": "knife_edge", "decided_by": "construction",
                 "pair_id": None, "pair_role": None, "stability": {}, "implicit_vagueness": None,
@@ -167,6 +180,7 @@ def perturbed_sample(rec: dict, inst: P.Instance, p: P.Paper, include_target: bo
     btxt = render_budget(inst.budget.gpu, inst.budget.n, inst.budget.hours)
     prompt = build_prompt(btxt, inst.target, inst.tex, include_target)
     lo, hi = gold_time_range(rec["intervals"])
+    srcs = [x for x in inst.text_sources if x]
     out = dict(rec)
     out.pop("prompt_sha256", None)                      # perturb.py's own prompt; replaced by this file's
     out.update({
@@ -176,11 +190,83 @@ def perturbed_sample(rec: dict, inst: P.Instance, p: P.Paper, include_target: bo
         "perturbation_ids": list(inst.spec_ids),
         "perturbation_types": [f"gpu_{inst.gpu_direction}"] + [cat.get(i, "") for i in inst.spec_ids],
         "perturbation_notes": list(inst.notes),
+        "text_sources": srcs,
+        "text_source": "none" if not srcs else srcs[0] if len(set(srcs)) == 1 else "mixed",
         "gold_time_best_h": lo, "gold_time_worst_h": hi,
         "budget_text": btxt, "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "prompt_template_sha256": PROMPT_SHA,
     })
     return out
+
+
+# ---------------------------------------------------------------------------
+# What each paper's input files contribute (checked before any API call)
+# ---------------------------------------------------------------------------
+LEAK_OK = ("clean", "clean_with_waivers")
+
+
+def paper_inputs(p: P.Paper, folder: str | None, vid: str | None) -> dict:
+    """knobs.json / perturb_text.json / leakfix state of one paper (variant) and what the built paper uses of them."""
+    info = {"knobs_file": None, "knobs_status": None, "knobs_usable": False, "schedule_unit": None,
+            "texts_file": None, "rewrites_verified": 0, "rewrites_invalidated_by_fix_leaks": 0,
+            "distractors_verified": 0, "specs": sorted(sp.id for sp in p.specs),
+            "choices": sum(len(sp.choices) for sp in p.specs),
+            "choices_with_llm_text": sum(c.llm_edits is not None for sp in p.specs for c in sp.choices),
+            "leakfix_status": None, "leakfix_edits": 0, "leaks_for_review": 0}
+    if not folder:
+        return info
+    kp = P.variant_file(folder, "knobs.json", vid)
+    k = P.load_json(kp)
+    if k is not None:
+        info.update(knobs_file=os.path.basename(kp), knobs_status=k.get("status"),
+                    knobs_usable=k.get("status") in P.USABLE, schedule_unit=k.get("schedule_unit"))
+    tp = P.variant_file(folder, "perturb_text.json", vid)
+    t = P.load_json(tp)
+    if t is not None:
+        rw = list((t.get("rewrites") or {}).values())
+        info.update(texts_file=os.path.basename(tp),
+                    rewrites_verified=sum(bool(r.get("verified")) for r in rw),
+                    rewrites_invalidated_by_fix_leaks=sum(any("fix_leaks" in str(f) for f in r.get("failed") or [])
+                                                          for r in rw),
+                    distractors_verified=sum(bool(d.get("verified")) for d in t.get("distractors") or []))
+    st = P.load_json(os.path.join(folder, "leakfix", "state.json"))
+    if st is not None:
+        info.update(leakfix_status=st.get("status"), leakfix_edits=len(st.get("edits") or []),
+                    leaks_for_review=sum(w.get("kind") in ("needs_human", "cannot_fix")
+                                         for w in st.get("waivers") or []))
+    return info
+
+
+def input_warnings(info: dict) -> list:
+    w = []
+    if info["knobs_file"] is None:
+        w.append("no knobs.json: knob perturbations (epochs, steps, batch, data, model size, ...) are off "
+                 "(run perturb_llm.py knobs)")
+    elif not info["knobs_usable"]:
+        w.append(f"{info['knobs_file']} has status {info['knobs_status']!r}: knob perturbations are off "
+                 f"(fix it and set status 'reviewed')")
+    if P.TEXT_MODE != "template":
+        if info["texts_file"] is None:
+            w.append("no perturb_text.json: template text only, no LLM rewrites / distractors "
+                     "(run perturb_llm.py texts)")
+        elif info["rewrites_invalidated_by_fix_leaks"]:
+            w.append(f"{info['rewrites_invalidated_by_fix_leaks']} LLM rewrites invalidated by fix_leaks.py: "
+                     f"rerun perturb_llm.py texts")
+    if info["leakfix_status"] is not None and info["leakfix_status"] not in LEAK_OK:
+        w.append(f"fix_leaks.py ended with status {info['leakfix_status']!r}: leaks may remain in input.tex")
+    if info["leaks_for_review"]:
+        w.append(f"{info['leaks_for_review']} leak(s) declined by fix_leaks.py (needs_human / cannot_fix): "
+                 f"see leakfix_summary.txt")
+    return w
+
+
+def skip_reason(info: dict, args) -> str | None:
+    if args.require_knobs and not info["knobs_usable"]:
+        return "no usable knobs.json (--require-knobs)"
+    if args.require_leak_clean and (info["leakfix_status"] not in LEAK_OK or info["leaks_for_review"]):
+        return (f"leak fixing not clean: status {info['leakfix_status']!r}, {info['leaks_for_review']} declined "
+                f"(--require-leak-clean)")
+    return None
 
 
 def _groups(insts: list) -> list:
@@ -219,13 +305,17 @@ def gen_perturbed(p: P.Paper, n: int, args) -> list:
 
 
 def build_samples(args) -> tuple:
-    """-> (kept samples, dropped samples). Papers, variants and GT exactly as perturb.py loads them."""
+    """-> (kept samples, dropped samples, per-paper input report). Papers, variants and GT exactly as perturb.py
+    loads them."""
     papers, dirs = P.find_papers(args.dataset), P.find_paper_dirs(args.dataset)
     gt = P.load_gt(args.gt) if args.gt else P.load_dir_gt(dirs)
     pids = sorted(set(papers) & set(gt))
     if args.papers:
         pids = [x for x in pids if x in set(args.papers)]
-    perturbed, originals = [], []
+    missing = sorted(set(papers) - set(gt))
+    if missing:
+        print(f"no compute.json, skipped: {', '.join(missing)}")
+    perturbed, originals, report = [], [], {}
     for pid in pids:
         entry = gt[pid]
         if entry.get("status", "reviewed") not in P.USABLE and not args.include_review:
@@ -244,6 +334,17 @@ def build_samples(args) -> tuple:
                 p = P.load_paper(pid, papers[pid], ventry, dirs.get(pid), variant=vid)
             except Exception as e:
                 print(f"{name}: bad compute.json / knobs.json, skipped ({e})")
+                report[name] = {"skipped": f"bad compute.json / knobs.json: {e}"}
+                continue
+            info = paper_inputs(p, dirs.get(pid), vid)
+            info["warnings"] = input_warnings(info)
+            for w in info["warnings"]:
+                print(f"{name}: WARNING {w}")
+            why = skip_reason(info, args)
+            report[name] = info
+            if why:
+                info["skipped"] = why
+                print(f"{name}: skipped ({why})")
                 continue
             if args.originals:
                 orig = original_sample(p, not args.no_target)
@@ -253,6 +354,7 @@ def build_samples(args) -> tuple:
                     print(f"{name}: no exact reported run (known count, wall-clock, approx) or schedule unstated "
                           f"-> no original sample")
             insts = gen_perturbed(p, n, args)
+            info["instances"] = len(insts)
             if len(insts) < n:
                 print(f"{name}: only {len(insts)}/{n} instances could be generated")
             perturbed += [(inst.record(), inst, p) for inst in insts]
@@ -270,7 +372,25 @@ def build_samples(args) -> tuple:
         d = perturbed_sample({k: v for k, v in r.items() if k != "dropped_because"}, inst, p, not args.no_target)
         d["dropped_because"] = r["dropped_because"]
         dropped.append(d)
-    return originals + kept, dropped
+    return originals + kept, dropped, report
+
+
+def print_report(report: dict, samples: list):
+    used = [i for i in report.values() if "skipped" not in i]
+    if not used:
+        return
+    n = len(used)
+    knobs = sum(i["knobs_usable"] for i in used)
+    texts = sum(i["texts_file"] is not None for i in used)
+    llm = sum(i["choices_with_llm_text"] > 0 for i in used)
+    leak = sum(i["leakfix_status"] is not None for i in used)
+    print(f"inputs: {n} papers/variants used, {len(report) - n} skipped | usable knobs.json {knobs}/{n} | "
+          f"perturb_text.json {texts}/{n} | with LLM text {llm}/{n} | fix_leaks.py run {leak}/{n} | "
+          f"with warnings {sum(bool(i['warnings']) for i in used)}")
+    src = {}
+    for s in samples:
+        src[s.get("text_source")] = src.get(s.get("text_source"), 0) + 1
+    print("  text source of the samples: " + ", ".join(f"{k} {v}" for k, v in sorted(src.items(), key=str)))
 
 
 def load_annotations(path: str) -> list:
@@ -303,9 +423,13 @@ def call_model(prompt: str, args) -> dict:
             if r.status_code == 200:
                 j = r.json()
                 ch = j["choices"][0]
-                return {"text": ch["message"].get("content") or "", "finish_reason": ch.get("finish_reason"),
-                        "usage": j.get("usage"), "latency_s": round(time.time() - t0, 2), "error": None,
-                        "attempts": attempt + 1}
+                text, fr = ch["message"].get("content") or "", ch.get("finish_reason")
+                err = None
+                if not text.strip():                     # not retried here: the same budget gives the same result
+                    err = (f"empty response (finish_reason={fr})"
+                           + ("; the completion budget was used up, raise --max-tokens" if fr == "length" else ""))
+                return {"text": text, "finish_reason": fr, "usage": j.get("usage"),
+                        "latency_s": round(time.time() - t0, 2), "error": err, "attempts": attempt + 1}
             last = f"HTTP {r.status_code}: {r.text[:300]}"
             if r.status_code not in (408, 409, 429) and r.status_code < 500:
                 break                                        # non-retryable (bad key, bad request, ...)
@@ -409,12 +533,50 @@ def write_jsonl(path, rows):
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
+def result_key(row: dict, model: str = None, effort=None) -> tuple:
+    """An answer belongs to a sample only if instance, prompt, model and reasoning effort are all the same."""
+    return (row["instance_id"], row.get("prompt_sha256"), model or row.get("model"),
+            (effort if model else row.get("reasoning_effort")) or None)
+
+
+def compact_results(samples: list, res_path: str, args) -> tuple:
+    """One row per current sample (the last answer without error, else the last error); every other row moves to
+    results_superseded.jsonl. -> (kept, moved)."""
+    rows = read_jsonl(res_path)
+    if not rows:
+        return 0, 0
+    want = {result_key(s, args.model, args.reasoning_effort) for s in samples}
+    best, extra = {}, []
+    for r in rows:
+        k = result_key(r)
+        if k not in want:
+            extra.append(r)
+            continue
+        old = best.get(k)
+        if old is None or not r.get("error") or old.get("error"):
+            if old is not None:
+                extra.append(old)
+            best[k] = r
+        else:
+            extra.append(r)
+    order = {result_key(s, args.model, args.reasoning_effort): i for i, s in enumerate(samples)}
+    kept = sorted(best.values(), key=lambda r: order[result_key(r)])
+    if extra:
+        sup = os.path.join(os.path.dirname(res_path), "results_superseded.jsonl")
+        with open(sup, "a", encoding="utf-8") as f:
+            for r in extra:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    write_jsonl(res_path, kept)
+    return len(kept), len(extra)
+
+
 def run_queries(samples: list, res_path: str, args, call=call_model) -> tuple:
-    done = {r["instance_id"] for r in read_jsonl(res_path) if not r.get("error")}
-    todo = [s for s in samples if s["instance_id"] not in done]
+    done = {result_key(r) for r in read_jsonl(res_path) if not r.get("error")}
+    todo = [s for s in samples if result_key(s, args.model, args.reasoning_effort) not in done]
+    n_done = len(samples) - len(todo)
     if args.limit:
         todo = todo[:args.limit]
-    print(f"{len(done)} already answered, {len(todo)} to run")
+    print(f"{n_done} of {len(samples)} samples already answered by {args.model}, {len(todo)} to run")
     lock = threading.Lock()
 
     def work(s):
@@ -481,6 +643,10 @@ def main():
                     help="also add the paper's own budget (Feasible by construction, knife-edge: report separately)")
     ap.add_argument("--include-review", action="store_true", help="also use compute.json with status review/no_time")
     ap.add_argument("--no-target", action="store_true", help="omit the 'PIPELINE TO ASSESS' block from the prompt")
+    ap.add_argument("--require-knobs", action="store_true",
+                    help="skip papers / variants without a usable knobs.json (default: warn and use generic specs)")
+    ap.add_argument("--require-leak-clean", action="store_true",
+                    help="skip papers whose fix_leaks.py run is not clean or left leaks for review (default: warn)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0, help="only query the first N samples (testing)")
     ap.add_argument("--max-tokens", type=int, default=6000, help="completion budget (includes reasoning tokens)")
@@ -503,13 +669,14 @@ def main():
     ann_path = os.path.join(args.out_dir, "annotations.jsonl")
     res_path = os.path.join(args.out_dir, "results.jsonl")
 
+    report = None
     if args.from_annotations:
         samples, dropped = load_annotations(args.from_annotations), []
         if os.path.abspath(args.from_annotations) != os.path.abspath(ann_path):
             shutil.copyfile(args.from_annotations, ann_path)
         print(f"{len(samples)} samples reused from {args.from_annotations}")
     else:
-        samples, dropped = build_samples(args)
+        samples, dropped, report = build_samples(args)
         write_jsonl(ann_path, samples)
         if dropped:
             write_jsonl(os.path.join(args.out_dir, "annotations_dropped.jsonl"), dropped)
@@ -524,6 +691,7 @@ def main():
     else:
         man = P.write_manifest(man_path, {k: v for k, v in vars(args).items()}, ann_path, len(samples),
                                len(dropped), args.dataset, args.gt)
+        man["paper_inputs"] = report
     man.update({"model_py": {"model": args.model, "reasoning_effort": args.reasoning_effort or None,
                              "max_tokens": args.max_tokens, "prompt_template_sha256": PROMPT_SHA,
                              "include_target": not args.no_target, "originals": args.originals}})
@@ -538,14 +706,20 @@ def main():
     for (t, lab), c in sorted(counts.items()):
         print(f"  {t:12s} {lab:18s} {c}")
     print(f"annotations sha256 {P._sha_file(ann_path)[:16]}... (identical across models = identical samples)")
+    if report is not None:
+        print_report(report, samples)
     if args.dry_run:
         return
     if not API_KEY:
         sys.exit("No API key: export GPT_API_KEY (and GPT_MODEL, AZURE_API_BASE, AZURE_API_VERSION).")
     print(f"endpoint: {endpoint_url(args.model)}")
     ok, err, hit = run_queries(samples, res_path, args)
+    kept, moved = compact_results(samples, res_path, args)
     print(f"done: {ok} answered ({hit} matching gold), {err} errors -> {res_path}"
           + ("  (re-run to retry the errors)" if err else ""))
+    if moved:
+        print(f"results.jsonl: {kept} rows (one per current sample); {moved} old / duplicate rows -> "
+              f"results_superseded.jsonl")
 
 
 if __name__ == "__main__":
