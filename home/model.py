@@ -692,8 +692,11 @@ def main():
     ap.add_argument("--pair-min-margin", type=float, default=P.PAIR_MIN_MARGIN)
     ap.add_argument("--keep-unstable", action="store_true", help="keep labels that flip under SENSITIVITY_SETS")
     ap.add_argument("--no-balance", action="store_true", help="keep instances whose label the budget GPU gives away")
-    ap.add_argument("--originals", action="store_true",
-                    help="also add the paper's own budget (Feasible by construction, knife-edge: report separately)")
+    # ap.add_argument("--originals", action="store_true",
+    #                 help="also add the paper's own budget (Feasible by construction, knife-edge: report separately)")
+    ap.add_argument("--originals", action=argparse.BooleanOptionalAction, default=True,
+                help="add the paper's own budget (Feasible by construction, knife-edge: report separately); "
+                     "on by default, --no-originals to leave them out")
     ap.add_argument("--include-review", action="store_true", help="also use compute.json with status review/no_time")
     ap.add_argument("--no-target", action="store_true", help="omit the 'PIPELINE TO ASSESS' block from the prompt")
     ap.add_argument("--require-knobs", action="store_true",
