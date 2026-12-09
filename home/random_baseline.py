@@ -12,7 +12,7 @@ from collections import Counter
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--annotations", required=True)
-ap.add_argument("--out-dir", default="runs/random_prior")
+ap.add_argument("--out-dir", default="runs/random")
 ap.add_argument("--seed", type=int, default=7)
 args = ap.parse_args()
 

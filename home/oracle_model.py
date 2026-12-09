@@ -275,7 +275,7 @@ def main():
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--max-tokens", type=int, default=6000)
-    ap.add_argument("--reasoning-effort", default="")
+    ap.add_argument("--reasoning-effort", default="high")
     ap.add_argument("--retries", type=int, default=6)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--dry-run", action="store_true", help="write annotations.jsonl only, no API calls")
