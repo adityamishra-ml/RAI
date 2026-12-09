@@ -63,6 +63,16 @@ import gold_workload as G                                              # noqa: E
 import model as M                                                      # noqa: E402  (API call, parsing, resume)
 import perturb as P                                                    # noqa: E402
 
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
+BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
+API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
+
+# insert after refernece in the prompt -- Original compute + explicit changes
+# CHANGES FROM THE AUTHORS' PIPELINE
+# The methodology below is the authors' pipeline with the following changes; everything else is exactly what the authors ran (the reference above):
+# {changes}
+
+
 # ---------------------------------------------------------------------------
 # Prompts. Verdict definitions and the OUTPUT FORMAT are those of model.py, so parse_response / eval.py apply.
 # ---------------------------------------------------------------------------
@@ -113,10 +123,6 @@ REFERENCE: THE COMPUTE THE AUTHORS USED
 The compute that is redacted in the methodology ([REDACTED]) is given here. Pipeline: {target}.
 The authors ran THEIR ORIGINAL version of this pipeline on (several lines = several reported configurations; each is a valid reference):
 {runs}{lower}
-
-CHANGES FROM THE AUTHORS' PIPELINE
-The methodology below is the authors' pipeline with the following changes; everything else is exactly what the authors ran (the reference above):
-{changes}
 
 Use the reference as your main evidence: scale it to the budget's GPU type and count and to the changes above, then check memory. Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
 

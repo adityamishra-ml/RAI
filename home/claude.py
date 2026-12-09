@@ -88,12 +88,8 @@ from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE                # noqa: E
 # ---------------------------------------------------------------------------
 # API settings (Anthropic Messages API)
 # ---------------------------------------------------------------------------
-# >>> PASTE YOUR ANTHROPIC KEY HERE (keep the quotes). Do not commit this file with a real key in it. <<<
-ANTHROPIC_API_KEY_HARDCODED = "sk-ant-usr-REPLACE_ME"
 
-_KEY_PLACEHOLDER = "REPLACE_ME"
-API_KEY = os.environ.get("ANTHROPIC_API_KEY") or (
-    "" if _KEY_PLACEHOLDER in ANTHROPIC_API_KEY_HARDCODED else ANTHROPIC_API_KEY_HARDCODED)
+API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 API_VERSION = os.environ.get("ANTHROPIC_VERSION", "2026-10-21")      # anthropic-version header
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
