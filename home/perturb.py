@@ -2073,7 +2073,7 @@ def sample(p: Paper, seed: int, k_range=(0, 4), want: Optional[str] = None, gpu_
 
 
 def stream(p: Paper, n: int, base_seed: int = 0, k_range=(0, 4), gpu_direction: str = "mixed", p_up: float = P_UP,
-           mix=((FEASIBLE, 2), (NOT_FEASIBLE, 2), (UNDECIDABLE, 1)), p_same: float = P_SAME):
+           mix=((FEASIBLE, 2), (NOT_FEASIBLE, 2), (UNDECIDABLE, 2)), p_same: float = P_SAME):
     """Up to n instances (a twin counts; the last pair may overshoot n by one); unreachable labels are dropped.
     'mixed': each seed is an 'up' instance (always Feasible) with probability p_up, a 'same'-GPU instance with
     p_same, otherwise a 'down' instance; same/down follow the label mix."""

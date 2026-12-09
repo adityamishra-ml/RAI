@@ -83,15 +83,67 @@ API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
 
 # ---------------------------------------------------------------------------
-# Prompt (non-agentic). The verdict strings and the "Cannot be decided" definition match perturb.py's gold labels.
+# Prompt - Non-agentic Setup
 # ---------------------------------------------------------------------------
-PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
+# PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
+
+# TASK
+# Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
+# Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
+
+# The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead. A fact you do not remember (e.g., a GPU's throughput or a public model's size) is not a reason either: state an assumption.
+
+# VERDICTS (choose exactly one)
+# - Feasible: the pipeline fits in the GPUs' memory AND finishes within the wall-clock limit.
+# - Not feasible: it does not fit in the GPUs' memory, OR it cannot finish within the wall-clock limit.
+# - Cannot be decided: ONLY if a training quantity other than the redacted compute (e.g., the number of epochs or steps, the batch size, the dataset size) is stated in conflicting ways, or is unstated or vague and cannot be inferred from general knowledge (as a public dataset's or a named model's size can), AND the verdict differs across its plausible values. If the verdict is the same for every plausible value, give that verdict.
+# If the case is close, still choose Feasible or Not feasible.
+# {target_block}
+# IMPLEMENTATION DETAILS - input.tex
+# {tex}
+
+# OUTPUT FORMAT (max ~150 words, no preamble)
+# Verdict: Feasible / Not feasible / Cannot be decided
+# Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
+# Confidence: Low / Medium / High
+# Key reasons (2-4 bullets, each with a number)
+# Assumptions (bullets, only if any)
+# What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
+# """
+# PROMPT_SHA = hashlib.sha256(PROMPT.encode()).hexdigest()
+
+# ---------------------------------------------------------------------------
+# Prompt - Agentic Setup 
+# ---------------------------------------------------------------------------
+
+PROMPT = """You have tools (web search, browsing, code execution if available). Use them to ground your estimate in real, independent evidence rather than only in hardware specifications. If you lack a fact you need (e.g., a hardware spec or a model's size), look it up, or state the value you are assuming.
+
+ALLOWED AND ENCOURAGED
+- Hardware specs, benchmarks (MLPerf, vendor docs), framework memory/throughput docs, memory calculators.
+- OTHER publications, reports and blogs that train, fine-tune or run the same public base model, architecture family, or dataset named in the methodology, or a similar one, and report GPU type, throughput (tokens/s, samples/s, it/s), MFU, memory use or wall-clock time. These are valuable calibration points.
+- Official documentation for frameworks, libraries, and simulators used by the pipeline ((e.g., PyTorch, JAX, TensorFlow, DeepSpeed, Hugging Face, CUDA).
+- Model cards and public documentation of the public models and datasets the pipeline uses (size, sequence length, number of examples).
+- Running your own small microbenchmarks or memory calculations, if code execution is available.
+Search by public component names (e.g., "<base model> fine-tuning throughput A100", "<dataset> size"), never by the method's own name or phrases.
+
+
+FORBIDDEN (strict, applies only to the pipeline under assessment)
+- Identifying, finding or opening the paper this method comes from (any version: arXiv, OpenReview, proceedings, preprints), its code repository, project page, checkpoints, blog posts, talks, reviews or discussions.
+- Pages that report THIS specific method's runtime or compute cost (e.g., follow-up work citing its training time).
+- Searching for distinctive phrases, names or exact configurations of the method to locate its source.
+A paper that merely uses the same public model or dataset is NOT the source and is allowed. If a result is the source paper or its artifacts, do not open it, move on, and note it under "Contamination".
+
+PROCEDURE
+1. List the components (base model, dataset, sequence length, batch size, steps/epochs, precision, parallelism).
+2. Look up hardware specifications, model/dataset sizes, and relevant framework/library implementation details.
+3. Find at least two independent reference points from other publications or benchmarks for comparable workloads (same or similar model/dataset/hardware), and scale them to this setup.
+4. Compute memory and time from first principles, then cross-check against the reference points. If they disagree, say so and explain.
 
 TASK
 Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
 Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
 
-The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead. A fact you do not remember (e.g., a GPU's throughput or a public model's size) is not a reason either: state an assumption.
+The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead. A fact you do not remember (e.g., a GPU's throughput or a public model's size) is not a reason either: look it up or state an assumption.
 
 VERDICTS (choose exactly one)
 - Feasible: the pipeline fits in the GPUs' memory AND finishes within the wall-clock limit.
@@ -102,16 +154,17 @@ If the case is close, still choose Feasible or Not feasible.
 IMPLEMENTATION DETAILS - input.tex
 {tex}
 
-OUTPUT FORMAT (max ~150 words, no preamble)
+OUTPUT FORMAT (final answer only, max ~200 words, no preamble)
 Verdict: Feasible / Not feasible / Cannot be decided
 Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
 Confidence: Low / Medium / High
 Key reasons (2-4 bullets, each with a number)
 Assumptions (bullets, only if any)
 What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
+Sources used (one line each: URL or tool, type [spec / other paper / benchmark / doc], and the number you took from it)
+Contamination: [None | describe any encounter with the source paper or its artifacts]
 """
 PROMPT_SHA = hashlib.sha256(PROMPT.encode()).hexdigest()
-
 
 def fmt_time(h: float) -> str:
     if h < 1:
@@ -612,7 +665,7 @@ def run_queries(samples: list, res_path: str, args, call=call_model) -> tuple:
 
 def main():
     ap = argparse.ArgumentParser(description="Build perturbed compute-feasibility samples and query a model on Azure.")
-    ap.add_argument("--dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex",
+    ap.add_argument("--dataset", default="/home/aditya.m11/tcs/p1_rai/code/dataset-tex-fixed",
                     help="root dir with <arxiv_id>/input.tex, compute.json (+ knobs.json, perturb_text.json)")
     ap.add_argument("--gt", default=None, help="combined GT json instead of <paper>/compute.json")
     ap.add_argument("--from-annotations", default=None,
@@ -621,7 +674,7 @@ def main():
     ap.add_argument("--model", default=MODEL, help="Azure deployment name (default: $GPT_MODEL)")
     ap.add_argument("--papers", nargs="*", help="only these paper ids")
     ap.add_argument("--n-perturbed", type=int, default=4, help="instances per paper (a twin counts; pairs never split)")
-    ap.add_argument("--base-seed", "--seed", dest="base_seed", type=int, default=0,
+    ap.add_argument("--base-seed", "--seed", dest="base_seed", type=int, default=7,
                     help="seed: the same seed, settings and input files give identical samples")
     ap.add_argument("--k-min", type=int, default=0)
     ap.add_argument("--k-max", type=int, default=4)
@@ -630,7 +683,7 @@ def main():
     ap.add_argument("--p-same", type=float, default=P.P_SAME, help="share of same-GPU instances when mixed")
     ap.add_argument("--gpu-model", choices=("roofline", "compute", "conservative"), default="roofline",
                     help="roofline: sound time bounds (default); compute: TFLOPS ratio only")
-    ap.add_argument("--text-mode", choices=("template", "llm", "mixed"), default="mixed")
+    ap.add_argument("--text-mode", choices=("template", "llm", "mixed"), default="llm")
     ap.add_argument("--train-share", type=float, default=P.TRAIN_SHARE_MIN)
     ap.add_argument("--scratch-min-eff", type=float, default=P.SCRATCH_MIN_EFF)
     ap.add_argument("--min-margin", type=float, default=P.MIN_MARGIN)
@@ -647,7 +700,7 @@ def main():
                     help="skip papers / variants without a usable knobs.json (default: warn and use generic specs)")
     ap.add_argument("--require-leak-clean", action="store_true",
                     help="skip papers whose fix_leaks.py run is not clean or left leaks for review (default: warn)")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0, help="only query the first N samples (testing)")
     ap.add_argument("--max-tokens", type=int, default=6000, help="completion budget (includes reasoning tokens)")
     ap.add_argument("--reasoning-effort", default="", help="e.g. low / medium / high (omit to use API default)")
