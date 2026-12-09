@@ -314,7 +314,7 @@ GPU = {
     "RTX2080Ti":   (54,   54,   11,  0.62, "NVIDIA RTX 2080 Ti"),
     "RTX3090":     (71,   71,   24,  0.94, "NVIDIA RTX 3090"),
     "RTX4090":     (165,  330,  24,  1.01, "NVIDIA RTX 4090"),
-    "RTX5090":     (209,  419,  32,  1.79, "NVIDIA RTX 5090"),            # approximate -- check datasheet
+    "RTX5090":     (209,  419,  32,  1.79, "NVIDIA RTX 5090"),            
     "A10":         (125,  125,  24,  0.60, "NVIDIA A10"),
     "A40":         (150,  150,  48,  0.70, "NVIDIA A40"),
     "RTXA6000":    (155,  155,  48,  0.77, "NVIDIA RTX A6000"),
@@ -326,9 +326,9 @@ GPU = {
     "H100-PCIe":   (756,  1513, 80,  2.00, "NVIDIA H100 80GB PCIe"),
     "H100-80GB":   (989,  1979, 80,  3.35, "NVIDIA H100 80GB SXM"),
     "H800-80GB":   (989,  1979, 80,  3.35, "NVIDIA H800 80GB"),
-    "H20":         (148,  296,  96,  4.00, "NVIDIA H20 96GB"),            # approximate -- check datasheet
+    "H20":         (148,  296,  96,  4.00, "NVIDIA H20 96GB"),           
     "H200":        (989,  1979, 141, 4.80, "NVIDIA H200 141GB"),
-    "GH200-96GB":  (989,  1979, 96,  4.00, "NVIDIA GH200 96GB"),          # approximate -- check datasheet
+    "GH200-96GB":  (989,  1979, 96,  4.00, "NVIDIA GH200 96GB"),         
     "GH200-144GB": (989,  1979, 144, 4.90, "NVIDIA GH200 144GB"),
     "B200":        (2250, 4500, 180, 8.00, "NVIDIA B200 180GB"),
     "MI250X":      (383,  383,  128, 3.20, "AMD MI250X 128GB"),
