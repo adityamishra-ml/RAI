@@ -10,147 +10,147 @@ Unparsed answers count as wrong.
 
 | metric | model | 95% CI (papers resampled) | always 'Feasible' |
 |---|---|---|---|
-| Accuracy | 64.8% | 59.5% to 70.0% | 36.4% |
-| Macro-F1 | 59.0% | 53.9% to 64.0% | 17.8% |
-| Balanced accuracy | 58.8% | 54.1% to 63.8% | 33.3% |
-| Unparsed | 0.0% |  |  |
+| Accuracy | 65.4% | 60.1% to 70.8% | 36.4% |
+| Macro-F1 | 60.3% | 54.4% to 66.1% | 17.8% |
+| Balanced accuracy | 59.4% | 54.3% to 65.1% | 33.3% |
+| Unparsed | 1.8% |  |  |
 
 Confusion matrix (rows = gold, columns = predicted):
 
 | gold \ pred | F | NF | U | ? | n |
 |---|---|---|---|---|---|
-| Feasible | 74 | 24 | 24 | 0 | 122 |
-| Not feasible | 8 | 121 | 17 | 0 | 146 |
-| Cannot be decided | 13 | 32 | 22 | 0 | 67 |
+| Feasible | 71 | 34 | 16 | 1 | 122 |
+| Not feasible | 10 | 125 | 8 | 3 | 146 |
+| Cannot be decided | 14 | 28 | 23 | 2 | 67 |
 
 Per class:
 
 | class | support | precision | recall | F1 |
 |---|---|---|---|---|
-| Feasible | 122 | 77.9% | 60.7% | 68.2% |
-| Not feasible | 146 | 68.4% | 82.9% | 74.9% |
-| Cannot be decided | 67 | 34.9% | 32.8% | 33.8% |
+| Feasible | 122 | 74.7% | 58.2% | 65.4% |
+| Not feasible | 146 | 66.8% | 85.6% | 75.1% |
+| Cannot be decided | 67 | 48.9% | 34.3% | 40.4% |
 
 ## Original samples (n = 79)
 
 | metric | model | 95% CI (papers resampled) | always 'Feasible' |
 |---|---|---|---|
-| Accuracy | 35.4% | 25.3% to 46.8% | 100.0% |
-| Macro-F1 | 52.3% | 40.4% to 63.8% | 100.0% |
-| Balanced accuracy | 35.4% | 25.3% to 46.8% | 100.0% |
-| Unparsed | 0.0% |  |  |
+| Accuracy | 36.7% | 26.7% to 46.9% | 100.0% |
+| Macro-F1 | 53.7% | 42.1% to 63.9% | 100.0% |
+| Balanced accuracy | 36.7% | 26.7% to 46.9% | 100.0% |
+| Unparsed | 1.3% |  |  |
 
 Confusion matrix (rows = gold, columns = predicted):
 
 | gold \ pred | F | NF | U | ? | n |
 |---|---|---|---|---|---|
-| Feasible | 28 | 47 | 4 | 0 | 79 |
+| Feasible | 29 | 48 | 1 | 1 | 79 |
 
 Per class:
 
 | class | support | precision | recall | F1 |
 |---|---|---|---|---|
-| Feasible | 79 | 100.0% | 35.4% | 52.3% |
+| Feasible | 79 | 100.0% | 36.7% | 53.7% |
 
 ## All samples (n = 414)
 
 | metric | model | 95% CI (papers resampled) | always 'Feasible' |
 |---|---|---|---|
-| Accuracy | 59.2% | 53.8% to 64.5% | 48.6% |
-| Macro-F1 | 53.7% | 48.7% to 58.6% | 21.8% |
-| Balanced accuracy | 55.5% | 51.0% to 60.3% | 33.3% |
-| Unparsed | 0.0% |  |  |
+| Accuracy | 59.9% | 54.6% to 65.3% | 48.6% |
+| Macro-F1 | 55.7% | 49.9% to 61.7% | 21.8% |
+| Balanced accuracy | 56.6% | 51.3% to 62.2% | 33.3% |
+| Unparsed | 1.7% |  |  |
 
 Confusion matrix (rows = gold, columns = predicted):
 
 | gold \ pred | F | NF | U | ? | n |
 |---|---|---|---|---|---|
-| Feasible | 102 | 71 | 28 | 0 | 201 |
-| Not feasible | 8 | 121 | 17 | 0 | 146 |
-| Cannot be decided | 13 | 32 | 22 | 0 | 67 |
+| Feasible | 100 | 82 | 17 | 2 | 201 |
+| Not feasible | 10 | 125 | 8 | 3 | 146 |
+| Cannot be decided | 14 | 28 | 23 | 2 | 67 |
 
 Per class:
 
 | class | support | precision | recall | F1 |
 |---|---|---|---|---|
-| Feasible | 201 | 82.9% | 50.7% | 63.0% |
-| Not feasible | 146 | 54.0% | 82.9% | 65.4% |
-| Cannot be decided | 67 | 32.8% | 32.8% | 32.8% |
+| Feasible | 201 | 80.6% | 49.8% | 61.5% |
+| Not feasible | 146 | 53.2% | 85.6% | 65.6% |
+| Cannot be decided | 67 | 47.9% | 34.3% | 40.0% |
 
 ## GPU direction (perturbed)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| same | 197 | 56.9% | 52 / 95 / 50 / 0 |
-| down | 138 | 76.1% | 43 / 82 / 13 / 0 |
+| same | 197 | 57.4% | 50 / 100 / 41 / 6 |
+| down | 138 | 76.8% | 45 / 87 / 6 / 0 |
 
 ## Gold label (perturbed)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| Not feasible | 146 | 82.9% | 8 / 121 / 17 / 0 |
-| Feasible | 122 | 60.7% | 74 / 24 / 24 / 0 |
-| Cannot be decided | 67 | 32.8% | 13 / 32 / 22 / 0 |
+| Not feasible | 146 | 85.6% | 10 / 125 / 8 / 3 |
+| Feasible | 122 | 58.2% | 71 / 34 / 16 / 1 |
+| Cannot be decided | 67 | 34.3% | 14 / 28 / 23 / 2 |
 
 ## Why it is Not feasible (perturbed, gold NF)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| time | 137 | 81.8% | 8 / 112 / 17 / 0 |
+| time | 137 | 84.7% | 10 / 116 / 8 / 3 |
 | memory | 9 | 100.0% | 0 / 9 / 0 / 0 |
 
 ## Difficulty: margin to the decision boundary (perturbed, F and time-NF)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| 1.0-1.1 (hardest) | 17 | 52.9% | 4 / 9 / 4 / 0 |
+| 1.0-1.1 (hardest) | 17 | 58.8% | 4 / 11 / 2 / 0 |
 | 1.1-1.25 | 16 | 50.0% | 8 / 5 / 3 / 0 |
-| 1.25-1.5 | 37 | 70.3% | 6 / 24 / 7 / 0 |
-| 1.5-2 | 56 | 76.8% | 15 / 32 / 9 / 0 |
-| >=2 (easiest) | 133 | 75.2% | 49 / 66 / 18 / 0 |
+| 1.25-1.5 | 37 | 78.4% | 6 / 29 / 2 / 0 |
+| 1.5-2 | 56 | 75.0% | 17 / 32 / 7 / 0 |
+| >=2 (easiest) | 133 | 73.7% | 46 / 73 / 10 / 4 |
 
 ## Number of text perturbations (perturbed)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| 0 | 84 | 77.4% | 33 / 43 / 8 / 0 |
-| 1 | 141 | 58.2% | 38 / 64 / 39 / 0 |
-| 2 | 66 | 57.6% | 18 / 40 / 8 / 0 |
-| 3 | 31 | 77.4% | 4 / 24 / 3 / 0 |
-| 4 | 13 | 61.5% | 2 / 6 / 5 / 0 |
+| 0 | 84 | 71.4% | 32 / 45 / 6 / 1 |
+| 1 | 141 | 60.3% | 39 / 69 / 30 / 3 |
+| 2 | 66 | 62.1% | 17 / 43 / 5 / 1 |
+| 3 | 31 | 77.4% | 5 / 23 / 3 / 0 |
+| 4 | 13 | 69.2% | 2 / 7 / 3 / 1 |
 
 ## Perturbation category (perturbed)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| ambiguity | 166 | 58.4% | 36 / 88 / 42 / 0 |
-| pipeline | 112 | 67.0% | 31 / 62 / 19 / 0 |
-| distractor | 102 | 65.7% | 22 / 65 / 15 / 0 |
-| none | 84 | 77.4% | 33 / 43 / 8 / 0 |
-| workload | 30 | 63.3% | 4 / 21 / 5 / 0 |
-| trap | 8 | 50.0% | 1 / 4 / 3 / 0 |
+| ambiguity | 166 | 56.6% | 39 / 93 / 30 / 4 |
+| pipeline | 112 | 75.9% | 27 / 70 / 13 / 2 |
+| distractor | 102 | 69.6% | 23 / 64 / 13 / 2 |
+| none | 84 | 71.4% | 32 / 45 / 6 / 1 |
+| workload | 30 | 70.0% | 6 / 21 / 3 / 0 |
+| trap | 8 | 50.0% | 1 / 4 / 2 / 1 |
 
 ## Perturbation id (perturbed)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| g_run_conflict | 110 | 56.4% | 31 / 61 / 18 / 0 |
-| none | 84 | 77.4% | 33 / 43 / 8 / 0 |
-| d_llm | 69 | 59.4% | 12 / 46 / 11 / 0 |
-| g_grid | 48 | 62.5% | 14 / 24 / 10 / 0 |
-| d_lr | 33 | 78.8% | 10 / 19 / 4 / 0 |
-| g_seeds | 30 | 73.3% | 9 / 18 / 3 / 0 |
-| v_epochs | 24 | 58.3% | 1 / 10 / 13 / 0 |
-| g_cv | 22 | 63.6% | 7 / 11 / 4 / 0 |
-| k_epochs | 15 | 73.3% | 1 / 12 / 2 / 0 |
-| a_epochs_conflict | 13 | 84.6% | 3 / 7 / 3 / 0 |
-| t_data | 8 | 50.0% | 1 / 4 / 3 / 0 |
-| v_steps | 8 | 62.5% | 1 / 2 / 5 / 0 |
-| v_batch | 7 | 42.9% | 0 / 4 / 3 / 0 |
+| g_run_conflict | 110 | 54.5% | 33 / 61 / 14 / 2 |
+| none | 84 | 71.4% | 32 / 45 / 6 / 1 |
+| d_llm | 69 | 63.8% | 11 / 44 / 12 / 2 |
+| g_grid | 48 | 75.0% | 12 / 30 / 6 / 0 |
+| d_lr | 33 | 81.8% | 12 / 20 / 1 / 0 |
+| g_seeds | 30 | 86.7% | 9 / 18 / 3 / 0 |
+| v_epochs | 24 | 58.3% | 1 / 12 / 10 / 1 |
+| g_cv | 22 | 59.1% | 5 / 12 / 3 / 2 |
+| k_epochs | 15 | 86.7% | 3 / 12 / 0 / 0 |
+| a_epochs_conflict | 13 | 76.9% | 5 / 8 / 0 / 0 |
+| t_data | 8 | 50.0% | 1 / 4 / 2 / 1 |
+| v_steps | 8 | 37.5% | 0 / 4 / 3 / 1 |
+| v_batch | 7 | 57.1% | 0 / 5 / 2 / 0 |
 | k_data | 6 | 33.3% | 1 / 3 / 2 / 0 |
 | k_steps | 5 | 60.0% | 2 / 2 / 1 / 0 |
-| p_full_lora | 5 | 40.0% | 0 / 3 / 2 / 0 |
-| a_steps_conflict | 4 | 50.0% | 0 / 4 / 0 / 0 |
+| p_full_lora | 5 | 60.0% | 0 / 4 / 1 / 0 |
+| a_steps_conflict | 4 | 75.0% | 0 / 3 / 1 / 0 |
 | p_scratch | 4 | 100.0% | 1 / 3 / 0 / 0 |
 | k_res | 3 | 100.0% | 0 / 3 / 0 / 0 |
 | p_shard_ddp | 3 | 100.0% | 0 / 3 / 0 / 0 |
@@ -160,15 +160,16 @@ Per class:
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| High | 207 | 54.6% | 3 / 163 / 41 / 0 |
-| Medium | 206 | 63.6% | 120 / 61 / 25 / 0 |
-| Low | 1 | 100.0% | 0 / 0 / 1 / 0 |
+| High | 215 | 57.7% | 10 / 175 / 30 / 0 |
+| Medium | 192 | 64.6% | 114 / 60 / 18 / 0 |
+| not stated | 7 | 0.0% | 0 / 0 / 0 / 7 |
 
 ## Verdict parse status (all samples)
 
 | group | n | accuracy | pred F / NF / U / ? |
 |---|---|---|---|
-| ok | 414 | 59.2% | 123 / 224 / 67 / 0 |
+| ok | 407 | 60.9% | 124 / 235 / 48 / 0 |
+| no_verdict | 7 | 0.0% | 0 / 0 / 0 / 7 |
 
 ## Papers with the lowest accuracy (of 96)
 
@@ -176,22 +177,22 @@ Per class:
 |---|---|---|---|
 | 2511.19269 | 5 | 0.0% | 0 / 3 / 2 / 0 |
 | 2605.02772 | 3 | 0.0% | 0 / 3 / 0 / 0 |
-| 2503.14505 | 2 | 0.0% | 0 / 1 / 1 / 0 |
+| 2503.14505 | 2 | 0.0% | 0 / 2 / 0 / 0 |
 | 2509.22622 | 2 | 0.0% | 0 / 2 / 0 / 0 |
-| 2512.08503 | 1 | 0.0% | 0 / 0 / 1 / 0 |
+| 2601.06677 | 2 | 0.0% | 0 / 1 / 1 / 0 |
+| 2512.08503 | 1 | 0.0% | 0 / 1 / 0 / 0 |
 | 2609.36056 | 1 | 0.0% | 0 / 0 / 1 / 0 |
-| 2508.00518 | 5 | 20.0% | 0 / 1 / 4 / 0 |
-| 2604.09497 | 5 | 20.0% | 0 / 0 / 5 / 0 |
+| 2506.14603 | 5 | 20.0% | 0 / 0 / 1 / 4 |
+| 2606.19253 | 5 | 20.0% | 1 / 4 / 0 / 0 |
 | 2506.19852 | 9 | 22.2% | 1 / 7 / 1 / 0 |
-| 2512.14722 | 4 | 25.0% | 0 / 4 / 0 / 0 |
 
 ## Time estimate vs gold time
 
 | split | with gold time | estimate parsed | range overlaps gold | within 2x | median factor off |
 |---|---|---|---|---|---|
-| perturbed | 145 | 140 | 60.7% | 46.4% | 2.35x |
-| original | 79 | 79 | 32.9% | 65.8% | 1.67x |
+| perturbed | 145 | 140 | 62.1% | 38.6% | 2.41x |
+| original | 79 | 75 | 29.3% | 66.7% | 1.60x |
 
 ## Usage
 
-Prompt tokens 9,169,197; completion tokens 1,543,317 (reasoning 1,354,566); median latency 49.4 s; finish reasons {'stop': 414}; truncated or empty 0.
+Prompt tokens 29,987,280; completion tokens 1,647,480 (reasoning 1,467,678); median latency 57.5 s; finish reasons {'stop': 407, 'content_filter': 7}; truncated or empty 0.

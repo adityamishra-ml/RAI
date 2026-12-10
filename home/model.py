@@ -85,7 +85,7 @@ from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE                # noqa: E
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", ""))
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
@@ -804,11 +804,11 @@ def main():
     ap.add_argument("--web", action=argparse.BooleanOptionalAction, default=False,
                     help="agentic setup: agentic prompt + Azure web_search tool (Responses API). Off by default: "
                          "standard prompt, no tools")
-    ap.add_argument("--max-tokens", type=int, default=None,
+    ap.add_argument("--max-tokens", type=int, default=1000000,
                     help="completion budget incl. reasoning tokens (default 6000; 16000 with --web)")
     ap.add_argument("--reasoning-effort", default="", help="e.g. low / medium / high (omit to use API default)")
     ap.add_argument("--retries", type=int, default=6)
-    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--dry-run", action="store_true", help="build annotations only, no API calls")
     args = ap.parse_args()
     if args.max_tokens is None:
