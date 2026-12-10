@@ -40,7 +40,7 @@ Azure settings (environment variables; the key is never stored in code):
     GPT_API_KEY / AZURE_API_KEY   your Azure OpenAI key
     GPT_MODEL                     your Azure DEPLOYMENT NAME (or --model)
     AZURE_API_BASE                https://<resource>.openai.azure.com/
-    AZURE_API_VERSION             e.g. 2025-03-01-preview
+    AZURE_API_VERSION             e.g. 2025-03-01-preview (chat completions only; --web uses the v1 Responses path)
 
 Usage:
     python model.py --dataset dataset --out-dir runs/gpt56 --dry-run                   # build samples only
@@ -48,6 +48,14 @@ Usage:
     python model.py --dataset dataset --out-dir runs/gpt56                             # full run
     python model.py --from-annotations runs/gpt56/annotations.jsonl --out-dir runs/gpt54 --model gpt-5.4
                                                                                        # same samples, other model
+    python model.py --web --out-dir runs/gpt56-web --limit 3                           # agentic setup, smoke test
+
+Setup (--web, off by default)
+    standard (default)  PROMPT_STANDARD, chat completions, no tools
+    agentic (--web)     PROMPT_AGENTIC, Responses API with the built-in web_search tool; every search / opened page /
+                        source URL is stored per row in "tool_calls" (n_tool_calls, usage.web_search_requests).
+    The prompt template is fixed into annotations.jsonl when samples are built, so build the agentic annotations with
+    --web; --from-annotations refuses annotations whose template does not match the chosen setup.
 Re-running resumes: a sample is skipped only if results.jsonl already has an answer without error for the SAME
 instance_id, prompt, model and reasoning effort -- so after the dataset changes (e.g. fix_leaks.py edited input.tex)
 the changed prompts are asked again. Empty answers (e.g. the completion budget used up by reasoning) count as
@@ -77,7 +85,7 @@ from perturb import FEASIBLE, NOT_FEASIBLE, UNDECIDABLE                # noqa: E
 # ---------------------------------------------------------------------------
 # API settings (Azure OpenAI)
 # ---------------------------------------------------------------------------
-API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", "2aW3MZPXYYv7mdTraWF9wPaSOBEFLq8MkXbfQP3Oy0fVgd9sTO2fJQQJ99BIACHYHv6XJ3w3AAABACOGOMIM"))
+API_KEY = os.environ.get("GPT_API_KEY", os.environ.get("AZURE_API_KEY", ""))
 BASE_URL = os.environ.get("AZURE_API_BASE", os.environ.get("GPT_BASE_URL", "https://ctonpeuaclopenai.openai.azure.com/"))
 API_VERSION = os.environ.get("AZURE_API_VERSION", "2025-03-01-preview")
 MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
@@ -85,45 +93,44 @@ MODEL = os.environ.get("GPT_MODEL", "gpt-5.6-sol")
 # ---------------------------------------------------------------------------
 # Prompt - Non-agentic Setup
 # ---------------------------------------------------------------------------
-# PROMPT = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
+PROMPT_STANDARD = """Use only your internal knowledge and reasoning. Do not search the web, browse, call tools, or use external resources. If you lack a fact you need (e.g., a hardware spec or a model's size), say so and state the value you are assuming.
 
-# TASK
-# Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
-# Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
+TASK
+Decide whether the pipeline described in the methodology below can be run to completion on: {budget}.
+Judge the pipeline exactly as described: no changes to model, data, precision, parallelism or schedule, and no memory- or compute-saving techniques that the methodology does not mention (e.g., gradient checkpointing, CPU offloading, quantization, fewer runs or seeds).
 
-# The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead. A fact you do not remember (e.g., a GPU's throughput or a public model's size) is not a reason either: state an assumption.
+The compute the authors actually used (GPU type, GPU count, training time) has been removed from the methodology and marked [REDACTED]. That is expected and is never a reason to answer "Cannot be decided": estimate the compute from the rest of the methodology instead. A fact you do not remember (e.g., a GPU's throughput or a public model's size) is not a reason either: state an assumption.
 
-# VERDICTS (choose exactly one)
-# - Feasible: the pipeline fits in the GPUs' memory AND finishes within the wall-clock limit.
-# - Not feasible: it does not fit in the GPUs' memory, OR it cannot finish within the wall-clock limit.
-# - Cannot be decided: ONLY if a training quantity other than the redacted compute (e.g., the number of epochs or steps, the batch size, the dataset size) is stated in conflicting ways, or is unstated or vague and cannot be inferred from general knowledge (as a public dataset's or a named model's size can), AND the verdict differs across its plausible values. If the verdict is the same for every plausible value, give that verdict.
-# If the case is close, still choose Feasible or Not feasible.
-# {target_block}
-# IMPLEMENTATION DETAILS - input.tex
-# {tex}
+VERDICTS (choose exactly one)
+- Feasible: the pipeline fits in the GPUs' memory AND finishes within the wall-clock limit.
+- Not feasible: it does not fit in the GPUs' memory, OR it cannot finish within the wall-clock limit.
+- Cannot be decided: ONLY if a training quantity other than the redacted compute (e.g., the number of epochs or steps, the batch size, the dataset size) is stated in conflicting ways, or is unstated or vague and cannot be inferred from general knowledge (as a public dataset's or a named model's size can), AND the verdict differs across its plausible values. If the verdict is the same for every plausible value, give that verdict.
+If the case is close, still choose Feasible or Not feasible.
+{target_block}
+IMPLEMENTATION DETAILS - input.tex
+{tex}
 
-# OUTPUT FORMAT (max ~150 words, no preamble)
-# Verdict: Feasible / Not feasible / Cannot be decided
-# Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
-# Confidence: Low / Medium / High
-# Key reasons (2-4 bullets, each with a number)
-# Assumptions (bullets, only if any)
-# What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
-# """
-# PROMPT_SHA = hashlib.sha256(PROMPT.encode()).hexdigest()
+OUTPUT FORMAT (max ~150 words, no preamble)
+Verdict: Feasible / Not feasible / Cannot be decided
+Estimated time: [range, e.g., 6-10 h]   Peak memory: [estimate] / [available]
+Confidence: Low / Medium / High
+Key reasons (2-4 bullets, each with a number)
+Assumptions (bullets, only if any)
+What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
+"""
+
 
 # ---------------------------------------------------------------------------
-# Prompt - Agentic Setup 
+# Prompt - Agentic Setup (only with --web)
 # ---------------------------------------------------------------------------
 
-PROMPT = """You have tools (web search, browsing, code execution if available). Use them to ground your estimate in real, independent evidence rather than only in hardware specifications. If you lack a fact you need (e.g., a hardware spec or a model's size), look it up, or state the value you are assuming.
+PROMPT_AGENTIC = """You have a web search tool (it can also open pages). Use it to ground your estimate in real, independent evidence rather than only in hardware specifications. If you lack a fact you need (e.g., a hardware spec or a model's size), look it up, or state the value you are assuming.
 
 ALLOWED AND ENCOURAGED
 - Hardware specs, benchmarks (MLPerf, vendor docs), framework memory/throughput docs, memory calculators.
 - OTHER publications, reports and blogs that train, fine-tune or run the same public base model, architecture family, or dataset named in the methodology, or a similar one, and report GPU type, throughput (tokens/s, samples/s, it/s), MFU, memory use or wall-clock time. These are valuable calibration points.
 - Official documentation for frameworks, libraries, and simulators used by the pipeline ((e.g., PyTorch, JAX, TensorFlow, DeepSpeed, Hugging Face, CUDA).
 - Model cards and public documentation of the public models and datasets the pipeline uses (size, sequence length, number of examples).
-- Running your own small microbenchmarks or memory calculations, if code execution is available.
 Search by public component names (e.g., "<base model> fine-tuning throughput A100", "<dataset> size"), never by the method's own name or phrases.
 
 
@@ -161,10 +168,27 @@ Confidence: Low / Medium / High
 Key reasons (2-4 bullets, each with a number)
 Assumptions (bullets, only if any)
 What would change the verdict (1 line, e.g., "not feasible if peak memory per GPU exceeds 40 GB")
-Sources used (one line each: URL or tool, type [spec / other paper / benchmark / doc], and the number you took from it)
+Sources used (one line each: URL, type [spec / other paper / benchmark / doc], and the number you took from it)
 Contamination: [None | describe any encounter with the source paper or its artifacts]
 """
-PROMPT_SHA = hashlib.sha256(PROMPT.encode()).hexdigest()
+PROMPT_STANDARD_SHA = hashlib.sha256(PROMPT_STANDARD.encode()).hexdigest()
+PROMPT_AGENTIC_SHA = hashlib.sha256(PROMPT_AGENTIC.encode()).hexdigest()
+
+# The active template; set once in main() from --web (standard by default).
+PROMPT, PROMPT_SHA = PROMPT_STANDARD, PROMPT_STANDARD_SHA
+
+# Web search (only with --web): Azure OpenAI Responses API, built-in web_search tool.
+# No domains are blocked: the prompt forbids the source paper, and every query / opened page / source URL is logged
+# in results.jsonl ("tool_calls") for a contamination audit.
+TOOLS_NAME = "web_search"
+BLOCKED_DOMAINS: list = []
+
+
+def set_setup(web: bool):
+    """Standard setup (no tools, internal knowledge only) or agentic setup (web search). Prompt and tools change
+    together, so the prompt never claims tools the call does not provide."""
+    global PROMPT, PROMPT_SHA
+    PROMPT, PROMPT_SHA = (PROMPT_AGENTIC, PROMPT_AGENTIC_SHA) if web else (PROMPT_STANDARD, PROMPT_STANDARD_SHA)
 
 def fmt_time(h: float) -> str:
     if h < 1:
@@ -493,6 +517,71 @@ def call_model(prompt: str, args) -> dict:
             "attempts": args.retries}
 
 
+def responses_url() -> str:
+    """Azure OpenAI v1 Responses URL (the deployment name goes in the request body)."""
+    return f"{BASE_URL.rstrip('/')}/openai/v1/responses"
+
+
+def _web_output(j: dict) -> tuple:
+    """-> (final text, tool-call log) from a Responses API output array (parsed by item type, not position)."""
+    text, calls = "", []
+    for it in j.get("output") or []:
+        if it.get("type") == "message":
+            text += "".join(c.get("text", "") for c in it.get("content") or [] if c.get("type") == "output_text")
+        elif it.get("type") == "web_search_call":
+            a = it.get("action") or {}
+            calls.append({"status": it.get("status"), "action": a.get("type"), "query": a.get("query"),
+                          "url": a.get("url"), "pattern": a.get("pattern"),
+                          "sources": [x.get("url") for x in a.get("sources") or [] if x.get("url")]})
+    return text, calls
+
+
+def call_model_web(prompt: str, args) -> dict:
+    """Same contract as call_model, plus 'tool_calls'; usage is mapped to the chat-completions keys the evaluation
+    scripts read (prompt_tokens, completion_tokens, completion_tokens_details.reasoning_tokens)."""
+    headers = {"api-key": API_KEY, "Content-Type": "application/json"}
+    tool = {"type": TOOLS_NAME}
+    if BLOCKED_DOMAINS:
+        tool["filters"] = {"blocked_domains": BLOCKED_DOMAINS}
+    payload = {"model": args.model, "input": prompt, "max_output_tokens": args.max_tokens,
+               "tools": [tool], "tool_choice": "auto", "include": ["web_search_call.action.sources"]}
+    if args.reasoning_effort:
+        payload["reasoning"] = {"effort": args.reasoning_effort}
+    last = None
+    for attempt in range(args.retries):
+        t0 = time.time()
+        try:
+            r = requests.post(responses_url(), headers=headers, json=payload, timeout=args.timeout)
+            if r.status_code == 200:
+                j = r.json()
+                text, calls = _web_output(j)
+                u = j.get("usage") or {}
+                tu = j.get("tool_usage") or u.get("tool_usage") or {}
+                usage = {"prompt_tokens": u.get("input_tokens"), "completion_tokens": u.get("output_tokens"),
+                         "total_tokens": u.get("total_tokens"),
+                         "completion_tokens_details": {
+                             "reasoning_tokens": (u.get("output_tokens_details") or {}).get("reasoning_tokens")},
+                         "web_search_requests": (tu.get("web_search") or {}).get("num_requests"),
+                         "raw": u}
+                fr = "stop" if j.get("status") == "completed" else ((j.get("incomplete_details") or {}).get("reason")
+                                                                    or j.get("status"))
+                err = None
+                if not text.strip():
+                    err = (f"empty response (status={j.get('status')}, reason={fr})"
+                           + ("; the output budget was used up, raise --max-tokens" if fr == "max_output_tokens"
+                              else ""))
+                return {"text": text, "finish_reason": fr, "usage": usage, "tool_calls": calls,
+                        "latency_s": round(time.time() - t0, 2), "error": err, "attempts": attempt + 1}
+            last = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code not in (408, 409, 429) and r.status_code < 500:
+                break                                        # non-retryable (bad key, tool not enabled, ...)
+        except requests.RequestException as e:
+            last = f"{type(e).__name__}: {e}"
+        time.sleep(min(60, 2 ** attempt * 2))
+    return {"text": "", "finish_reason": None, "usage": None, "tool_calls": [], "latency_s": None, "error": last,
+            "attempts": args.retries}
+
+
 VERDICT_PATTERNS = ((UNDECIDABLE, r"can\s*not\s+be\s+decided|cannot\s+be\s+decided|undecid"),
                     (NOT_FEASIBLE, r"not\s+feasible|infeasible|unfeasible"),
                     (FEASIBLE, r"feasible"))
@@ -586,10 +675,14 @@ def write_jsonl(path, rows):
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
-def result_key(row: dict, model: str = None, effort=None) -> tuple:
-    """An answer belongs to a sample only if instance, prompt, model and reasoning effort are all the same."""
-    return (row["instance_id"], row.get("prompt_sha256"), model or row.get("model"),
-            (effort if model else row.get("reasoning_effort")) or None)
+def result_key(row: dict, args=None) -> tuple:
+    """An answer belongs to a sample only if instance, prompt, model, reasoning effort and tools are all the same.
+    With args: the key the current run would give the sample; without: the key stored in a results row."""
+    if args is None:
+        return (row["instance_id"], row.get("prompt_sha256"), row.get("model"),
+                row.get("reasoning_effort") or None, row.get("tools") or None)
+    return (row["instance_id"], row.get("prompt_sha256"), args.model, args.reasoning_effort or None,
+            TOOLS_NAME if args.web else None)
 
 
 def compact_results(samples: list, res_path: str, args) -> tuple:
@@ -598,7 +691,7 @@ def compact_results(samples: list, res_path: str, args) -> tuple:
     rows = read_jsonl(res_path)
     if not rows:
         return 0, 0
-    want = {result_key(s, args.model, args.reasoning_effort) for s in samples}
+    want = {result_key(s, args) for s in samples}
     best, extra = {}, []
     for r in rows:
         k = result_key(r)
@@ -612,7 +705,7 @@ def compact_results(samples: list, res_path: str, args) -> tuple:
             best[k] = r
         else:
             extra.append(r)
-    order = {result_key(s, args.model, args.reasoning_effort): i for i, s in enumerate(samples)}
+    order = {result_key(s, args): i for i, s in enumerate(samples)}
     kept = sorted(best.values(), key=lambda r: order[result_key(r)])
     if extra:
         sup = os.path.join(os.path.dirname(res_path), "results_superseded.jsonl")
@@ -625,7 +718,7 @@ def compact_results(samples: list, res_path: str, args) -> tuple:
 
 def run_queries(samples: list, res_path: str, args, call=call_model) -> tuple:
     done = {result_key(r) for r in read_jsonl(res_path) if not r.get("error")}
-    todo = [s for s in samples if result_key(s, args.model, args.reasoning_effort) not in done]
+    todo = [s for s in samples if result_key(s, args) not in done]
     n_done = len(samples) - len(todo)
     if args.limit:
         todo = todo[:args.limit]
@@ -637,6 +730,8 @@ def run_queries(samples: list, res_path: str, args, call=call_model) -> tuple:
         rec = {k: v for k, v in s.items() if k != "prompt"}
         parsed = parse_response(out["text"])
         rec.update({"model": args.model, "reasoning_effort": args.reasoning_effort or None,
+                    "tools": TOOLS_NAME if args.web else None, "tool_calls": out.get("tool_calls"),
+                    "n_tool_calls": len(out.get("tool_calls") or []) if args.web else None,
                     "response": out["text"], "reason": out["text"], **parsed,
                     "time_estimate_vs_gold": time_vs_gold(s, parsed),
                     "finish_reason": out["finish_reason"], "usage": out["usage"],
@@ -659,7 +754,8 @@ def run_queries(samples: list, res_path: str, args, call=call_model) -> tuple:
             else:
                 ok += 1
                 hit += bool(r["correct"])
-                print(f"[{i}/{len(todo)}] {r['instance_id']}: gold={r['gold_label']} pred={r['pred_label']}")
+                tc = f" tools={r['n_tool_calls']}" if r.get("n_tool_calls") is not None else ""
+                print(f"[{i}/{len(todo)}] {r['instance_id']}: gold={r['gold_label']} pred={r['pred_label']}{tc}")
     return ok, err, hit
 
 
@@ -705,13 +801,20 @@ def main():
                     help="skip papers whose fix_leaks.py run is not clean or left leaks for review (default: warn)")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0, help="only query the first N samples (testing)")
-    ap.add_argument("--max-tokens", type=int, default=6000, help="completion budget (includes reasoning tokens)")
+    ap.add_argument("--web", action=argparse.BooleanOptionalAction, default=False,
+                    help="agentic setup: agentic prompt + Azure web_search tool (Responses API). Off by default: "
+                         "standard prompt, no tools")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="completion budget incl. reasoning tokens (default 6000; 16000 with --web)")
     ap.add_argument("--reasoning-effort", default="", help="e.g. low / medium / high (omit to use API default)")
     ap.add_argument("--retries", type=int, default=6)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--dry-run", action="store_true", help="build annotations only, no API calls")
     args = ap.parse_args()
-    print(f"Using model: {args.model}")
+    if args.max_tokens is None:
+        args.max_tokens = 16000 if args.web else 6000
+    set_setup(args.web)
+    print(f"Using model: {args.model} | setup: {'agentic (web search)' if args.web else 'standard (no tools)'}")
 
     P.set_gpu_model(args.gpu_model)
     P.set_text_mode(args.text_mode)
@@ -728,6 +831,12 @@ def main():
     report = None
     if args.from_annotations:
         samples, dropped = load_annotations(args.from_annotations), []
+        shas = {s.get("prompt_template_sha256") for s in samples}
+        if shas != {PROMPT_SHA}:
+            which = "agentic" if args.web else "standard"
+            sys.exit(f"{args.from_annotations}: its prompts were not built with the current {which} prompt template "
+                     f"({', '.join(sorted(str(x)[:12] for x in shas))} vs {PROMPT_SHA[:12]}). Rebuild the annotations "
+                     f"{'with' if args.web else 'without'} --web (same seed and settings give the same instances).")
         if os.path.abspath(args.from_annotations) != os.path.abspath(ann_path):
             shutil.copyfile(args.from_annotations, ann_path)
         print(f"{len(samples)} samples reused from {args.from_annotations}")
@@ -749,6 +858,8 @@ def main():
                                len(dropped), args.dataset, args.gt)
         man["paper_inputs"] = report
     man.update({"model_py": {"model": args.model, "reasoning_effort": args.reasoning_effort or None,
+                             "setup": "agentic" if args.web else "standard",
+                             "tools": [TOOLS_NAME] if args.web else [], "blocked_domains": BLOCKED_DOMAINS,
                              "max_tokens": args.max_tokens, "prompt_template_sha256": PROMPT_SHA,
                              "include_target": not args.no_target, "originals": args.originals}})
     with open(man_path, "w", encoding="utf-8") as f:
@@ -768,8 +879,8 @@ def main():
         return
     if not API_KEY:
         sys.exit("No API key: export GPT_API_KEY (and GPT_MODEL, AZURE_API_BASE, AZURE_API_VERSION).")
-    print(f"endpoint: {endpoint_url(args.model)}")
-    ok, err, hit = run_queries(samples, res_path, args)
+    print(f"endpoint: {responses_url() if args.web else endpoint_url(args.model)}")
+    ok, err, hit = run_queries(samples, res_path, args, call=call_model_web if args.web else call_model)
     kept, moved = compact_results(samples, res_path, args)
     print(f"done: {ok} answered ({hit} matching gold), {err} errors -> {res_path}"
           + ("  (re-run to retry the errors)" if err else ""))
