@@ -45,7 +45,19 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+
+
+def _find_home() -> str:
+    """The folder with eval.py / eval_reasons.py / model.py: $CANITRUN_HOME, this folder, or ../home."""
+    for d in (os.environ.get("CANITRUN_HOME"), HERE, os.path.join(HERE, "..", "home")):
+        if d and os.path.isfile(os.path.join(d, "eval_reasons.py")):
+            return os.path.abspath(d)
+    sys.exit("cannot find eval.py / eval_reasons.py: put this script in home/, next to icml/ (../home), "
+             "or export CANITRUN_HOME=/path/to/home")
+
+
+HOME = _find_home()
+sys.path.insert(0, HOME)
 import eval as E                      # noqa: E402
 import eval_reasons as R              # noqa: E402
 
@@ -355,7 +367,7 @@ def reference(run_dir: str, sel_ids: set) -> dict | None:
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="D4: pass@k sampling headroom on a subset of CanItRun instances.")
-    ap.add_argument("--annotations", default=os.path.join(HERE, "runs", "gpt56-sol", "annotations.jsonl"),
+    ap.add_argument("--annotations", default=os.path.join(HOME, "runs", "gpt56-sol", "annotations.jsonl"),
                     help="annotations.jsonl of an existing run (its prompts are sent unchanged)")
     ap.add_argument("--provider", choices=("azure", "anthropic"), default="azure",
                     help="azure: model.py's call (chat completions); anthropic: claude.py's call (Messages API)")

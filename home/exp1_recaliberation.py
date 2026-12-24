@@ -51,7 +51,19 @@ from collections import defaultdict
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+
+
+def _find_home() -> str:
+    """The folder with eval.py / eval_reasons.py / model.py: $CANITRUN_HOME, this folder, or ../home."""
+    for d in (os.environ.get("CANITRUN_HOME"), HERE, os.path.join(HERE, "..", "home")):
+        if d and os.path.isfile(os.path.join(d, "eval_reasons.py")):
+            return os.path.abspath(d)
+    sys.exit("cannot find eval.py / eval_reasons.py: put this script in home/, next to icml/ (../home), "
+             "or export CANITRUN_HOME=/path/to/home")
+
+
+HOME = _find_home()
+sys.path.insert(0, HOME)
 import eval as E                      # noqa: E402  (strict verdict parser, scores, load_run)
 import eval_reasons as R              # noqa: E402  (estimate / memory parsers)
 
@@ -60,6 +72,22 @@ CODE = {F: 0, NF: 1, U: 2, UNP: 3}
 DEFAULT_RUNS = ["gpt54", "gpt54-agentic", "gpt56-sol", "gpt56-sol-agentic", "claude-opus-5-5",
                 "claude-opus-5-5-agentic", "gpt56-sol-oracle-anchor"]
 MEM_RULES = ("exceeds_or_may", "exceeds_only", "ignore")
+
+def expand_run_dirs(dirs: list) -> list:
+    """A folder without results.jsonl (e.g. runs/) is replaced by its sub-folders that have one."""
+    out = []
+    for d in dirs:
+        if os.path.isfile(os.path.join(d, "results.jsonl")):
+            out.append(d)
+            continue
+        subs = sorted(os.path.join(d, s) for s in os.listdir(d)
+                      if os.path.isfile(os.path.join(d, s, "results.jsonl"))
+                      and os.path.isfile(os.path.join(d, s, "annotations.jsonl")))
+        if not subs:
+            print(f"skipped {d}: no results.jsonl in it or in its sub-folders")
+        out += subs
+    return out
+
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +284,10 @@ def analyse(run_dir: str, args, grid_shift, grid_rescale) -> dict:
     return out
 
 
+def fmt(x, spec):
+    return "--" if x is None else format(x, spec)
+
+
 def pct(x):
     return "--" if x is None else f"{100 * x:.1f}"
 
@@ -292,8 +324,8 @@ def report(results: list, args) -> str:
         s, c = r["shift"]["held_out"], r["rescale"]["held_out"]
         thr = "--" if s["tau_median"] is None else f"{s['tau_median']:+.2f} (est <= {10 ** s['tau_median']:.2f}xT)"
         L.append(f"| {os.path.basename(r['run'].rstrip('/'))} | {thr} | "
-                 f"{'--' if c['a_median'] is None else f'{c['a_median']:.2f}'} | "
-                 f"{'--' if c['tau_median'] is None else f'{c['tau_median']:+.2f}'} | "
+                 f"{fmt(c['a_median'], '.2f')} | "
+                 f"{fmt(c['tau_median'], '+.2f')} | "
                  f"{pct(c['original_acc_before'])} | {pct(c['original_acc_after'])} |")
     L += ["", "## Ranking (what no decision rule can change)", "",
           "| run | AUC: est/T separates gold F from time-limited NF | Spearman(est, gold time) | "
@@ -315,16 +347,17 @@ def report(results: list, args) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="D1: cross-fitted recalibration of model time/memory estimates.")
+    ap = argparse.ArgumentParser(description="E1: cross-fitted recalibration of model time/memory estimates.")
     ap.add_argument("--run_dirs", nargs="+",
-                    default=[os.path.join(HERE, "runs", d) for d in DEFAULT_RUNS
-                             if os.path.isdir(os.path.join(HERE, "runs", d))])
+                    default=[os.path.join(HOME, "runs", d) for d in DEFAULT_RUNS
+                             if os.path.isdir(os.path.join(HOME, "runs", d))])
     ap.add_argument("--splits", type=int, default=200, help="random half/half paper splits")
-    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tau-range", type=float, default=1.5, help="search tau in [-r, r] (log10 units)")
     ap.add_argument("--tau-step", type=float, default=0.02)
     ap.add_argument("--out-dir", default=os.path.join(HERE, "experiments", "d1_recalibration"))
     args = ap.parse_args()
+    args.run_dirs = expand_run_dirs(args.run_dirs)
 
     taus = np.round(np.arange(-args.tau_range, args.tau_range + 1e-9, args.tau_step), 4).tolist()
     grid_shift = rule_grid(taus, [1.0])
