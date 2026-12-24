@@ -339,7 +339,7 @@ def report(results, probe, args) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="D5: verdict correctness vs factor-level soundness, plus shortcut probe.")
+    ap = argparse.ArgumentParser(description="E2: verdict correctness vs factor-level soundness, plus shortcut probe.")
     ap.add_argument("--run_dirs", nargs="+",
                     default=[os.path.join(HOME, "runs", d) for d in DEFAULT_RUNS
                              if os.path.isdir(os.path.join(HOME, "runs", d))])
@@ -349,7 +349,7 @@ def main():
     ap.add_argument("--bootstrap", type=int, default=1000, help="paper-bootstrap reps for CIs (0 = off)")
     ap.add_argument("--probe-annotations", default=os.path.join(HOME, "runs", "gpt56-sol", "annotations.jsonl"))
     ap.add_argument("--folds", type=int, default=5)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--out-dir", default=os.path.join(HERE, "experiments", "d5_process_vs_outcome"))
     args = ap.parse_args()
     args.run_dirs = expand_run_dirs(args.run_dirs)

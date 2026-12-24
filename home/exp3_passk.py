@@ -366,7 +366,7 @@ def reference(run_dir: str, sel_ids: set) -> dict | None:
 
 # ---------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="D4: pass@k sampling headroom on a subset of CanItRun instances.")
+    ap = argparse.ArgumentParser(description="E3: pass@k sampling headroom on a subset of CanItRun instances.")
     ap.add_argument("--annotations", default=os.path.join(HOME, "runs", "gpt56-sol", "annotations.jsonl"),
                     help="annotations.jsonl of an existing run (its prompts are sent unchanged)")
     ap.add_argument("--provider", choices=("azure", "anthropic"), default="azure",

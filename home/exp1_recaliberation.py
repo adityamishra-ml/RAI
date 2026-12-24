@@ -352,7 +352,7 @@ def main():
                     default=[os.path.join(HOME, "runs", d) for d in DEFAULT_RUNS
                              if os.path.isdir(os.path.join(HOME, "runs", d))])
     ap.add_argument("--splits", type=int, default=200, help="random half/half paper splits")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--tau-range", type=float, default=1.5, help="search tau in [-r, r] (log10 units)")
     ap.add_argument("--tau-step", type=float, default=0.02)
     ap.add_argument("--out-dir", default=os.path.join(HERE, "experiments", "d1_recalibration"))
