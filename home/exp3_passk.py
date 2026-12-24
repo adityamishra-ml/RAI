@@ -384,7 +384,7 @@ def main():
     ap.add_argument("--reference-run", default="", help="run dir whose single answers are compared with pass@1 "
                                                          "(default: the annotations' run dir)")
     ap.add_argument("--out-dir", default="", help="default experiments/d4_passk/<model>")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--max-tokens", type=int, default=16000, help="completion budget incl. reasoning tokens")
     ap.add_argument("--reasoning-effort", default="", help="as in model.py / claude.py (omit for API default)")
     ap.add_argument("--retries", type=int, default=6)
