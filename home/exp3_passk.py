@@ -119,9 +119,11 @@ def run_samples(sel: list, args, out_path: str):
         if not r.get("error") and r.get("model") == model:
             done[(r["instance_id"], r["sample_idx"])] += 1
     todo = [(a, j) for a in sel for j in range(args.k) if not done[(a["instance_id"], j)]]
+    n_done = len(sel) * args.k - len(todo)
     if args.limit:
         todo = todo[:args.limit]
-    print(f"{len(sel) * args.k - len(todo)} of {len(sel) * args.k} samples done, {len(todo)} to run")
+    print(f"{n_done} of {len(sel) * args.k} samples done, {len(todo)} to run"
+          + (f" (--limit {args.limit})" if args.limit else ""))
     lock = threading.Lock()
 
     def work(item):
@@ -335,9 +337,11 @@ def report(model: str, rows: list, args, ref: dict | None) -> tuple:
         L.append(f"| {name} | {s['n_with_sound_scoring']} | " +
                  " | ".join(pct(s.get(f'pass_sound@{k}')) for k in kk) + " |")
     p = m["splits"]["perturbed"]
+    p1, pk = p.get("pass@1"), p.get(f"pass@{args.k}")
+    head = "--" if p1 is None or pk is None else pct(pk - p1)
     L += ["", "## Headline (perturbed, 95% paper-bootstrap CI)", "",
-          f"- pass@1 {pct(p.get('pass@1'))}{fci('pass@1')} -> pass@{args.k} {pct(p.get(f'pass@{args.k}'))}"
-          f"{fci(f'pass@{args.k}')}: headroom {pct((p.get(f'pass@{args.k}') or 0) - (p.get('pass@1') or 0))} points",
+          f"- pass@1 {pct(p1)}{fci('pass@1')} -> pass@{args.k} {pct(pk)}"
+          f"{fci(f'pass@{args.k}')}: headroom {head} points",
           f"- verdict + sound: pass@1 {pct(p.get('pass_sound@1'))}{fci('pass_sound@1')} -> pass@{args.k} "
           f"{pct(p.get(f'pass_sound@{args.k}'))}{fci(f'pass_sound@{args.k}')}",
           f"- majority vote accuracy {pct(p.get('majority_acc'))}{fci('maj_acc')}; macro-F1 single sample "
@@ -366,7 +370,7 @@ def reference(run_dir: str, sel_ids: set) -> dict | None:
 
 # ---------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="E3: pass@k sampling headroom on a subset of CanItRun instances.")
+    ap = argparse.ArgumentParser(description="D4: pass@k sampling headroom on a subset of CanItRun instances.")
     ap.add_argument("--annotations", default=os.path.join(HOME, "runs", "gpt56-sol", "annotations.jsonl"),
                     help="annotations.jsonl of an existing run (its prompts are sent unchanged)")
     ap.add_argument("--provider", choices=("azure", "anthropic"), default="azure",
